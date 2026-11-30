@@ -196,7 +196,9 @@ class KaraokeService:
             self._drop_job(kr_id)
 
     async def _download_source(self, job: _KaraokeJob) -> Path:
-        resp = await self._stream.stream(job.song_id, None, job.user_id)
+        # Use HIGH (320kbps AAC on TIDAL, same master/timing as LOSSLESS) so download
+        # is ~5-10x faster than 50MB+ FLAC before Spleeter decodes to 44.1kHz WAV.
+        resp = await self._stream.stream(job.song_id, None, job.user_id, quality_override="HIGH")
         src_path = job.work_dir / "source.bin"
         try:
             with src_path.open("wb") as fh:

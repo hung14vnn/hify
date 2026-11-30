@@ -962,7 +962,11 @@ class Player {
 						this.karaokeSession = null;
 						void releaseKaraoke(sid);
 					}
+					this.karaokePreview = false;
 					return null;
+				}
+				if (hasWebAudio && state.aiAvailable) {
+					this.karaokePreview = state.preview || state.status === 'processing' || state.status === 'queued';
 				}
 				if (state.streamReady && state.song && (!hasWebAudio || !state.preview)) {
 					if (!versionId) {
@@ -1002,6 +1006,7 @@ class Player {
 			if (hasWebAudio && this.karaoke) {
 				// Web Audio vocal cut is already playing cleanly; keep it active.
 				this.karaokeWaiting = false;
+				this.karaokePreview = false;
 				return null;
 			}
 			if (versionId) {

@@ -434,6 +434,7 @@ class StreamService:
         user_agent: str | None = None,
         format: str | None = None,
         recording: PlaybackRecording | None = None,
+        quality_override: str | None = None,
     ) -> StreamingResponse:
         effective_fmt = _effective_fmt(format, user_agent)
         yt_kwargs: dict[str, Any] = {}
@@ -454,7 +455,8 @@ class StreamService:
         if not is_yt and not song_id.startswith("st-"):
             raise SubsonicError(70, "Invalid id type")
         quality = (
-            await db.get_quality(user_id) if user_id else settings.eclipse_quality
+            quality_override
+            or (await db.get_quality(user_id) if user_id else settings.eclipse_quality)
         )
         meta = await self.song_meta(song_id, user_id)
         if meta is None:

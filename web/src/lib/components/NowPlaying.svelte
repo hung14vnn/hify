@@ -1333,8 +1333,14 @@
 										onclick={() => player.toggleMute()}
 										>Muted · Tap to unmute</button
 									>
-								{:else if player.karaoke}
-									<span class="quality sing-label">Sing</span>
+								{:else if player.karaoke || player.karaokeWaiting || player.karaokeLoading}
+									<span class="quality sing-label">
+										{#if player.karaokeLoading || player.karaokeWaiting || player.karaokePreview}
+											Đang tách vocal…
+										{:else}
+											Sing
+										{/if}
+									</span>
 								{:else if sleepTimer.isActive}
 									<button
 										class="quality active-timer-text"
