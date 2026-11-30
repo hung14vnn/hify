@@ -484,6 +484,15 @@ class StreamService:
                 quality=quality,
             )
         )
+        if not flac and is_yt and quality != db.YT_ONLY_QUALITY and "," in flac_artist:
+            primary_artist = flac_artist.split(",", 1)[0].strip()
+            if primary_artist:
+                flac = await self._flac.resolve(
+                    artist=primary_artist,
+                    title=flac_title,
+                    duration_s=flac_duration,
+                    quality=quality,
+                )
         if flac:
             try:
                 quality_headers: dict[str, str] = {}

@@ -651,13 +651,37 @@ class YTMusicStreamService:
         """
         def _fetch():
             yt = getattr(self, "_yt_client", None) or YTMusic()
-            return yt.get_song(video_id)
+            song = yt.get_song(video_id)
+            if isinstance(song, dict) and isinstance(song.get("videoDetails"), dict):
+                return song
+            watch = yt.get_watch_playlist(videoId=video_id, limit=1)
+            tracks = (watch or {}).get("tracks") if isinstance(watch, dict) else None
+            if isinstance(tracks, list) and tracks and isinstance(tracks[0], dict):
+                return {"_watch_track": tracks[0]}
+            return song
 
         try:
             data = await self._run_blocking(_fetch, what="track metadata")
         except Exception as exc:  # noqa: BLE001 - metadata is best-effort
             logger.warning("YTMusic metadata failed for %s: %s", video_id, exc)
             return None
+        if isinstance(data, dict) and isinstance(data.get("_watch_track"), dict):
+            wt = data["_watch_track"]
+            title = str(wt.get("title") or "").strip()
+            if not title:
+                return None
+            duration = 0
+            length = str(wt.get("length") or "")
+            if length and all(part.isdigit() for part in length.split(":")):
+                for part in length.split(":"):
+                    duration = duration * 60 + int(part)
+            return {
+                "videoId": video_id,
+                "title": title,
+                "artists": wt.get("artists") or [],
+                "duration_seconds": duration,
+                "thumbnails": wt.get("thumbnail") or wt.get("thumbnails") or [],
+            }
         details = (data or {}).get("videoDetails") if isinstance(data, dict) else None
         if not isinstance(details, dict):
             return None
