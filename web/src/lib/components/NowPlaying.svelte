@@ -2040,12 +2040,12 @@
 		background: linear-gradient(
 			90deg,
 			rgb(255 255 255 / 0.52) 0%,
-			rgb(255 255 255 / 0.52) 35%,
+			rgb(255 255 255 / 0.52) 38%,
 			rgb(255 255 255 / 0.98) 50%,
-			rgb(255 255 255 / 0.52) 65%,
+			rgb(255 255 255 / 0.52) 62%,
 			rgb(255 255 255 / 0.52) 100%
 		);
-		background-size: 220% 100%;
+		background-size: 300% 100%;
 		background-position: 100% 0;
 		-webkit-background-clip: text;
 		background-clip: text;
@@ -2057,7 +2057,7 @@
 			background-position: 100% 0;
 		}
 		100% {
-			background-position: -120% 0;
+			background-position: 0% 0;
 		}
 	}
 	@keyframes mixPulse {
