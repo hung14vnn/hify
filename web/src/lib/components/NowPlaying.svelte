@@ -1955,7 +1955,9 @@
 		grid-area: 1 / 1;
 	}
 	.sing-label {
-		color: rgb(255 255 255 / 0.75);
+		color: rgb(255 255 255 / 0.84);
+		font-size: 14px;
+		font-weight: 500;
 	}
 	.progress {
 		position: relative;

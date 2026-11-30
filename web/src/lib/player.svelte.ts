@@ -932,7 +932,7 @@ class Player {
 			// Instant client-side vocal cut: no stream reload or waiting sheet needed.
 			this.output!.setKaraoke(true);
 			this.karaoke = { original, version: original };
-			this.karaokePreview = false;
+			this.karaokePreview = true;
 			this.karaokeLoading = false;
 			this.karaokeWaiting = false;
 			this.karaokeError = null;
