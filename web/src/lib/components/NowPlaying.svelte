@@ -460,21 +460,18 @@
 								offset: 0,
 								transformOrigin: "0 0",
 								transform: full,
-								borderRadius: "0px",
 								opacity: 1,
 							},
 							{
 								offset: 0.92,
 								transformOrigin: "0 0",
 								transform: small,
-								borderRadius: "6px",
 								opacity: 1,
 							},
 							{
 								offset: 1,
 								transformOrigin: "0 0",
 								transform: small,
-								borderRadius: "6px",
 								opacity: 0,
 							},
 						]
@@ -483,14 +480,12 @@
 								offset: 0,
 								transformOrigin: "0 0",
 								transform: small,
-								borderRadius: "6px",
 								opacity: 1,
 							},
 							{
 								offset: 1,
 								transformOrigin: "0 0",
 								transform: full,
-								borderRadius: "0px",
 								opacity: 1,
 							},
 						],
@@ -2470,13 +2465,10 @@
 			width: 100%;
 			height: 52vh;
 			object-position: center;
-			-webkit-mask-image: linear-gradient(
-				to bottom,
-				#000 0%,
-				#000 86%,
-				transparent 100%
-			);
-			mask-image: linear-gradient(to bottom, #000 0%, #000 86%, transparent 100%);
+			filter: none;
+		}
+		.mesh-aura {
+			animation: none;
 		}
 		.tint {
 			background: none;
@@ -2490,7 +2482,7 @@
 				180deg,
 				rgb(0 0 0 / 0) 0%,
 				rgb(0 0 0 / 0) 42%,
-				color-mix(in srgb, var(--top) 26%, rgb(0 0 0 / 0.25)) 56%,
+				color-mix(in srgb, var(--top) 26%, rgb(0 0 0 / 0.25)) 52%,
 				color-mix(in srgb, var(--bottom) 62%, #000 38%) 100%
 			);
 			transition: opacity 0.55s ease;
