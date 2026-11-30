@@ -1336,7 +1336,7 @@
 								{:else if player.karaoke || player.karaokeWaiting || player.karaokeLoading}
 									<span class="quality sing-label">
 										{#if player.karaokeLoading || player.karaokeWaiting || player.karaokePreview}
-											Đang tách vocal…
+											Separating vocals…
 										{:else}
 											Sing
 										{/if}
