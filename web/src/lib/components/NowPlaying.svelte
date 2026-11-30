@@ -1334,13 +1334,23 @@
 										>Muted · Tap to unmute</button
 									>
 								{:else if player.karaoke || player.karaokeWaiting || player.karaokeLoading}
-									<span class="quality sing-label">
-										{#if player.karaokeLoading || player.karaokeWaiting || player.karaokePreview}
-											Separating vocals
-										{:else}
-											Sing
-										{/if}
-									</span>
+									{#if player.karaokeLoading || player.karaokeWaiting || player.karaokePreview}
+										<span
+											class="fade-notice"
+											in:rise={{ distance: 5, duration: 260 }}
+											out:fadeOnly={{ duration: 180 }}
+										>
+											<span class="fade-notice-text">
+												Separating vocals
+											</span>
+										</span>
+									{:else}
+										<span
+											class="quality sing-label"
+											in:fadeOnly={{ duration: 200 }}
+											>Sing</span
+										>
+									{/if}
 								{:else if sleepTimer.isActive}
 									<button
 										class="quality active-timer-text"
