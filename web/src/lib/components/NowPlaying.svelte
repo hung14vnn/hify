@@ -4,19 +4,26 @@
 	// (lyrics · output device · queue). Lyrics/queue sit beside the art on desktop
 	// and replace it on phones.
 	import { tick } from "svelte";
+	import { browser } from "$app/environment";
 	import { cubicOut } from "svelte/easing";
 	import { time } from "../format";
 	import { toggleKaraoke } from "../karaoke";
 	import { songMenu } from "../menus";
 	import type { TransitionConfig } from "svelte/transition";
-	import { artSwap, fadeOnly, pop, sheet, textSwap } from "../motion";
-	import { coverUrl, getPlaybackQuality, setPlaybackQuality, type PlaybackQuality } from "../api";
-	import { artworkTint, type Tint } from "../palette";
+	import { fadeOnly, pop, rise, sheet, textSwap } from "../motion";
+	import {
+		coverUrl,
+		getPlaybackQuality,
+		setPlaybackQuality,
+		type PlaybackQuality,
+	} from "../api";
+	import { artworkTint } from "../palette";
 	import { getPlayer } from "../player.svelte";
 	import { sleepTimer } from "../sleepTimer.svelte";
 	import { audioSettings } from "../playback/audioSettings.svelte";
 	import { ui } from "../ui.svelte";
 	import Artwork from "./Artwork.svelte";
+	import TrackBlend from "./TrackBlend.svelte";
 	import ArtistLinks from "./ArtistLinks.svelte";
 	import Icon from "./Icon.svelte";
 	import Lyrics from "./Lyrics.svelte";
@@ -25,7 +32,7 @@
 
 	const player = getPlayer();
 	const song = $derived(player.current);
-	const nextSong = $derived(player.nextSong);
+	const mix = $derived(player.transition);
 	let scrub = $state<number | null>(null);
 	const shownTime = $derived(scrub ?? player.currentTime);
 	// Whole seconds: the bar moves ~1px/s, so repainting on every timeupdate (~4/s) is wasted.
@@ -38,128 +45,16 @@
 		time(Math.max(0, Math.floor(trackDuration - shownTime))),
 	);
 
-	interface DisplayTrack {
-		id: string;
-		coverArt?: string;
-		title?: string;
-		artist?: string;
-		album?: string;
-		tint: Tint | null;
-	}
-
-	let currentDisplay = $state<DisplayTrack | null>(null);
-	let incomingDisplay = $state<DisplayTrack | null>(null);
-	let incomingActive = $state(false);
-
-	let tint: Tint | null = $state(null);
-	let nextTint: Tint | null = $state(null);
 	let npHeight = $state(0);
 	let controlsVisible = $state(true);
-	/** Set by close(): the backdrop must not fade out underneath the morph. */
-	let closing = false;
 	let controlsTimer: ReturnType<typeof setTimeout> | undefined;
 	let wakeLock: WakeLockSentinel | null = null;
 
+	// Prime the next cover palette before the audio overlap starts.
 	$effect(() => {
-		const art = song?.coverArt;
-		let cancelled = false;
-		Promise.resolve(artworkTint(art)).then((t) => {
-			if (!cancelled) {
-				tint = t;
-				if (currentDisplay && currentDisplay.id === song?.id) {
-					currentDisplay.tint = t;
-				}
-			}
-		});
-		return () => (cancelled = true);
+		const art = player.nextSong?.coverArt;
+		if (art) void artworkTint(art);
 	});
-
-	$effect(() => {
-		const art = nextSong?.coverArt;
-		let cancelled = false;
-		if (art) {
-			Promise.resolve(artworkTint(art)).then((t) => {
-				if (!cancelled) {
-					nextTint = t;
-					if (incomingDisplay && incomingDisplay.id === nextSong?.id) {
-						incomingDisplay.tint = t;
-					}
-				}
-			});
-		} else {
-			nextTint = null;
-		}
-		return () => (cancelled = true);
-	});
-
-	// Smooth track transition management
-	$effect(() => {
-		const cur = song;
-		if (!cur) {
-			currentDisplay = null;
-			incomingDisplay = null;
-			return;
-		}
-
-		if (!currentDisplay || cur.id !== currentDisplay.id) {
-			if (incomingDisplay && incomingDisplay.id === cur.id) {
-				// Seamless handoff from audio crossfade
-				currentDisplay = incomingDisplay;
-				incomingDisplay = null;
-				incomingActive = false;
-			} else {
-				// Smooth cross-dissolve & artSwap transition triggered via key
-				currentDisplay = {
-					id: cur.id,
-					coverArt: cur.coverArt,
-					title: cur.title,
-					artist: cur.artist,
-					album: cur.album,
-					tint
-				};
-			}
-		} else if (currentDisplay.id === cur.id && !currentDisplay.coverArt && cur.coverArt) {
-			currentDisplay.coverArt = cur.coverArt;
-		}
-	});
-
-	// Audio crossfade reactive controller
-	$effect(() => {
-		const isCf = player.crossfading;
-		const nxt = player.nextSong;
-
-		if (isCf && nxt) {
-			incomingDisplay = {
-				id: nxt.id,
-				coverArt: nxt.coverArt,
-				title: nxt.title,
-				artist: nxt.artist,
-				album: nxt.album,
-				tint: nextTint
-			};
-			requestAnimationFrame(() => {
-				requestAnimationFrame(() => {
-					incomingActive = true;
-				});
-			});
-		} else if (!isCf && incomingDisplay) {
-			if (incomingDisplay.id !== song?.id) {
-				incomingActive = false;
-				const timer = setTimeout(() => {
-					if (!player.crossfading) {
-						incomingDisplay = null;
-					}
-				}, 500);
-				return () => clearTimeout(timer);
-			}
-		}
-	});
-
-	const displayTint = $derived(
-		incomingActive && incomingDisplay?.tint
-			? incomingDisplay.tint
-			: currentDisplay?.tint ?? tint
-	);
 
 	const LOSSLESS = new Set([
 		"flac",
@@ -189,17 +84,39 @@
 				(song?.bitRate ?? 0) > 1500;
 			return hiRes ? "Hi-Res Lossless" : "Lossless";
 		}
-		const codec = s === "webm" || s === "opus" ? "Opus" : s === "m4a" ? "AAC" : s.toUpperCase();
+		const codec =
+			s === "webm" || s === "opus"
+				? "Opus"
+				: s === "m4a"
+					? "AAC"
+					: s.toUpperCase();
 		return song?.bitRate ? `${codec} · ${song.bitRate} kbps` : codec;
 	});
 
 	let showAudioSpecs = $state(false);
 	let playbackQuality = $state<PlaybackQuality | null>(null);
 	let qualityBusy = $state(false);
-	const QUALITY_OPTIONS: { value: PlaybackQuality; label: string; detail: string }[] = [
-		{ value: "HI_RES_LOSSLESS", label: "Hi-Res Lossless", detail: "Up to 24-bit / 192 kHz" },
-		{ value: "LOSSLESS", label: "Lossless", detail: "CD · 16-bit / 44.1 kHz" },
-		{ value: "HIGH", label: "High", detail: "Lossy · lighter on data" }
+	const QUALITY_OPTIONS: {
+		value: PlaybackQuality;
+		label: string;
+		detail: string;
+	}[] = [
+		{
+			value: "HI_RES_LOSSLESS",
+			label: "Hi-Res Lossless",
+			detail: "Up to 24-bit / 192 kHz",
+		},
+		{
+			value: "LOSSLESS",
+			label: "Lossless",
+			detail: "CD · 16-bit / 44.1 kHz",
+		},
+		{
+			value: "HIGH",
+			label: "High",
+			detail: "AAC · Lossy",
+		},
+		{ value: "LOW", label: "Low", detail: "OPUS/AAC · Lossy" },
 	];
 
 	getPlaybackQuality()
@@ -211,7 +128,9 @@
 		qualityBusy = true;
 		try {
 			playbackQuality = await setPlaybackQuality(value);
-			const label = QUALITY_OPTIONS.find((option) => option.value === value)?.label ?? value;
+			const label =
+				QUALITY_OPTIONS.find((option) => option.value === value)
+					?.label ?? value;
 			ui.showToast(`Playback quality: ${label}`);
 			player.reloadCurrent();
 		} catch {
@@ -236,7 +155,8 @@
 
 	const replayGainLabel = $derived.by(() => {
 		const g = song?.replayGain?.trackGain;
-		if (typeof g === "number") return `${g > 0 ? "+" : ""}${g.toFixed(1)} dB`;
+		if (typeof g === "number")
+			return `${g > 0 ? "+" : ""}${g.toFixed(1)} dB`;
 		return audioSettings.soundCheck ? "0.0 dB (Check on)" : "Off";
 	});
 
@@ -275,7 +195,9 @@
 	async function requestWakeLock() {
 		const wakeLockApi = (
 			navigator as Navigator & {
-				wakeLock?: { request(type: "screen"): Promise<WakeLockSentinel> };
+				wakeLock?: {
+					request(type: "screen"): Promise<WakeLockSentinel>;
+				};
 			}
 		).wakeLock;
 		if (!wakeLockApi || wakeLock) return;
@@ -309,7 +231,10 @@
 
 		return () => {
 			clearTimeout(controlsTimer);
-			document.removeEventListener("visibilitychange", onVisibilityChange);
+			document.removeEventListener(
+				"visibilitychange",
+				onVisibilityChange,
+			);
 			void releaseWakeLock();
 		};
 	});
@@ -362,7 +287,9 @@
 
 	$effect(() => {
 		const mq = window.matchMedia("(max-width: 899px)");
-		const pq = window.matchMedia("(max-width: 899px) and (orientation: portrait)");
+		const pq = window.matchMedia(
+			"(max-width: 899px) and (orientation: portrait)",
+		);
 		const update = () => {
 			isMobile = mq.matches;
 			isPortrait = pq.matches;
@@ -421,11 +348,11 @@
 	const FLIP_MS_CLOSE = 520;
 
 	/**
-	* Portrait phones: the big cover is the backdrop hero, the small cover is the
-	* art box. Opening a panel shrinks the hero into the thumbnail; closing grows
-	* it back. Single-element flight prevents any ghosting/double-image artifacts.
-	*/
-	function heroFlip(opening: boolean, wrapBefore?: DOMRect, layersBefore?: DOMRect) {
+	 * Portrait phones: the big cover is the backdrop hero, the small cover is the
+	 * art box. Opening a panel shrinks the hero into the thumbnail; closing grows
+	 * it back. Single-element flight prevents any ghosting/double-image artifacts.
+	 */
+	function heroFlip(opening: boolean, layersBefore?: DOMRect) {
 		heroAnims.forEach((a) => a.cancel());
 		heroAnims = [];
 		if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -444,7 +371,10 @@
 		const small = `translate3d(${thumb.left - h.left}px, ${thumb.top - h.top}px, 0) scale(${thumb.width / h.width}, ${thumb.height / h.height})`;
 		const full = "translate3d(0, 0, 0) scale(1, 1)";
 		const duration = opening ? FLIP_MS_OPEN : FLIP_MS_CLOSE;
-		const opts: KeyframeAnimationOptions = { duration, easing: FLIP_EASING };
+		const opts: KeyframeAnimationOptions = {
+			duration,
+			easing: FLIP_EASING,
+		};
 		const run = (el: HTMLElement, frames: Keyframe[]) => {
 			const anim = el.animate(frames, opts);
 			anim.onfinish = () => anim.cancel();
@@ -521,9 +451,6 @@
 		const first = new Map(
 			els().map((el) => [el.dataset.flip!, el.getBoundingClientRect()]),
 		);
-		const wrapBefore = mainEl
-			.querySelector<HTMLElement>(".art-wrap")
-			?.getBoundingClientRect();
 		const layersBefore = mainEl
 			.querySelector<HTMLElement>(".art-layers")
 			?.getBoundingClientRect();
@@ -580,16 +507,25 @@
 			);
 		}
 
-		if (heroToggle) heroFlip(!wasOpen, wrapBefore, layersBefore);
+		if (heroToggle) heroFlip(!wasOpen, layersBefore);
 	}
 
+	let panelReadyTimer: ReturnType<typeof setTimeout> | undefined;
 	function toggleMobilePanel(panel: Panel) {
 		if (!isMobile) return ui.togglePanel(panel);
-		// Opening: mount the panel's content after the animation has started.
-		if (!ui.panel) panelReady = false;
-		flip(() => ui.togglePanel(panel)).finally(() =>
-			requestAnimationFrame(() => (panelReady = true)),
-		);
+		clearTimeout(panelReadyTimer);
+		// Opening: mount the panel's content only once the FLIP has (nearly) landed.
+		// Mounting Queue/Lyrics (am-lyrics especially) mid-flight blocks the main
+		// thread and rasterises new layers, which is what made Android stutter.
+		const opening = !ui.panel;
+		if (opening) panelReady = false;
+		flip(() => ui.togglePanel(panel)).finally(() => {
+			if (!opening) return void (panelReady = true);
+			panelReadyTimer = setTimeout(
+				() => (panelReady = true),
+				FLIP_MS_OPEN - 60,
+			);
+		});
 	}
 
 	// Swipe-down-to-dismiss from anywhere in the Now Playing screen.
@@ -616,13 +552,7 @@
 	}
 
 	function close() {
-		closing = true;
 		ui.closeNowPlaying();
-	}
-
-	/** The backdrop fades between tracks, but never while the sheet closes. */
-	function backdropOut(node: Element, opts?: { duration?: number }) {
-		return fadeOnly(node, { duration: closing ? 0 : (opts?.duration ?? 450) });
 	}
 
 	// ---- open/close morph ------------------------------------------------------
@@ -648,7 +578,10 @@
 	];
 	const MORPH_TEXT = [
 		{ from: "[data-np-title]", to: ".info .title, .art-row.mini .c-title" },
-		{ from: "[data-np-artist]", to: ".info .artist, .art-row.mini .c-artist" },
+		{
+			from: "[data-np-artist]",
+			to: ".info .artist, .art-row.mini .c-artist",
+		},
 	];
 	let morphAnims: Animation[] = [];
 	/** Direction the current animations' keyframes were built for. */
@@ -666,14 +599,16 @@
 			morphDir = dir;
 			// The outward morph must not keep the tinted sheet over the pill: switch
 			// the sheet to the mini player's default colour from its first frame.
-			if (dir === "out") node.classList.add("closing");
+			node.classList.toggle("closing", dir === "out");
 
 			// Reversed mid-flight: turn the running animations around so they continue
 			// from where they are and land when Svelte's (shortened) timer does.
 			if (morphAnims.some((a) => a.playState === "running")) {
 				for (const a of morphAnims) {
-					const own = Number(a.effect?.getTiming().duration) || duration;
-					a.playbackRate = ((dir === morphBuiltFor ? 1 : -1) * own) / duration;
+					const own =
+						Number(a.effect?.getTiming().duration) || duration;
+					a.playbackRate =
+						((dir === morphBuiltFor ? 1 : -1) * own) / duration;
 				}
 				return { duration };
 			}
@@ -681,7 +616,8 @@
 			morphAnims = [];
 			morphBuiltFor = dir;
 
-			const anchorEl = document.querySelector<HTMLElement>("[data-np-anchor]");
+			const anchorEl =
+				document.querySelector<HTMLElement>("[data-np-anchor]");
 			const anchor = anchorEl?.getBoundingClientRect();
 			if (
 				!anchor?.width ||
@@ -694,7 +630,10 @@
 				const keyframes =
 					dir === "out"
 						? frames
-								.map((f) => ({ ...f, offset: 1 - (f.offset as number) }))
+								.map((f) => ({
+									...f,
+									offset: 1 - (f.offset as number),
+								}))
 								.reverse()
 						: frames;
 				const anim = el.animate(keyframes, {
@@ -724,13 +663,16 @@
 			// Artwork: the cover flies between the mini player's thumbnail and the
 			// hero box, so both directions read as the same image moving.
 			// With a panel open (portrait) the big image is hidden; the thumbnail flies instead.
-			const hero = node.querySelector<HTMLElement>(
-				mobileOpen && isPortrait ? ".art-row .art-wrap" : ".backdrop-art",
+			const heroes = node.querySelectorAll<HTMLElement>(
+				mobileOpen && isPortrait
+					? ".art-row .art-wrap"
+					: ".backdrop-art",
 			);
 			const from = document
 				.querySelector<HTMLElement>("[data-np-art]")
 				?.getBoundingClientRect();
-			if (hero && from?.width) {
+			for (const hero of heroes) {
+				if (!from?.width) break;
 				const to = hero.getBoundingClientRect();
 				if (to.width > 1 && to.height > 1) {
 					const sx = from.width / to.width;
@@ -758,14 +700,21 @@
 			// text onto the big text, so they read as the same line.
 			// The title's flight, so a line with no visible source (the artist, hidden
 			// in the compact dock) can ride along under it instead of being crossed.
-			let lead: { dx: number; dy: number; s: number; box: DOMRect } | null = null;
+			let lead: {
+				dx: number;
+				dy: number;
+				s: number;
+				box: DOMRect;
+			} | null = null;
 			for (const pair of MORPH_TEXT) {
 				const source = document.querySelector<HTMLElement>(pair.from);
 				const target = node.querySelector<HTMLElement>(pair.to);
 				if (!target) continue;
 				const a = source?.getBoundingClientRect();
 				const visible =
-					source && a?.height && getComputedStyle(source).opacity !== "0";
+					source &&
+					a?.height &&
+					getComputedStyle(source).opacity !== "0";
 				const t = target.getBoundingClientRect();
 				if (!visible) {
 					if (!lead) {
@@ -778,7 +727,8 @@
 					}
 					// Same transform as the title, re-based on this element's origin so
 					// both move as one block (d = d_lead + (s - 1)(origin - lead origin)).
-					const gx = lead.dx + (lead.s - 1) * (t.left - lead.box.left);
+					const gx =
+						lead.dx + (lead.s - 1) * (t.left - lead.box.left);
 					const gy = lead.dy + (lead.s - 1) * (t.top - lead.box.top);
 					play(target, [
 						{
@@ -815,12 +765,17 @@
 				const src = getComputedStyle(source);
 				const tgt = getComputedStyle(target);
 				const spacing = (cs: CSSStyleDeclaration) =>
-					cs.letterSpacing === "normal" ? 0 : parseFloat(cs.letterSpacing) || 0;
+					cs.letterSpacing === "normal"
+						? 0
+						: parseFloat(cs.letterSpacing) || 0;
 				const fromType = {
 					fontWeight: src.fontWeight,
 					letterSpacing: `${spacing(src) / s}px`,
 				};
-				const toType = { fontWeight: tgt.fontWeight, letterSpacing: `${spacing(tgt)}px` };
+				const toType = {
+					fontWeight: tgt.fontWeight,
+					letterSpacing: `${spacing(tgt)}px`,
+				};
 				if (
 					fromType.fontWeight !== toType.fontWeight ||
 					fromType.letterSpacing !== toType.letterSpacing
@@ -835,8 +790,16 @@
 				// Transform in its own animation (compositor); colour separately and
 				// only when the two differ (light theme).
 				play(target, [
-					{ offset: 0, transformOrigin: "0 0", transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})` },
-					{ offset: 1, transformOrigin: "0 0", transform: "translate3d(0, 0, 0) scale(1)" },
+					{
+						offset: 0,
+						transformOrigin: "0 0",
+						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
+					},
+					{
+						offset: 1,
+						transformOrigin: "0 0",
+						transform: "translate3d(0, 0, 0) scale(1)",
+					},
 				]);
 				if (fromColor !== toColor)
 					play(target, [
@@ -869,7 +832,12 @@
 				const source = document.querySelector<HTMLElement>(pair.from);
 				const a = source?.querySelector("svg")?.getBoundingClientRect();
 				const b = target.querySelector("svg")?.getBoundingClientRect();
-				if (!source || !a?.width || !b?.width || getComputedStyle(source).opacity === "0") {
+				if (
+					!source ||
+					!a?.width ||
+					!b?.width ||
+					getComputedStyle(source).opacity === "0"
+				) {
 					play(target, [
 						{ offset: 0, opacity: 0 },
 						{ offset: 0.55, opacity: 0 },
@@ -885,8 +853,16 @@
 				const origin = `${b.left + b.width / 2 - t.left}px ${b.top + b.height / 2 - t.top}px`;
 				// Transform only, so this stays a compositor animation.
 				play(target, [
-					{ offset: 0, transformOrigin: origin, transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})` },
-					{ offset: 1, transformOrigin: origin, transform: "translate3d(0, 0, 0) scale(1)" },
+					{
+						offset: 0,
+						transformOrigin: origin,
+						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
+					},
+					{
+						offset: 1,
+						transformOrigin: origin,
+						transform: "translate3d(0, 0, 0) scale(1)",
+					},
 				]);
 				// Colour (a repaint) separately, on the icon, and only when it differs
 				// (light theme); in dark mode both are white and nothing runs.
@@ -923,24 +899,33 @@
 	}
 
 	function onKey(e: KeyboardEvent) {
-		if (e.key === "Escape") close();
+		if (e.key !== "Escape") return;
+		// An overlay on top (menu, pickers, removal prompt) takes this Escape (Overlays).
+		// Listened to in the capture phase so this sees them before Overlays closes them.
+		if (
+			ui.menu ||
+			ui.playlistPicker ||
+			ui.sleepTimerPicker ||
+			ui.removal ||
+			player.karaokeWaiting
+		)
+			return;
+		if (showAudioSpecs) showAudioSpecs = false;
+		else close();
 	}
 </script>
 
-<svelte:window onkeydown={onKey} />
+<svelte:window onkeydowncapture={onKey} />
 
 <div
 	transition:morph
 	class="np"
-	class:tinted={!!displayTint}
 	class:closing={!ui.nowPlaying}
 	class:panel-open={mobileOpen}
-	style:--np-top={displayTint?.top}
-	style:--np-bottom={displayTint?.bottom}
 	style:--np-h="{npHeight}px"
 	bind:clientHeight={npHeight}
 	style:transform={dragY ? `translateY(${dragY}px)` : undefined}
-	style:transition={dragY && ui.nowPlaying ? "none" : undefined}
+	style:transition={dragY || !ui.nowPlaying ? "none" : undefined}
 	ontouchstart={onTouchStart}
 	ontouchmove={onTouchMove}
 	ontouchend={onTouchEnd}
@@ -952,65 +937,39 @@
 	aria-label="Now Playing"
 >
 	<div class="backdrop" bind:this={backdropEl} aria-hidden="true">
-		{#if currentDisplay}
-			{#key currentDisplay.id}
-				<div class="backdrop-layer active" out:backdropOut={{ duration: 450 }}>
-					{#if currentDisplay.tint}
+		<TrackBlend>
+			{#snippet children(track)}
+				<div class="backdrop-art">
+					<Artwork
+						src={coverUrl(track.coverArt, 1200)}
+						size={600}
+						seed={track.album ?? track.title}
+						priority
+					/>
+				</div>
+				{#await browser ? artworkTint(track.coverArt) : null then tint}
+					{#if tint}
 						<div
 							class="tint-flat"
-							style:--top={currentDisplay.tint.top}
-							style:--bottom={currentDisplay.tint.bottom}
+							style:--top={tint.ambient ?? tint.top}
+							style:--bottom={tint.bottom}
 						></div>
-					{/if}
-					<img
-						class="backdrop-art"
-						src={coverUrl(currentDisplay.coverArt, 1200)}
-						alt=""
-						draggable="false"
-					/>
-					{#if currentDisplay.tint}
 						<div
 							class="tint"
-							style:--top={currentDisplay.tint.top}
-							style:--bottom={currentDisplay.tint.bottom}
-							style:--accent={currentDisplay.tint.accent ?? currentDisplay.tint.top}
-							style:--glow={currentDisplay.tint.glow ?? 'transparent'}
+							style:--top={tint.ambient ?? tint.top}
+							style:--bottom={tint.bottom}
+							style:--glow={tint.glow ?? "transparent"}
+							in:fadeOnly={{ duration: 180 }}
 						>
-							<div class="mesh-aura" class:paused={!player.playing || mobileOpen} aria-hidden="true"></div>
+							<div
+								class="mesh-aura"
+								class:paused={!player.playing || mobileOpen}
+							></div>
 						</div>
 					{/if}
-				</div>
-			{/key}
-		{/if}
-
-		{#if incomingDisplay}
-			<div class="backdrop-layer incoming" class:fading-in={incomingActive}>
-				{#if incomingDisplay.tint}
-					<div
-						class="tint-flat"
-						style:--top={incomingDisplay.tint.top}
-						style:--bottom={incomingDisplay.tint.bottom}
-					></div>
-				{/if}
-				<img
-					class="backdrop-art"
-					src={coverUrl(incomingDisplay.coverArt, 1200)}
-					alt=""
-					draggable="false"
-				/>
-				{#if incomingDisplay.tint}
-					<div
-						class="tint"
-						style:--top={incomingDisplay.tint.top}
-						style:--bottom={incomingDisplay.tint.bottom}
-						style:--accent={incomingDisplay.tint.accent ?? incomingDisplay.tint.top}
-						style:--glow={incomingDisplay.tint.glow ?? 'transparent'}
-					>
-						<div class="mesh-aura" class:paused={!player.playing || mobileOpen} aria-hidden="true"></div>
-					</div>
-				{/if}
-			</div>
-		{/if}
+				{/await}
+			{/snippet}
+		</TrackBlend>
 	</div>
 
 	<div class="panel-veil" class:visible={mobileOpen} aria-hidden="true"></div>
@@ -1045,80 +1004,118 @@
 			>
 				<header class="specs-header">
 					<div class="specs-title-row">
-						<span class="specs-badge">{quality || "Audio"}</span>
-						<h3>Audio Technical Specs</h3>
+						<h3>Audio Quality</h3>
+						{#if quality}
+							<span class="specs-badge">{quality}</span>
+						{/if}
 					</div>
 					<button
 						class="specs-close"
 						onclick={() => (showAudioSpecs = false)}
 						aria-label="Close audio details"
 					>
-						<Icon name="close" size={16} />
+						<Icon name="close" size={14} />
 					</button>
 				</header>
 
-				<div class="quality-pick">
-					<span class="spec-label">Playback quality</span>
-					<div class="quality-options">
+				<section class="specs-section">
+					<span class="specs-section-title">Playback Quality</span>
+					<div class="specs-group quality-options">
 						{#each QUALITY_OPTIONS as option (option.value)}
 							<button
+								class="specs-row quality-option"
 								class:on={playbackQuality === option.value}
 								disabled={qualityBusy}
 								aria-pressed={playbackQuality === option.value}
 								onclick={() => chooseQuality(option.value)}
 							>
-								<span class="quality-label">{option.label}</span>
-								<small>{option.detail}</small>
+								<span class="quality-copy">
+									<span class="quality-label"
+										>{option.label}</span
+									>
+									<small>{option.detail}</small>
+								</span>
+								{#if playbackQuality === option.value}
+									<span
+										class="quality-check"
+										aria-hidden="true"
+									>
+										<Icon name="check" size={16} />
+									</span>
+								{/if}
 							</button>
 						{/each}
 					</div>
-				</div>
+				</section>
 
-				<div class="specs-grid">
-					<div class="spec-card">
-						<span class="spec-label">Format / Codec</span>
-						<span class="spec-val highlight">{(song.suffix ?? "N/A").toUpperCase()}</span>
-					</div>
-					<div class="spec-card">
-						<span class="spec-label">Bitrate</span>
-						<span class="spec-val">
-							{song.bitRate
-								? `${song.bitRate} kbps`
-								: (LOSSLESS.has(song.suffix?.toLowerCase() ?? '') ? 'Lossless VBR' : 'Standard')}
-						</span>
-					</div>
-					<div class="spec-card">
-						<span class="spec-label">Sample Rate</span>
-						<span class="spec-val">{sampleRateLabel}</span>
-					</div>
-					<div class="spec-card">
-						<span class="spec-label">Bit Depth</span>
-						<span class="spec-val">{bitDepthLabel}</span>
-					</div>
-					<div class="spec-card">
-						<span class="spec-label">Audio Engine</span>
-						<span class="spec-val">{player.webAudio ? "Web Audio DSP" : "Native Audio"}</span>
-					</div>
-					<div class="spec-card">
-						<span class="spec-label">Sound Check</span>
-						<span class="spec-val">{replayGainLabel}</span>
-					</div>
-					<div class="spec-card">
-						<span class="spec-label">Equalizer</span>
-						<span class="spec-val">
-							{audioSettings.eqEnabled ? audioSettings.preset : (audioSettings.enhancer ? 'Sound Enhancer' : 'Flat')}
-						</span>
-					</div>
-					<div class="spec-card">
-						<span class="spec-label">Crossfade</span>
-						<span class="spec-val">{audioSettings.crossfade ? '8s Blend' : 'Disabled'}</span>
-					</div>
-				</div>
-
-				<div class="specs-footer">
-					<Icon name="waveform" size={15} />
-					<span>Destination: {outputLabel}</span>
-				</div>
+				<section class="specs-section">
+					<span class="specs-section-title">Technical Details</span>
+					<dl class="specs-group specs-list">
+						<div class="specs-row">
+							<dt>Format</dt>
+							<dd class="highlight">
+								{(song.suffix ?? "N/A").toUpperCase()}
+							</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Bitrate</dt>
+							<dd>
+								{song.bitRate
+									? `${song.bitRate} kbps`
+									: LOSSLESS.has(
+												song.suffix?.toLowerCase() ??
+													"",
+										  )
+										? "Lossless VBR"
+										: "Standard"}
+							</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Sample Rate</dt>
+							<dd>{sampleRateLabel}</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Bit Depth</dt>
+							<dd>{bitDepthLabel}</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Audio Engine</dt>
+							<dd>
+								{player.webAudio
+									? "Web Audio DSP"
+									: "Native Audio"}
+							</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Sound Check</dt>
+							<dd>{replayGainLabel}</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Equalizer</dt>
+							<dd>
+								{audioSettings.eqEnabled
+									? audioSettings.preset
+									: audioSettings.enhancer
+										? "Sound Enhancer"
+										: "Flat"}
+							</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Song Transitions</dt>
+							<dd>
+								{player.webAudio && audioSettings.crossfade
+									? audioSettings.autoMix
+										? "AutoMix"
+										: "Crossfade"
+									: "Off"}
+							</dd>
+						</div>
+						<div class="specs-row">
+							<dt>Output</dt>
+							<dd>{outputLabel}</dd>
+						</div>
+					</dl>
+				</section>
 			</div>
 		</div>
 	{/if}
@@ -1143,10 +1140,17 @@
 					out:textSwap={{ dx: -40, duration: 240 }}
 					onwheel={panel === "lyrics" ? showControls : undefined}
 					ontouchmove={panel === "lyrics" ? showControls : undefined}
-					onpointerdown={panel === "lyrics" ? showControls : undefined}
+					onpointerdown={panel === "lyrics"
+						? showControls
+						: undefined}
 				>
 					{#if panelReady}
-						{#if panel === "lyrics"}<Lyrics />{:else}<Queue oncontrols={(visible) => (controlsVisible = visible)} />{/if}
+						<div class="panel-fill" in:fadeOnly={{ duration: 220 }}>
+							{#if panel === "lyrics"}<Lyrics />{:else}<Queue
+									oncontrols={(visible) =>
+										(controlsVisible = visible)}
+								/>{/if}
+						</div>
 					{/if}
 				</div>
 			{/key}
@@ -1162,43 +1166,35 @@
 					<div class="art-wrap" data-flip="art">
 						<div class="art" class:paused={!player.playing}>
 							<div class="art-layers">
-								{#if currentDisplay}
-									{#key currentDisplay.id}
-										<div
-											class="art-layer active"
-											in:artSwap={{ duration: 420 }}
-											out:fadeOnly={{ duration: 320 }}
-										>
-											<Artwork
-												id={currentDisplay.coverArt}
-												size={600}
-												seed={currentDisplay.album ?? currentDisplay.title}
-												priority
-											/>
-										</div>
-									{/key}
-								{/if}
-
-								{#if incomingDisplay}
-									<div class="art-layer incoming" class:fading-in={incomingActive}>
+								<TrackBlend>
+									{#snippet children(track)}
 										<Artwork
-											id={incomingDisplay.coverArt}
+											id={track.coverArt}
 											size={600}
-											seed={incomingDisplay.album ?? incomingDisplay.title}
+											seed={track.album ?? track.title}
 											priority
 										/>
-									</div>
-								{/if}
+									{/snippet}
+								</TrackBlend>
 							</div>
 						</div>
 					</div>
 					<div class="meta" inert={!mobileOpen ? true : undefined}>
-						<span class="c-title ellipsis">{song.title}</span>
-						<ArtistLinks
-							class="c-artist ellipsis"
-							item={song}
-							onclick={close}
-						/>
+						{#key song.id}
+							<div
+								class="compact-caption"
+								in:textSwap={{ dx: 5, duration: 220 }}
+							>
+								<span class="c-title ellipsis"
+									>{song.title}</span
+								>
+								<ArtistLinks
+									class="c-artist ellipsis"
+									item={song}
+									onclick={close}
+								/>
+							</div>
+						{/key}
 					</div>
 					<button
 						class="round meta-btn"
@@ -1236,7 +1232,10 @@
 					class="controls"
 					class:panel-open={mobileOpen}
 					class:overlay={mobileOpen && !!ui.panel}
-					class:controls-hidden={isMobile && !!ui.panel && player.playing && !controlsVisible}
+					class:controls-hidden={isMobile &&
+						!!ui.panel &&
+						player.playing &&
+						!controlsVisible}
 				>
 					{#if !mobileOpen}
 						<div
@@ -1245,22 +1244,22 @@
 							in:fadeOnly={{ duration: 260 }}
 						>
 							<div class="text-stage">
-								{#key song.id}
+								{#each [song] as track (track.id)}
 									<div
 										class="text"
-										in:fadeOnly={{ duration: 240 }}
-										out:fadeOnly={{ duration: 180 }}
+										in:textSwap={{ dx: 7, duration: 260 }}
+										out:fadeOnly={{ duration: 120 }}
 									>
 										<span class="title ellipsis"
-											>{song.title}</span
+											>{track.title}</span
 										>
 										<ArtistLinks
 											class="artist ellipsis"
-											item={song}
+											item={track}
 											onclick={close}
 										/>
 									</div>
-								{/key}
+								{/each}
 							</div>
 							<button
 								class="round"
@@ -1300,12 +1299,17 @@
 								class="sing-float"
 								class:on={!!player.karaoke}
 								aria-pressed={!!player.karaoke}
-								aria-label={player.karaoke ? "Karaoke on — back to the original" : "Karaoke"}
+								aria-label={player.karaoke
+									? "Karaoke on — back to the original"
+									: "Karaoke"}
 								disabled={player.karaokeLoading}
 								onclick={toggleKaraoke}
 							>
 								{#if player.karaokeLoading}
-									<span class="karaoke-spin" aria-hidden="true"></span>
+									<span
+										class="karaoke-spin"
+										aria-hidden="true"
+									></span>
 								{:else}
 									<Icon name="micSing" size={18} />
 								{/if}
@@ -1314,6 +1318,7 @@
 						<Slider
 							value={progressTime}
 							max={trackDuration}
+							step={5}
 							label="Seek"
 							onchange={(v) => player.seek(v)}
 							oninput={(v) => (scrub = v)}
@@ -1328,27 +1333,43 @@
 										onclick={() => player.toggleMute()}
 										>Muted · Tap to unmute</button
 									>
-								{:else if player.karaoke}
-									<span class="quality sing-label">Sing</span>
+								{:else if player.karaoke || player.karaokeWaiting || player.karaokeLoading}
+									{#if player.karaokeLoading || player.karaokeWaiting || player.karaokePreview}
+										<span
+											class="fade-notice"
+											in:rise={{ distance: 5, duration: 260 }}
+											out:fadeOnly={{ duration: 180 }}
+										>
+											<span class="fade-notice-text">
+												Separating vocals
+											</span>
+										</span>
+									{:else}
+										<span
+											class="quality sing-label"
+											in:fadeOnly={{ duration: 200 }}
+											>Sing</span
+										>
+									{/if}
 								{:else if sleepTimer.isActive}
 									<button
 										class="quality active-timer-text"
-										onclick={() => (ui.sleepTimerPicker = true)}
+										onclick={() =>
+											(ui.sleepTimerPicker = true)}
 									>
 										<Icon name="clock" size={11} />
 										{sleepTimer.isCountdown
 											? sleepTimer.remainingLabel
 											: "End of Track"}
 									</button>
-								{:else if player.crossfading}
+								{:else if mix}
 									<span
 										class="fade-notice"
-										in:fadeOnly={{ duration: 200 }}
+										in:rise={{ distance: 5, duration: 260 }}
 										out:fadeOnly={{ duration: 180 }}
 									>
-										<Icon name="crossfade" size={11} />
 										<span class="fade-notice-text">
-											Fading into {player.nextSong?.title ? `“${player.nextSong.title}”` : "next track"}
+											{mix.autoMix ? "Mixing" : "Fading"}
 										</span>
 									</span>
 								{:else if qualityBadgeLabel}
@@ -1356,35 +1377,12 @@
 										class="quality-badge"
 										onclick={() => (showAudioSpecs = true)}
 										aria-label="Audio Quality: {qualityBadgeLabel} — click for technical details"
-										title="Audio Quality & Technical Details"
+										title="Stat for nerds"
 										in:fadeOnly={{ duration: 200 }}
 									>
-										<svg class="quality-icon" viewBox="0 0 26 16" aria-hidden="true">
-											<path
-												d="M2 4c2.6-3 5.4-3 8 0s5.4 3 8 0 4-1.6 6-.6"
-												fill="none"
-												stroke="currentColor"
-												stroke-width="1.7"
-												stroke-linecap="round"
-											/>
-											<path
-												d="M2 8c2.6-3 5.4-3 8 0s5.4 3 8 0 4-1.6 6-.6"
-												fill="none"
-												stroke="currentColor"
-												stroke-width="1.7"
-												stroke-linecap="round"
-												opacity="0.78"
-											/>
-											<path
-												d="M2 12c2.6-3 5.4-3 8 0s5.4 3 8 0 4-1.6 6-.6"
-												fill="none"
-												stroke="currentColor"
-												stroke-width="1.7"
-												stroke-linecap="round"
-												opacity="0.55"
-											/>
-										</svg>
-										<span class="badge-text">{qualityBadgeLabel}</span>
+										<span class="badge-text"
+											>{qualityBadgeLabel}</span
+										>
 									</button>
 								{/if}
 							</div>
@@ -1473,12 +1471,17 @@
 						<button
 							class="foot"
 							class:on={ui.panel === "queue"}
-							aria-label={player.shuffle ? "Playing Next, shuffle on" : "Playing Next"}
+							aria-label={player.shuffle
+								? "Playing Next, shuffle on"
+								: "Playing Next"}
 							aria-pressed={ui.panel === "queue"}
 							onclick={() => toggleMobilePanel("queue")}
 						>
 							<!-- Shuffle on: the shuffle variant of the icon, as Apple Music shows it. -->
-							<Icon name={player.shuffle ? "queueShuffle" : "queue"} size={21} />
+							<Icon
+								name={player.shuffle ? "queueShuffle" : "queue"}
+								size={21}
+							/>
 						</button>
 					</div>
 				</div>
@@ -1494,6 +1497,28 @@
 				</div>
 			{/if}
 		</div>
+
+		{#if !isMobile && ui.panel === "lyrics"}
+			<button
+				class="sing-corner"
+				class:on={!!player.karaoke}
+				aria-pressed={!!player.karaoke}
+				aria-label={player.karaoke
+					? "Karaoke on — back to the original"
+					: "Karaoke"}
+				title="Karaoke"
+				disabled={player.karaokeLoading}
+				onclick={toggleKaraoke}
+				in:fadeOnly={{ duration: 200 }}
+				out:fadeOnly={{ duration: 150 }}
+			>
+				{#if player.karaokeLoading}
+					<span class="karaoke-spin" aria-hidden="true"></span>
+				{:else}
+					<Icon name="micSing" size={20} />
+				{/if}
+			</button>
+		{/if}
 	{:else}
 		<div class="nothing">
 			<Icon name="note" size={56} />
@@ -1528,16 +1553,6 @@
 		contain: strict;
 		overflow: hidden;
 	}
-	.backdrop-layer {
-		position: absolute;
-		inset: 0;
-		overflow: hidden;
-		pointer-events: none;
-	}
-	.backdrop-layer.active {
-		z-index: 1;
-		opacity: 1;
-	}
 	.panel-veil {
 		position: absolute;
 		inset: 0;
@@ -1550,43 +1565,50 @@
 	.panel-veil.visible {
 		opacity: 1;
 	}
-	.backdrop-layer.incoming {
-		z-index: 2;
-		opacity: 0;
-		transition: opacity 6.5s cubic-bezier(0.4, 0, 0.2, 1);
-		will-change: opacity;
-	}
-	.backdrop-layer.incoming.fading-in {
-		opacity: 1;
-	}
 	.backdrop-art {
 		position: absolute;
 		inset: -4%;
 		width: 108%;
 		height: 108%;
 		z-index: 0;
-		object-fit: cover;
-		object-position: center;
+		--art-radius: 0;
+		--art-shadow: none;
 		filter: saturate(1.08);
 		pointer-events: none;
 		user-select: none;
+	}
+	.backdrop-art :global(.art) {
+		height: 100%;
 	}
 	.tint {
 		position: absolute;
 		inset: 0;
 		z-index: 1;
-		background:
-			linear-gradient(
+		background: linear-gradient(
 				180deg,
 				rgb(0 0 0 / 0.06) 0%,
 				rgb(0 0 0 / 0.16) 38%,
 				rgb(0 0 0 / 0.62) 100%
 			),
-			radial-gradient(120% 80% at 50% 25%, transparent 45%, rgb(0 0 0 / 0.32) 100%);
+			radial-gradient(
+				120% 80% at 50% 25%,
+				transparent 45%,
+				rgb(0 0 0 / 0.32) 100%
+			);
 		overflow: hidden;
 	}
 	.np.closing {
 		background: var(--chrome-strong, rgba(30, 30, 30, 0.95));
+	}
+	/* The sheet clips down onto the mini pill while it closes. Paint that strip
+	   with the mini player's own background from the very first frame, otherwise
+	   the tinted backdrop (#1c1c1e + gradient) shows through and the colour jumps
+	   the instant the sheet is removed and the real mini player takes over. */
+	.np.closing .backdrop {
+		background: var(--chrome-strong, rgba(30, 30, 30, 0.95));
+	}
+	.np.closing .backdrop::after {
+		display: none;
 	}
 	.np.closing .tint,
 	.np.closing .tint-flat {
@@ -1600,7 +1622,11 @@
 	.mesh-aura {
 		position: absolute;
 		inset: -15%;
-		background: radial-gradient(circle at 50% 30%, var(--glow, transparent) 0%, transparent 60%);
+		background: radial-gradient(
+			circle at 50% 30%,
+			var(--glow, transparent) 0%,
+			transparent 60%
+		);
 		opacity: 0.65;
 		animation: auraPulse 16s ease-in-out infinite alternate;
 		will-change: transform, opacity;
@@ -1745,7 +1771,12 @@
 		border-radius: 28px;
 		background: radial-gradient(
 			circle at 50% 50%,
-			color-mix(in srgb, var(--accent, var(--glow, transparent)) 50%, transparent) 0%,
+			color-mix(
+					in srgb,
+					var(--accent, var(--glow, transparent)) 50%,
+					transparent
+				)
+				0%,
 			transparent 75%
 		);
 		opacity: 0.9;
@@ -1773,27 +1804,6 @@
 		aspect-ratio: 1;
 		border-radius: var(--art-radius, 14px);
 	}
-	.art-layer {
-		position: absolute;
-		inset: 0;
-		width: 100%;
-		height: 100%;
-		border-radius: var(--art-radius, 14px);
-		overflow: hidden;
-	}
-	.art-layer.active {
-		z-index: 1;
-		opacity: 1;
-	}
-	.art-layer.incoming {
-		z-index: 2;
-		opacity: 0;
-		transition: opacity 6.5s cubic-bezier(0.4, 0, 0.2, 1);
-		will-change: opacity;
-	}
-	.art-layer.incoming.fading-in {
-		opacity: 1;
-	}
 	/* On mobile, the row also carries the compact title/buttons — collapsed to
 	   zero width (and hidden) whenever the art is at full size, since the art
 	   itself already claims all the row's width at that point. */
@@ -1805,6 +1815,11 @@
 		flex-direction: column;
 		opacity: 0;
 		transition: opacity 0.2s ease;
+	}
+	.compact-caption {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
 	}
 	.meta-btn {
 		transition: opacity 0.2s ease;
@@ -1940,7 +1955,9 @@
 		grid-area: 1 / 1;
 	}
 	.sing-label {
-		color: rgb(255 255 255 / 0.75);
+		color: rgb(255 255 255 / 0.84);
+		font-size: 14px;
+		font-weight: 500;
 	}
 	.progress {
 		position: relative;
@@ -1992,39 +2009,77 @@
 	.quality-badge:active {
 		opacity: 0.6;
 	}
-	.quality-icon {
-		width: 18px;
-		height: 10px;
-		flex-shrink: 0;
-		opacity: 0.9;
-	}
 	.badge-text {
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
-	/* Subtle crossfade notice: clean inline status text between timestamps (non-badge, non-clickable) */
+	/* Subtle crossfade notice: Apple-style shimmer sweep + gentle icon pulse between timestamps */
 	.fade-notice {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 5px;
-		color: rgb(255 255 255 / 0.52);
-		font-size: 10.5px;
+		gap: 6px;
+		color: rgb(255 255 255 / 0.84);
+		font-size: 14px;
 		font-weight: 500;
 		letter-spacing: 0.01em;
 		text-transform: none;
-		max-width: 200px;
+		max-width: 210px;
 		user-select: none;
 	}
 	.fade-notice :global(svg) {
-		opacity: 0.75;
+		opacity: 0.85;
 		flex-shrink: 0;
+		animation: mixPulse 2.2s ease-in-out infinite;
 	}
 	.fade-notice-text {
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+		background: linear-gradient(
+			90deg,
+			rgb(255 255 255 / 0.52) 0%,
+			rgb(255 255 255 / 0.52) 38%,
+			rgb(255 255 255 / 0.98) 50%,
+			rgb(255 255 255 / 0.52) 62%,
+			rgb(255 255 255 / 0.52) 100%
+		);
+		background-size: 300% 100%;
+		background-position: 100% 0;
+		-webkit-background-clip: text;
+		background-clip: text;
+		color: transparent;
+		animation: mixShimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+	}
+	@keyframes mixShimmer {
+		0% {
+			background-position: 100% 0;
+		}
+		100% {
+			background-position: 0% 0;
+		}
+	}
+	@keyframes mixPulse {
+		0%,
+		100% {
+			opacity: 0.65;
+			transform: scale(0.96);
+		}
+		50% {
+			opacity: 1;
+			transform: scale(1.06);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.fade-notice :global(svg) {
+			animation: none;
+		}
+		.fade-notice-text {
+			animation: none;
+			background: none;
+			color: rgb(255 255 255 / 0.68);
+		}
 	}
 	.quality {
 		font-size: 11px;
@@ -2043,36 +2098,41 @@
 		color: #ffd60a;
 	}
 
-	/* ---- audio specs modal ---------------------------------------------------- */
+	/* ---- audio specs modal (Apple iOS inset-grouped sheet) ------------------- */
 	.specs-overlay {
 		position: absolute;
 		inset: 0;
 		z-index: 60;
-		background: rgb(0 0 0 / 0.45);
-		backdrop-filter: blur(8px);
-		-webkit-backdrop-filter: blur(8px);
+		background: rgb(0 0 0 / 0.6);
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		padding: 20px;
+		padding: 16px;
 	}
 	.specs-sheet {
 		width: 100%;
 		max-width: 360px;
-		background: rgba(30, 30, 34, 0.9);
-		backdrop-filter: blur(28px);
-		-webkit-backdrop-filter: blur(28px);
-		border: 0.5px solid rgb(255 255 255 / 0.2);
-		border-radius: 20px;
-		padding: 20px;
-		box-shadow: 0 16px 40px rgb(0 0 0 / 0.5);
+		max-height: calc(100% - 16px);
+		overflow-y: auto;
+		background: rgb(28 28 30 / 0.96);
+		border: 0.5px solid rgb(255 255 255 / 0.16);
+		border-radius: 24px;
+		padding: 18px 16px 16px;
+		box-shadow:
+			0 24px 64px rgb(0 0 0 / 0.55),
+			inset 0 0.5px 0 rgb(255 255 255 / 0.14);
 		color: #fff;
+		scrollbar-width: none;
+	}
+	.specs-sheet::-webkit-scrollbar {
+		display: none;
 	}
 	.specs-header {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		margin-bottom: 16px;
+		padding: 0 2px;
 	}
 	.specs-title-row {
 		display: flex;
@@ -2081,106 +2141,127 @@
 	}
 	.specs-title-row h3 {
 		margin: 0;
-		font-size: 15px;
+		font-size: 17px;
 		font-weight: 700;
+		letter-spacing: -0.015em;
 	}
 	.specs-badge {
 		font-size: 10px;
-		font-weight: 700;
-		letter-spacing: 0.05em;
+		font-weight: 600;
+		letter-spacing: 0.03em;
 		text-transform: uppercase;
-		padding: 2px 6px;
-		border-radius: 4px;
-		background: #fff;
-		color: #000;
+		padding: 2px 7px;
+		border-radius: 999px;
+		background: rgb(255 255 255 / 0.14);
+		border: 0.5px solid rgb(255 255 255 / 0.18);
+		color: rgb(255 255 255 / 0.92);
 	}
 	.specs-close {
 		width: 28px;
 		height: 28px;
 		border-radius: 50%;
 		background: rgb(255 255 255 / 0.12);
-		color: rgb(255 255 255 / 0.8);
+		color: rgb(255 255 255 / 0.78);
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		cursor: pointer;
+		transition:
+			background 0.15s ease,
+			color 0.15s ease;
 	}
 	.specs-close:hover {
 		background: rgb(255 255 255 / 0.22);
 		color: #fff;
 	}
-	.quality-pick {
-		margin-bottom: 14px;
+	.specs-section + .specs-section {
+		margin-top: 14px;
 	}
-	.quality-options {
-		display: grid;
-		gap: 6px;
-		margin-top: 6px;
-	}
-	.quality-options button {
-		display: flex;
-		flex-direction: column;
-		align-items: flex-start;
-		gap: 1px;
-		width: 100%;
-		padding: 9px 12px;
-		border-radius: 10px;
-		background: rgb(255 255 255 / 0.06);
-		border: 0.5px solid rgb(255 255 255 / 0.08);
-		color: #fff;
-		text-align: left;
-	}
-	.quality-options button.on {
-		background: color-mix(in srgb, var(--accent) 22%, rgb(255 255 255 / 0.06));
-		border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-	}
-	.quality-options button:disabled {
-		opacity: 0.6;
-	}
-	.quality-label {
-		font-size: 14px;
-		font-weight: 500;
-	}
-	.quality-options small {
-		font-size: 12px;
-		color: rgb(255 255 255 / 0.55);
-	}
-	.specs-grid {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 8px;
-		margin-bottom: 14px;
-	}
-	.spec-card {
-		background: rgb(255 255 255 / 0.06);
-		border: 0.5px solid rgb(255 255 255 / 0.08);
-		border-radius: 12px;
-		padding: 8px 10px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	.spec-label {
-		font-size: 10.5px;
-		color: rgb(255 255 255 / 0.5);
-		font-weight: 500;
-	}
-	.spec-val {
-		font-size: 12.5px;
-		color: #fff;
+	.specs-section-title {
+		display: block;
+		padding: 0 12px 6px;
+		font-size: 11px;
 		font-weight: 600;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+		color: rgb(255 255 255 / 0.48);
 	}
-	.spec-val.highlight {
-		color: color-mix(in srgb, var(--accent, #30d158) 75%, #fff 25%);
+	.specs-group {
+		margin: 0;
+		background: rgb(255 255 255 / 0.07);
+		border: 0.5px solid rgb(255 255 255 / 0.08);
+		border-radius: 14px;
+		overflow: hidden;
 	}
-	.specs-footer {
+	.specs-row {
+		position: relative;
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 9px 14px;
+		font-size: 13px;
+	}
+	.specs-row + .specs-row::before {
+		content: "";
+		position: absolute;
+		top: 0;
+		left: 14px;
+		right: 0;
+		height: 0.5px;
+		background: rgb(255 255 255 / 0.1);
+	}
+	.quality-option {
+		width: 100%;
+		color: #fff;
+		text-align: left;
+		transition: background 0.15s ease;
+	}
+	.quality-option:hover:not(:disabled) {
+		background: rgb(255 255 255 / 0.06);
+	}
+	.quality-option:disabled {
+		opacity: 0.55;
+	}
+	.quality-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		min-width: 0;
+	}
+	.quality-label {
+		font-size: 13.5px;
+		font-weight: 500;
+		color: #fff;
+	}
+	.quality-option small {
 		font-size: 11.5px;
-		color: rgb(255 255 255 / 0.65);
-		padding-top: 10px;
-		border-top: 0.5px solid rgb(255 255 255 / 0.1);
+		color: rgb(255 255 255 / 0.5);
+	}
+	.quality-check {
+		color: var(--accent, #fa2d48);
+		display: flex;
+		align-items: center;
+		flex-shrink: 0;
+	}
+	.specs-list dt {
+		color: rgb(255 255 255 / 0.58);
+		font-weight: 400;
+		flex-shrink: 0;
+	}
+	.specs-list dd {
+		margin: 0;
+		color: #fff;
+		font-weight: 500;
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.specs-list dd.highlight {
+		color: color-mix(in srgb, var(--accent, #30d158) 72%, #fff 28%);
+		font-weight: 600;
 	}
 
 	/* ---- transport ------------------------------------------------------------ */
@@ -2273,6 +2354,10 @@
 		width: 100%;
 		height: 100%;
 	}
+	.panel-fill {
+		position: absolute;
+		inset: 0;
+	}
 	.nothing {
 		flex: 1;
 		display: grid;
@@ -2286,7 +2371,7 @@
 	/* ---- phones --------------------------------------------------------------- */
 	@media (max-width: 899px) {
 		.np {
-			border-radius: 28px 28px 0 0;
+			border-radius: 24px 24px 0 0;
 		}
 		.layout {
 			flex-direction: column;
@@ -2340,7 +2425,6 @@
 				transparent calc(100% - 178px),
 				transparent 100%
 			);
-			transition: mask-image 0.45s ease, -webkit-mask-image 0.45s ease;
 		}
 		.controls.panel-open {
 			flex: 0 0 auto;
@@ -2392,8 +2476,31 @@
 			position: absolute;
 			left: 20px;
 			top: 16px;
+		}
+		.sing-corner {
+			position: absolute;
+			right: max(20px, env(safe-area-inset-right));
+			bottom: max(20px, env(safe-area-inset-bottom));
+			z-index: 20;
+			width: 40px;
+			height: 40px;
 			border-radius: 50%;
-			background: rgb(255 255 255 / 0.1);
+			display: grid;
+			place-items: center;
+			color: #fff;
+			background: rgb(255 255 255 / 0.16);
+			backdrop-filter: blur(20px);
+			-webkit-backdrop-filter: blur(20px);
+			transition:
+				background-color 0.2s ease,
+				color 0.2s ease;
+		}
+		.sing-corner.on {
+			background: rgb(255 255 255 / 0.9);
+			color: #000;
+		}
+		.sing-corner:disabled {
+			cursor: wait;
 		}
 		.dismiss :global(svg) {
 			display: block;

@@ -28,6 +28,7 @@ from yt_dlp import YoutubeDL
 from ytmusicapi import YTMusic
 
 from config import settings
+from providers import PlaybackRecording
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,7 @@ class StreamInfo:
     source_title: str = ""  # what YouTube calls the video
     source_artist: str = ""  # YouTube uploader / channel
     size_bytes: int | None = None
+    source_video_id: str = ""  # Preserved when video_id becomes a request/cache alias.
 
     def with_metadata(self, title: str | None, artist: str | None) -> StreamInfo:
         """Return a copy whose title/artist are overridden when given."""
@@ -233,6 +235,7 @@ class _YtDlp:
             size_bytes = None
         return StreamInfo(
             video_id=video_id,
+            source_video_id=str(info.get("id") or video_id),
             title=source_title,
             artist=source_artist,
             duration_s=info.get("duration"),
@@ -563,7 +566,11 @@ class YTMusicStreamService:
         if not seeds:
             return []
 
-        results = await asyncio.gather(*(self._get_radio_for_video_cached(vid, limit=25) for vid in seeds))
+        # One seed (a station) has to fill the whole list from its own mix.
+        per_seed = max(25, limit) if len(seeds) == 1 else 25
+        results = await asyncio.gather(
+            *(self._get_radio_for_video_cached(vid, limit=per_seed) for vid in seeds)
+        )
 
         score: Counter = Counter()
         info: dict[str, dict] = {}
@@ -644,13 +651,37 @@ class YTMusicStreamService:
         """
         def _fetch():
             yt = getattr(self, "_yt_client", None) or YTMusic()
-            return yt.get_song(video_id)
+            song = yt.get_song(video_id)
+            if isinstance(song, dict) and isinstance(song.get("videoDetails"), dict):
+                return song
+            watch = yt.get_watch_playlist(videoId=video_id, limit=1)
+            tracks = (watch or {}).get("tracks") if isinstance(watch, dict) else None
+            if isinstance(tracks, list) and tracks and isinstance(tracks[0], dict):
+                return {"_watch_track": tracks[0]}
+            return song
 
         try:
             data = await self._run_blocking(_fetch, what="track metadata")
         except Exception as exc:  # noqa: BLE001 - metadata is best-effort
             logger.warning("YTMusic metadata failed for %s: %s", video_id, exc)
             return None
+        if isinstance(data, dict) and isinstance(data.get("_watch_track"), dict):
+            wt = data["_watch_track"]
+            title = str(wt.get("title") or "").strip()
+            if not title:
+                return None
+            duration = 0
+            length = str(wt.get("length") or "")
+            if length and all(part.isdigit() for part in length.split(":")):
+                for part in length.split(":"):
+                    duration = duration * 60 + int(part)
+            return {
+                "videoId": video_id,
+                "title": title,
+                "artists": wt.get("artists") or [],
+                "duration_seconds": duration,
+                "thumbnails": wt.get("thumbnail") or wt.get("thumbnails") or [],
+            }
         details = (data or {}).get("videoDetails") if isinstance(data, dict) else None
         if not isinstance(details, dict):
             return None
@@ -759,6 +790,10 @@ class YTMusicStreamService:
             logger.warning("YTMusic radio playlists failed: %s", e)
             return []
 
+    async def stream_info(self, video_id: str, fmt: str = "opus") -> StreamInfo:
+        """Resolved audio URL (+ the headers it needs) for *video_id*, from the cache when warm."""
+        return await self._resolve(video_id, None, None, fmt)
+
     async def search_videos(self, query: str, limit: int = 10) -> list[dict]:
         return await self._run_blocking(_YtDlp.search_videos, query, limit, what="search")
 
@@ -785,6 +820,7 @@ class YTMusicStreamService:
         title: str | None = None,
         artist: str | None = None,
         fmt: str = "opus",
+        recording: PlaybackRecording | None = None,
     ) -> tuple[AsyncIterator[bytes], dict[str, str], int]:
         """Proxy the audio bytes for *video_id*.
 
@@ -796,13 +832,13 @@ class YTMusicStreamService:
         requested = _parse_range(range_header)
         if range_header and requested is None:
             # Suffix or multi-part ranges: rare, so pass them through as they are.
-            return await self._proxy_single(info, range_header, fmt)
+            return await self._proxy_single(info, range_header, fmt, recording)
 
         start, end = requested or (0, None)
         first_end = start + _UPSTREAM_RANGE_BYTES - 1
         if end is not None:
             first_end = min(first_end, end)
-        upstream = await self._open_upstream("GET", info, f"bytes={start}-{first_end}", fmt)
+        upstream = await self._open_upstream("GET", info, f"bytes={start}-{first_end}", fmt, recording)
         content_range = _CONTENT_RANGE.match(upstream.headers.get("Content-Range", ""))
         if upstream.status_code != 206 or content_range is None:
             # Upstream ignored the range: what it sent is already the whole answer
@@ -810,7 +846,7 @@ class YTMusicStreamService:
             if range_header is None and upstream.status_code == 200:
                 return _relay(upstream), _pick_headers(upstream.headers, _STREAM_RESPONSE_HEADERS), 200
             await upstream.aclose()
-            return await self._proxy_single(info, range_header, fmt)
+            return await self._proxy_single(info, range_header, fmt, recording)
 
         total = int(content_range.group(3))
         last = total - 1 if end is None else min(end, total - 1)
@@ -840,7 +876,7 @@ class YTMusicStreamService:
                     # 403 is in the cache, not in this closure's `info`.
                     current = await self._resolve(video_id, title, artist, fmt)
                     chunk_end = min(position + _UPSTREAM_RANGE_BYTES - 1, last)
-                    response = await self._open_upstream("GET", current, f"bytes={position}-{chunk_end}", fmt)
+                    response = await self._open_upstream("GET", current, f"bytes={position}-{chunk_end}", fmt, recording)
             finally:
                 if response is not None:
                     await response.aclose()
@@ -848,10 +884,10 @@ class YTMusicStreamService:
         return _chunks(), headers, 206 if range_header is not None else 200
 
     async def _proxy_single(
-        self, info: StreamInfo, range_header: str | None, fmt: str
+        self, info: StreamInfo, range_header: str | None, fmt: str, recording: PlaybackRecording | None
     ) -> tuple[AsyncIterator[bytes], dict[str, str], int]:
         """Relay one upstream request as is (no splitting into ranges)."""
-        upstream = await self._open_upstream("GET", info, range_header, fmt)
+        upstream = await self._open_upstream("GET", info, range_header, fmt, recording)
         return _relay(upstream), _pick_headers(upstream.headers, _STREAM_RESPONSE_HEADERS), upstream.status_code
 
     async def proxy_head(
@@ -891,6 +927,7 @@ class YTMusicStreamService:
         info: StreamInfo,
         range_header: str | None = None,
         fmt: str = "opus",
+        recording: PlaybackRecording | None = None,
     ) -> httpx.Response:
         """Open the upstream audio URL.
 
@@ -931,6 +968,9 @@ class YTMusicStreamService:
                     request=req,
                     response=upstream,
                 )
+            if recording is not None:
+                valid_id = re.fullmatch(r"[A-Za-z0-9_-]{11}", info.source_video_id)
+                recording.observe("yt:" + info.source_video_id if valid_id else None)
             return upstream
 
         raise AssertionError("unreachable")  # pragma: no cover

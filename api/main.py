@@ -16,8 +16,10 @@ from fastapi.staticfiles import StaticFiles
 
 import auth
 import db
+from auto_mix import AutoMix
 from config import BASE_DIR, settings
 from errors import SubsonicError
+from karaoke import KaraokeService
 from lastfm import LastfmService
 from providers.flac_bridge import FlacBridge
 from providers.spotapi_client import SpotApiClient
@@ -42,13 +44,18 @@ async def lifespan(app: FastAPI):
     spotify = SpotApiClient()
     ytmusic = YTMusicStreamService(http)
     flac = FlacBridge(http)
+    auto_mix = AutoMix()
+    stream_service = StreamService(http, spotify, ytmusic, flac)
+    karaoke = KaraokeService(stream_service)
     asyncio.create_task(flac.warm_manifests())
     app.state.services = {
         "http": http,
         "spotify": spotify,
         "ytmusic": ytmusic,
         "flac": flac,
-        "stream": StreamService(http, spotify, ytmusic, flac),
+        "stream": stream_service,
+        "karaoke": karaoke,
+        "auto_mix": auto_mix,
         "lastfm": LastfmService(http),
     }
     logger.info(
@@ -62,6 +69,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await karaoke.close()
+        await auto_mix.close()
         await http.aclose()
 
 

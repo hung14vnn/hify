@@ -8,8 +8,8 @@ import logging
 import re
 import socket
 import unicodedata
-from typing import AsyncIterator
-from urllib.parse import urljoin, urlsplit
+from typing import Any, AsyncIterator
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 from fastapi.responses import StreamingResponse
@@ -18,8 +18,9 @@ from config import settings
 from errors import SubsonicError
 from models import song_from_spotify, song_from_yt
 import db
+from providers import PlaybackRecording, start_lookup
 from providers.flac_bridge import FlacBridge
-from providers.meta import get_song, remember
+from providers.meta import get_library_song, remember
 from providers.spotapi_client import SpotApiClient
 from providers.ytmusic_stream_service import YTMusicStreamService
 
@@ -27,6 +28,64 @@ logger = logging.getLogger(__name__)
 
 _STREAM_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
 _MAX_REDIRECTS = 3
+
+
+def _content_disposition(artist: str, title: str, content_type: str) -> str:
+    ext = "flac" if "flac" in content_type else ("opus" if ("webm" in content_type or "ogg" in content_type) else ("m4a" if "mp4" in content_type else "mp3"))
+    name = f"{artist} - {title}".strip(" -") or "track"
+    # The plain `filename` must be ASCII: header values are latin-1, and \w alone keeps
+    # letters such as "ơ"/"ư", which made every Vietnamese title a 500. Strip the
+    # accents for it; the full name still goes in `filename*`.
+    folded = unicodedata.normalize("NFKD", name.replace("đ", "d").replace("Đ", "D"))
+    folded = folded.encode("ascii", "ignore").decode("ascii")
+    safe_ascii = re.sub(r"[^\w\s.-]", "", folded, flags=re.ASCII).strip() or "track"
+    filename_ascii = f"{safe_ascii}.{ext}"
+    filename_utf8 = quote(f"{name}.{ext}")
+    return f'attachment; filename="{filename_ascii}"; filename*=UTF-8\'\'{filename_utf8}'
+
+
+def _ffmpeg_output(content_type: str, seeking: bool) -> tuple[str, str, str]:
+    """(codec, muxer, Content-Type) for an ffmpeg remux, keeping the source codec.
+
+    Every output here restarts its timestamps at 0 after `-ss` (verified with
+    ffprobe), which the player relies on to add its own offset.
+    - FLAC: a stream copy keeps the source's frame numbers and STREAMINFO, so a seeked
+      stream claims to start at the offset with the full length, and browsers disagree
+      on the clock. Re-encoding is still bit-exact and ~100x realtime at 24/192.
+    - AAC (the lossless source's HIGH, YouTube m4a): copied into ADTS. It used to be
+      re-encoded to FLAC, several times the bytes for no quality gain.
+    - Opus/Vorbis (YouTube webm): copied into Ogg, which also gets the right length.
+    """
+    ct = (content_type or "").lower()
+    if "flac" in ct:
+        return ("flac" if seeking else "copy"), "flac", "audio/flac"
+    # YouTube's StreamInfo carries the file extension ("m4a", "webm"), not a MIME type.
+    if "mp4" in ct or "aac" in ct or "m4a" in ct:
+        return "copy", "adts", "audio/aac"
+    if "mpeg" in ct or "mp3" in ct:
+        return "copy", "mp3", "audio/mpeg"
+    if "webm" in ct or "ogg" in ct or "opus" in ct:
+        return "copy", "ogg", "audio/ogg"
+    # Unknown codec: a lossless FLAC encode always plays.
+    return "flac", "flac", "audio/flac"
+
+
+def is_ios_user_agent(ua: str | None) -> bool:
+    if not ua:
+        return False
+    low = ua.lower()
+    return any(x in low for x in ("iphone", "ipad", "ipod", "cfnetwork", "applecoremedia"))
+
+
+def _effective_fmt(format_param: str | None, user_agent: str | None) -> str:
+    if format_param:
+        low = format_param.lower().strip()
+        if low in {"m4a", "aac", "mp4"}:
+            return "m4a"
+        if low in {"opus", "webm", "ogg"}:
+            return "opus"
+        return low
+    return "m4a" if is_ios_user_agent(user_agent) else settings.yt_format
 
 
 def _blocked_ip(raw: str) -> bool:
@@ -110,13 +169,21 @@ class StreamService:
         self._spotify = spotify
         self._ytmusic = ytmusic
         self._flac = flac
+        self._pending_metadata: dict[str, asyncio.Task[dict | None]] = {}
 
     # --- metadata ----------------------------------------------------------
 
-    async def song_meta(self, song_id: str) -> dict | None:
-        cached = get_song(song_id)
+    async def song_meta(self, song_id: str, user_id: str | None = None) -> dict | None:
+        cached = get_library_song(song_id, user_id)
         if cached is not None:
             return cached
+        # Stream and now-playing requests can arrive together for a cold track.
+        task = self._pending_metadata.get(song_id)
+        if task is None:
+            task = start_lookup(self._pending_metadata, song_id, self._fetch_song_meta(song_id))
+        return await asyncio.shield(task)
+
+    async def _fetch_song_meta(self, song_id: str) -> dict | None:
         if song_id.startswith("st-"):
             track_id = song_id[3:]
             if not track_id:
@@ -255,23 +322,31 @@ class StreamService:
         content_type: str,
         extra_headers: dict[str, str] | None = None,
         time_offset: float | None = None,
+        user_agent: str | None = None,
     ) -> StreamingResponse:
+        seeking = bool(time_offset and time_offset > 0)
         cmd = ["ffmpeg", "-loglevel", "error"]
-        if time_offset and time_offset > 0:
+        if user_agent:
+            cmd.extend(["-user_agent", user_agent])
+        if seeking:
             cmd.extend(["-ss", f"{time_offset:.2f}"])
+        codec, muxer, out_type = _ffmpeg_output(content_type, seeking)
         cmd.extend([
             "-i", url,
-            "-c:a", "copy",
-            "-f", "flac",
+            "-c:a", codec,
+            "-f", muxer,
             "pipe:1",
         ])
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
         async def body() -> AsyncIterator[bytes]:
+            # Spawned here, not before the response: a client that aborts first (fast
+            # scrubbing cancels every previous seek) never starts iterating, and a
+            # process spawned outside would never reach this cleanup. stderr is
+            # discarded: an undrained pipe fills up and blocks ffmpeg mid-stream.
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
             try:
                 while True:
                     chunk = await proc.stdout.read(64 * 1024)
@@ -292,7 +367,7 @@ class StreamService:
                             pass
 
         headers = {
-            "Content-Type": content_type,
+            "Content-Type": out_type,
             "Content-Encoding": "identity",
             "Accept-Ranges": "none",
         }
@@ -303,15 +378,34 @@ class StreamService:
             body(),
             status_code=200,
             headers=headers,
-            media_type=content_type,
+            media_type=out_type,
         )
 
-    async def _proxy_yt(self, video_id: str, range_header: str | None) -> StreamingResponse:
+    async def _proxy_yt(
+        self,
+        video_id: str,
+        range_header: str | None,
+        time_offset: float | None = None,
+        fmt: str | None = None,
+        recording: PlaybackRecording | None = None,
+    ) -> StreamingResponse:
+        format_name = fmt or settings.yt_format
+        if time_offset and time_offset > 0:
+            # The player asked for a server-side seek (it took this for a FLAC stream).
+            # Ignoring the offset would play from 0:00 while its clock shows the offset,
+            # so cut the YouTube audio here too, as the same restart-at-0 FLAC stream.
+            info = await self._ytmusic.stream_info(video_id, fmt=format_name)
+            return await self._proxy_ffmpeg(
+                info.audio_url,
+                info.content_type,
+                time_offset=time_offset,
+                user_agent=info.http_headers.get("User-Agent"),
+            )
         last_error: Exception | None = None
         for attempt in range(3):
             try:
                 chunks, headers, status = await self._ytmusic.proxy_stream(
-                    video_id, range_header=range_header, fmt=settings.yt_format
+                    video_id, range_header=range_header, fmt=format_name, recording=recording
                 )
                 break
             except httpx.HTTPStatusError as exc:
@@ -337,24 +431,38 @@ class StreamService:
         range_header: str | None,
         user_id: str | None = None,
         time_offset: float | None = None,
+        user_agent: str | None = None,
+        format: str | None = None,
+        recording: PlaybackRecording | None = None,
+        quality_override: str | None = None,
     ) -> StreamingResponse:
+        effective_fmt = _effective_fmt(format, user_agent)
+        yt_kwargs: dict[str, Any] = {}
+        if recording is not None:
+            yt_kwargs["recording"] = recording
+        if time_offset is not None:
+            yt_kwargs["time_offset"] = time_offset
+        if effective_fmt != settings.yt_format:
+            yt_kwargs["fmt"] = effective_fmt
+
         if song_id.startswith("kr-"):
             raise SubsonicError(70, "Karaoke is not available")
         if song_id.startswith("ytv-"):
             if not re.fullmatch(r"[A-Za-z0-9_-]{11}", song_id[4:]):
                 raise SubsonicError(70, "Invalid YouTube video id")
-            return await self._proxy_yt(song_id, range_header)
+            return await self._proxy_yt(song_id, range_header, **yt_kwargs)
         is_yt = song_id.startswith("yt-")
         if not is_yt and not song_id.startswith("st-"):
             raise SubsonicError(70, "Invalid id type")
         quality = (
-            await db.get_quality(user_id) if user_id else settings.eclipse_quality
+            quality_override
+            or (await db.get_quality(user_id) if user_id else settings.eclipse_quality)
         )
-        meta = await self.song_meta(song_id)
+        meta = await self.song_meta(song_id, user_id)
         if meta is None:
             if is_yt:
                 # No metadata means the FLAC bridge cannot be searched; play YouTube.
-                return await self._proxy_yt(song_id[3:], range_header)
+                return await self._proxy_yt(song_id[3:], range_header, **yt_kwargs)
             raise SubsonicError(70, "Song not found")
         artist = self._artist(meta)
         title = str(meta.get("title") or "")
@@ -367,12 +475,26 @@ class StreamService:
             flac_duration = None
         else:
             flac_artist, flac_title, flac_duration = artist, title, duration
-        flac = await self._flac.resolve(
-            artist=flac_artist,
-            title=flac_title,
-            duration_s=flac_duration,
-            quality=quality,
+        # LOW: data saver, straight to YouTube (yt-dlp) without asking the lossless source.
+        flac = (
+            None
+            if quality == db.YT_ONLY_QUALITY
+            else await self._flac.resolve(
+                artist=flac_artist,
+                title=flac_title,
+                duration_s=flac_duration,
+                quality=quality,
+            )
         )
+        if not flac and is_yt and quality != db.YT_ONLY_QUALITY and "," in flac_artist:
+            primary_artist = flac_artist.split(",", 1)[0].strip()
+            if primary_artist:
+                flac = await self._flac.resolve(
+                    artist=primary_artist,
+                    title=flac_title,
+                    duration_s=flac_duration,
+                    quality=quality,
+                )
         if flac:
             try:
                 quality_headers: dict[str, str] = {}
@@ -381,17 +503,116 @@ class StreamService:
                 if flac.sample_rate:
                     quality_headers["X-Audio-Sample-Rate"] = str(flac.sample_rate)
                 if flac.is_dash or (time_offset and time_offset > 0):
-                    return await self._proxy_ffmpeg(
+                    response = await self._proxy_ffmpeg(
                         flac.url, flac.content_type, quality_headers, time_offset=time_offset
                     )
-                return await self._proxy_direct(
-                    flac.url, range_header, flac.content_type, quality_headers
-                )
+                else:
+                    response = await self._proxy_direct(
+                        flac.url, range_header, flac.content_type, quality_headers
+                    )
+                if recording is not None:
+                    recording.observe(flac.recording_key)
+                return response
             except (httpx.HTTPError, ValueError, SubsonicError, OSError) as exc:
                 logger.warning("flac_bridge: proxy failed, falling back to YT: %s", exc)
         if is_yt:
-            return await self._proxy_yt(song_id[3:], range_header)
+            return await self._proxy_yt(song_id[3:], range_header, **yt_kwargs)
         info = await self._ytmusic.search(
-            artist, title, fmt=settings.yt_format, expected_duration_s=duration
+            artist, title, fmt=effective_fmt, expected_duration_s=duration
         )
-        return await self._proxy_yt(info.video_id, range_header)
+        return await self._proxy_yt(info.video_id, range_header, **yt_kwargs)
+
+    async def download(
+        self,
+        song_id: str,
+        range_header: str | None = None,
+        lossless: bool = False,
+        user_id: str | None = None,
+        user_agent: str | None = None,
+        format: str | None = None,
+    ) -> StreamingResponse:
+        """Download stream: if lossless=True, resolves through FLAC bridge first (TIDAL Hi-Res),
+        falling back to yt-dlp. If lossless=False, downloads directly through yt-dlp."""
+        effective_fmt = _effective_fmt(format, user_agent)
+        yt_kwargs: dict[str, Any] = {}
+        if effective_fmt != settings.yt_format:
+            yt_kwargs["fmt"] = effective_fmt
+
+        if song_id.startswith("kr-"):
+            raise SubsonicError(70, "Karaoke is not available")
+        if song_id.startswith("ytv-"):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", song_id[4:]):
+                raise SubsonicError(70, "Invalid YouTube video id")
+            resp = await self._proxy_yt(song_id, range_header, **yt_kwargs)
+            default_content_type = "audio/mp4" if effective_fmt == "m4a" else "audio/webm"
+            content_type = resp.headers.get("Content-Type", default_content_type)
+            resp.headers["Content-Disposition"] = _content_disposition("YouTube", song_id[4:], content_type)
+            return resp
+
+        is_yt = song_id.startswith("yt-")
+        if not is_yt and not song_id.startswith("st-"):
+            raise SubsonicError(70, "Invalid id type")
+
+        meta = await self.song_meta(song_id, user_id)
+        if meta is None:
+            if is_yt:
+                video_id = song_id[3:]
+                resp = await self._proxy_yt(video_id, range_header, **yt_kwargs)
+                default_content_type = "audio/mp4" if effective_fmt == "m4a" else "audio/webm"
+                content_type = resp.headers.get("Content-Type", default_content_type)
+                resp.headers["Content-Disposition"] = _content_disposition("YouTube", video_id, content_type)
+                return resp
+            raise SubsonicError(70, "Song not found")
+
+        artist = self._artist(meta)
+        title = str(meta.get("title") or "")
+        duration = meta.get("duration")
+
+        if lossless:
+            quality = (
+                await db.get_quality(user_id) if user_id else settings.eclipse_quality
+            )
+            if is_yt:
+                flac_artist = _clean_artist(artist)
+                flac_title = _clean_youtube_title(title, artist)
+                flac_duration = None
+            else:
+                flac_artist, flac_title, flac_duration = artist, title, duration
+            flac = await self._flac.resolve(
+                artist=flac_artist,
+                title=flac_title,
+                duration_s=flac_duration,
+                quality=quality,
+            )
+            if flac:
+                try:
+                    disposition = _content_disposition(artist, title, flac.content_type)
+                    quality_headers = {"Content-Disposition": disposition}
+                    if flac.bit_depth:
+                        quality_headers["X-Audio-Bit-Depth"] = str(flac.bit_depth)
+                    if flac.sample_rate:
+                        quality_headers["X-Audio-Sample-Rate"] = str(flac.sample_rate)
+                    if flac.is_dash:
+                        return await self._proxy_ffmpeg(
+                            flac.url, flac.content_type, quality_headers
+                        )
+                    return await self._proxy_direct(
+                        flac.url, range_header, flac.content_type, quality_headers
+                    )
+                except (httpx.HTTPError, ValueError, SubsonicError, OSError) as exc:
+                    logger.warning("flac_bridge: download proxy failed, falling back to YT: %s", exc)
+
+        # Fallback or standard download: yt-dlp (YouTube Music)
+        if is_yt:
+            video_id = song_id[3:]
+        else:
+            info = await self._ytmusic.search(
+                artist, title, fmt=effective_fmt, expected_duration_s=duration
+            )
+            video_id = info.video_id
+
+        resp = await self._proxy_yt(video_id, range_header, **yt_kwargs)
+        default_content_type = "audio/mp4" if effective_fmt == "m4a" else "audio/webm"
+        content_type = resp.headers.get("Content-Type", default_content_type)
+        resp.headers["Content-Disposition"] = _content_disposition(artist, title, content_type)
+        return resp

@@ -169,6 +169,21 @@ describe('WebAudioOutput', () => {
 		output.dispose();
 	});
 
+	it('splices the karaoke vocal-cut stage in only while enabled', async () => {
+		const { output, ctx, path } = await load();
+		expect(path().some((n) => n.kind === 'splitter' || n.kind === 'merger')).toBe(false);
+
+		output.setKaraoke(true);
+		expect(path().some((n) => n.kind === 'splitter')).toBe(true);
+		expect(path().some((n) => n.kind === 'merger')).toBe(true);
+		expect(path()).toContain(ctx.destination);
+
+		output.setKaraoke(false);
+		expect(path().some((n) => n.kind === 'splitter' || n.kind === 'merger')).toBe(false);
+		expect(path()).toContain(ctx.destination);
+		output.dispose();
+	});
+
 	it('crossfades two elements with equal-power curves and resets a cut', async () => {
 		const { output, ctx } = await load();
 		const a = document.createElement('audio');

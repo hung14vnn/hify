@@ -4,7 +4,11 @@
 	type AmLyricsElement = HTMLElement & {
 		currentTime: number;
 		duration: number;
-		fetchLyrics?: () => void;
+		fetchLyrics?: () => Promise<void> | void;
+		updateComplete?: Promise<unknown>;
+		/** Lit state, private in its typings but readable at runtime. */
+		lyrics?: unknown[];
+		isLoading?: boolean;
 	};
 
 	interface Props {
@@ -17,10 +21,12 @@
 		isrc?: string;
 		maxFps?: number;
 		onseek?: (seconds: number) => void;
+		/** am-lyrics found nothing (or couldn't load): the caller falls back. */
+		onunavailable?: () => void;
 	}
 
 	const AM_LYRICS_CDN_URL =
-		"https://cdn.jsdelivr.net/npm/@uimaxbai/am-lyrics@1.7.2/dist/src/am-lyrics.min.js";
+		"https://cdn.jsdelivr.net/npm/@uimaxbai/am-lyrics/dist/src/am-lyrics.min.js";
 
 
 	let cdnPromise: Promise<void> | null = null;
@@ -74,6 +80,7 @@
 		isrc = "",
 		maxFps = 60,
 		onseek = () => {},
+		onunavailable = () => {},
 	}: Props = $props();
 
 	/**
@@ -90,8 +97,10 @@
 	const durationMs = $derived(
 		durationSeconds > 0 ? Math.round(durationSeconds * 1000) : 0,
 	);
+	// Rounded: the player swaps the metadata's whole seconds for the media's exact
+	// float once it loads, which used to refetch (and flash) the lyrics every track.
 	const songKey = $derived(
-		[title, artist, album, isrc, durationSeconds].join("|"),
+		[title, artist, album, isrc, Math.round(durationSeconds)].join("|"),
 	);
 
 	// Clock: không cần reactive, chỉ dùng nội bộ
@@ -213,8 +222,42 @@
 			.download-controls {
 				display: none !important;
 			}
+			@media (max-width: 899px) {
+				.lyrics-line,
+				.lyric-line {
+					font-size: 20px !important;
+					font-weight: 600 !important;
+				}
+			}
 		`;
 		root.appendChild(style);
+	}
+
+	/**
+	 * am-lyrics fetches on its own whenever the song attributes change (its
+	 * `updated()` calls `fetchLyrics()`). Calling `fetchLyrics()` here as well
+	 * aborts that fetch and makes it resolve empty, which used to trip the
+	 * "unavailable" fallback while the real request was still in flight.
+	 * So: let Lit process the attributes, only fetch manually if it skipped,
+	 * then wait for whichever request is running to settle before deciding.
+	 */
+	async function fetchForSong(target: AmLyricsElement, key: string) {
+		try {
+			await target.updateComplete;
+		} catch {
+			/* the element can be torn down while updating */
+		}
+		if (disposed || key !== songKey) return;
+
+		if (!target.isLoading && !target.lyrics?.length) target.fetchLyrics?.();
+
+		const deadline = Date.now() + 30_000;
+		while (!disposed && key === songKey && target.isLoading) {
+			if (Date.now() >= deadline) break;
+			await new Promise((resolve) => setTimeout(resolve, 80));
+		}
+		if (disposed || key !== songKey) return;
+		if (!target.lyrics?.length) onunavailable();
 	}
 
 	// ---------------------------------------------------------------------------
@@ -226,7 +269,10 @@
 			.then(() => {
 				if (!disposed) ready = true;
 			})
-			.catch((error) => console.error(error));
+			.catch((error) => {
+				console.error(error);
+				if (!disposed) onunavailable();
+			});
 
 		// Hiện lại → publish ngay thời gian hiện tại và chạy lại clock nếu đang phát.
 		const onVisibilityChange = () => {
@@ -276,15 +322,16 @@
 		return () => target.removeEventListener("line-click", handleLineClick);
 	});
 
-	// Đổi bài → cập nhật attribute và fetch lời (chỉ một lần mỗi bài)
+	// Đổi bài → cập nhật attribute; am-lyrics tự fetch, ta chỉ chờ kết quả.
 	$effect(() => {
 		const target = element;
 		songKey; // dependency
 		if (!ready || !target) return;
 
 		untrack(() => {
+			const key = songKey;
 			applyAttributes(target);
-			target.fetchLyrics?.();
+			void fetchForSong(target, key).catch(() => {});
 		});
 	});
 
@@ -328,5 +375,11 @@
 		--am-lyrics-inactive-scale: 0.95;
 		--am-lyrics-highlight-color: #fff;
 		--highlight-color: #fff;
+	}
+	@media (max-width: 899px) {
+		.word-synced-host :global(.word-synced-element) {
+			font-size: 20px;
+			font-weight: 600;
+		}
 	}
 </style>

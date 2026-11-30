@@ -134,6 +134,13 @@
 			scrollToPlayingNext();
 		});
 	}
+	const transitionMode = $derived(
+		!player.webAudio || !audioSettings.crossfade
+			? "Off"
+			: audioSettings.autoMix
+				? "AutoMix"
+				: "Crossfade",
+	);
 </script>
 
 <div class="queue">
@@ -170,16 +177,18 @@
 			<Icon name={player.repeat === "one" ? "repeatOne" : "repeat"} size={19} />
 		</button>
 		<button
-			class:on={player.webAudio && audioSettings.crossfade}
-			aria-pressed={player.webAudio && audioSettings.crossfade}
+			class:on={transitionMode !== "Off"}
+			aria-pressed={transitionMode !== "Off"}
 			disabled={!player.webAudio}
 			aria-label={player.webAudio
-				? "Crossfade"
-				: "Crossfade — requires the Web Audio engine (Account › Playback)"}
-			title={player.webAudio ? "Crossfade" : "Crossfade requires the Web Audio engine"}
-			onclick={() => audioSettings.setCrossfade(!audioSettings.crossfade)}
+				? `Transition: ${transitionMode}`
+				: "Transition — requires the Web Audio engine (Account › Playback)"}
+			title={player.webAudio
+				? `Transition: ${transitionMode}`
+				: "Crossfade & AutoMix require the Web Audio engine"}
+			onclick={() => audioSettings.cycleTransition()}
 		>
-			<Icon name="crossfade" size={19} />
+			<Icon name={transitionMode === "AutoMix" ? "autoMix" : "crossfade"} size={19} />
 		</button>
 	</div>
 
@@ -268,7 +277,7 @@
 					in:queueItem={{
 						direction: -1,
 						duration: animateQueueChanges ? 220 : 0,
-						delay: animateQueueChanges ? j * 45 : 0,
+						delay: animateQueueChanges ? Math.min(j, 8) * 45 : 0,
 					}}
 					out:queueItem={{
 						direction: 1,
@@ -276,7 +285,7 @@
 						delay: clearingQueue
 							? 0
 							: animateQueueChanges
-								? j * 45
+								? Math.min(j, 8) * 45
 								: 0,
 					}}
 					animate:flip={{ duration: clearingQueue ? 0 : 500 }}
@@ -354,10 +363,17 @@
 		overflow-x: hidden;
 		display: flex;
 		flex-direction: column;
+		padding-bottom: 16px;
 
 		/* Firefox & W3C Standard: thumb color | track color */
 		scrollbar-width: thin;
 		scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+	}
+	@media (max-width: 899px) {
+		.queue-content {
+			/* Clear the floating playback controls + bottom fade mask in NowPlaying. */
+			padding-bottom: 200px;
+		}
 	}
 	.queue-content > :global(*) {
 		flex-shrink: 0;
@@ -418,18 +434,21 @@
 		padding-right: 4px;
 		flex-shrink: 0;
 	}
+	/* scaleY, not height: animating height re-laid out the queue every frame. */
 	.now-playing-bars .bar {
 		width: 3px;
+		height: 16px;
 		border-radius: 2px;
 		background: #fff;
+		transform-origin: bottom;
 		animation: barBounce 1s ease-in-out infinite alternate;
 	}
-	.now-playing-bars .bar-1 { height: 14px; animation-delay: 0s; }
-	.now-playing-bars .bar-2 { height: 8px; animation-delay: 0.2s; }
-	.now-playing-bars .bar-3 { height: 12px; animation-delay: 0.4s; }
+	.now-playing-bars .bar-1 { transform: scaleY(0.875); animation-delay: 0s; }
+	.now-playing-bars .bar-2 { transform: scaleY(0.5); animation-delay: 0.2s; }
+	.now-playing-bars .bar-3 { transform: scaleY(0.75); animation-delay: 0.4s; }
 	@keyframes barBounce {
-		0% { height: 4px; }
-		100% { height: 16px; }
+		0% { transform: scaleY(0.25); }
+		100% { transform: scaleY(1); }
 	}
 	.now-playing-bars.paused .bar {
 		animation-play-state: paused;

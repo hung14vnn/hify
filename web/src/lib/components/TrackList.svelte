@@ -3,6 +3,9 @@
 	// left open during playback doesn't keep animating rows nobody can see.
 	// One observer is shared by every bars element on the page.
 	let observer: IntersectionObserver | undefined;
+	// Shared by every list on the page: hovering the same row twice must not
+	// start two identical 2-byte probes.
+	const warmed = new Set<string>();
 
 	function pauseOffscreen(node: HTMLElement) {
 		observer ??= new IntersectionObserver((entries) => {
@@ -14,6 +17,7 @@
 </script>
 
 <script lang="ts">
+	import { warmTrack } from '../api';
 	import { artistName, time } from '../format';
 	import { songMenu } from '../menus';
 	import { getPlayer } from '../player.svelte';
@@ -29,6 +33,7 @@
 		variant = 'list',
 		albumArtist,
 		showAlbum = true,
+		showLove = true,
 		onplay,
 		extraMenu,
 		downloadedIds = new Set<string>(),
@@ -42,6 +47,7 @@
 		variant?: 'album' | 'list';
 		albumArtist?: string;
 		showAlbum?: boolean;
+		showLove?: boolean;
 		onplay?: (index: number) => void;
 		extraMenu?: (song: Song, index: number) => MenuItem[];
 		downloadedIds?: Set<string>;
@@ -70,6 +76,7 @@
 	// Songs removed from the library are hidden in place: rows keep their index in
 	// `songs`, which `onplay`/`extraMenu` callers (e.g. playlist removal) rely on.
 	function play(i: number) {
+		clearTimeout(warmTimer);
 		if (onplay) return onplay(i);
 		if (!ui.removedSongs.size) return player.playList(songs, i);
 		const before = songs.slice(0, i).filter((s) => ui.removedSongs.has(s.id)).length;
@@ -78,6 +85,19 @@
 
 	function menu(e: MouseEvent, song: Song, i: number) {
 		ui.openMenu(e, songMenu(song, extraMenu?.(song, i) ?? []));
+	}
+
+	/** Hover/focus is early enough to hide the cold add-on lookup behind the click. */
+	let warmTimer: ReturnType<typeof setTimeout> | undefined;
+	function warm(id: string) {
+		if (warmed.has(id)) return;
+		// A row the pointer merely passes through should not cost an add-on call.
+		clearTimeout(warmTimer);
+		warmTimer = setTimeout(() => {
+			if (warmed.has(id) || player.current?.id === id) return;
+			warmed.add(id);
+			void warmTrack(id);
+		}, 180);
 	}
 
 	const HOLD_MS = 500;
@@ -141,6 +161,8 @@
 			class="row"
 			class:current
 			role="listitem"
+			onpointerenter={(e) => { if (e.pointerType !== 'touch') warm(song.id); }}
+			onfocusin={(e) => { if ((e.target as HTMLElement).matches(':focus-visible')) warm(song.id); }}
 			ondblclick={selectionMode ? undefined : () => play(i)}
 			oncontextmenu={(e) => {
 				// While a hold is in progress the browser's own long-press menu must not appear.
@@ -197,10 +219,10 @@
 					<span class="album-col ellipsis">{song.album ?? ''}</span>
 				{/if}
 			{/if}
-			<span class="love" class:on={loved}>
+			<span class="love" class:on={showLove && loved}>
 				{#if downloadedIds.has(song.id) && !selectionMode}
 					<span class="downloaded" aria-label="Downloaded"><Icon name="downloadFill" size={20} /></span>
-				{:else if loved}
+				{:else if showLove && loved}
 					<span class="icon-swap" in:pop={{ from: 0.2, duration: 300 }}>
 						<Icon name="starFill" size={14} />
 					</span>
@@ -252,6 +274,9 @@
 		padding: 18px 10px 6px;
 	}
 	.row {
+		/* Long lists (liked songs, big playlists): skip layout/paint of off-screen rows. */
+		content-visibility: auto;
+		contain-intrinsic-size: auto 52px;
 		display: grid;
 		grid-template-columns: 36px minmax(0, 1.4fr) 20px 52px 32px;
 		align-items: center;

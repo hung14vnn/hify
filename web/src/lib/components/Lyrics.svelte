@@ -3,8 +3,6 @@
 	import { getPlayer } from "../player.svelte";
 	import { artistName } from "../format";
 	import type { Lyrics } from "../types";
-	import { toggleKaraoke } from "../karaoke";
-	import Icon from "./Icon.svelte";
 	import WordSyncedLyrics from "./WordSyncedLyrics.svelte";
 
 	const player = getPlayer();
@@ -75,6 +73,7 @@
 					isPlaying={player.playing && !player.buffering}
 					isrc={song.isrc?.[0] ?? ""}
 					onseek={(s) => player.seek(s)}
+					onunavailable={() => (wordSynced = false)}
 					maxFps={15}
 				/>
 			</div>
@@ -115,27 +114,6 @@
 			{/if}
 		</div>
 	{/if}
-
-	<!-- Apple Music Sing's spot: bottom right of the lyrics (desktop). -->
-	{#if song}
-		<div class="lyrics-sing">
-			<button
-				class="sing-btn"
-				class:on={!!player.karaoke}
-				aria-pressed={!!player.karaoke}
-				aria-label={player.karaoke ? "Karaoke on — back to the original" : "Karaoke"}
-				title="Karaoke"
-				disabled={player.karaokeLoading}
-				onclick={toggleKaraoke}
-			>
-				{#if player.karaokeLoading}
-					<span class="spin" aria-hidden="true"></span>
-				{:else}
-					<Icon name="micSing" size={20} />
-				{/if}
-			</button>
-		</div>
-	{/if}
 </div>
 
 <style>
@@ -143,56 +121,6 @@
 		position: relative;
 		height: 100%;
 		min-height: 0;
-	}
-	.lyrics-sing {
-		position: absolute;
-		right: 12px;
-		bottom: 12px;
-		z-index: 2;
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-	/* Phones: the floating controls cover this corner; the Now Playing header
-	   carries the button there instead. */
-	@media (max-width: 899px) {
-		.lyrics-sing {
-			display: none;
-		}
-	}
-	.sing-btn {
-		width: 40px;
-		height: 40px;
-		border-radius: 50%;
-		display: grid;
-		place-items: center;
-		color: #fff;
-		background: rgb(255 255 255 / 0.16);
-		backdrop-filter: blur(20px);
-		-webkit-backdrop-filter: blur(20px);
-		transition:
-			background-color 0.2s ease,
-			color 0.2s ease;
-	}
-	.sing-btn.on {
-		background: rgb(255 255 255 / 0.9);
-		color: #000;
-	}
-	.sing-btn:disabled {
-		cursor: wait;
-	}
-	.spin {
-		width: 16px;
-		height: 16px;
-		border-radius: 50%;
-		border: 2px solid rgb(255 255 255 / 0.3);
-		border-top-color: #fff;
-		animation: spin 0.8s linear infinite;
-	}
-	@keyframes spin {
-		to {
-			transform: rotate(360deg);
-		}
 	}
 	.word-synced {
 		height: 100%;
@@ -266,5 +194,20 @@
 	}
 	.spacer {
 		height: 50vh;
+	}
+	@media (max-width: 899px) {
+		.status {
+			font-size: 16px;
+			font-weight: 500;
+		}
+		.line {
+			font-size: 20px;
+			font-weight: 600;
+			padding: 8px 10px;
+		}
+		.plain {
+			font-size: 17px;
+			font-weight: 500;
+		}
 	}
 </style>

@@ -2,6 +2,7 @@ import { getAlbum, getKaraoke, getPlayQueue, getSession, releaseKaraoke, savePla
 import { build, buildLabel } from './build';
 import { isPlaybackLogEnabled, logPlayback } from './playback/debugLog';
 import { audioSettings } from './playback/audioSettings.svelte';
+import { AutoMixPair, type MixSource } from './playback/autoMix';
 import { isLossless, type EnhancerSource } from './playback/cutoffDetector';
 import { InterruptionGuard } from './playback/interruptions';
 import { clearMediaSession, setMediaMetadata, setMediaPosition, setupMediaSession } from './playback/mediaSession';
@@ -26,7 +27,36 @@ import type { Song } from './types';
 
 export type { Repeat };
 
-/** The codec actually being served, learned from the stream's Content-Type. */
+/**
+ * Streams the browser can't byte-seek (lossless remuxes, Spotify bridges): a seek
+ * re-requests the stream with `timeOffset` instead of setting currentTime.
+ */
+function seeksOnServer(song: Song): boolean {
+	return isLossless(song) || song.suffix === 'flac' || song.id.startsWith('st-');
+}
+
+/**
+ * The body as a Blob, or null once it grows past `max` bytes. Content-Length alone
+ * can't cap it: piped streams (ffmpeg remuxes of hi-res FLAC, 100-250 MB) send none.
+ */
+async function readCapped(res: Response, max: number): Promise<Blob | null> {
+	if (!res.body) return res.blob();
+	const reader = res.body.getReader();
+	const parts: Uint8Array[] = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		size += value.byteLength;
+		if (size > max) {
+			void reader.cancel();
+			return null;
+		}
+		parts.push(value);
+	}
+	return new Blob(parts as BlobPart[], { type: res.headers.get('content-type') ?? '' });
+}
+
 function suffixFromContentType(value: string | null): string {
 	const type = (value ?? '').toLowerCase();
 	if (type.includes('flac')) return 'flac';
@@ -38,15 +68,30 @@ function suffixFromContentType(value: string | null): string {
 	return '';
 }
 
+function applyStreamFormat(song: Song, headers: Headers) {
+	const suffix = suffixFromContentType(headers.get('content-type'));
+	const depth = Number(headers.get('x-audio-bit-depth'));
+	const rate = Number(headers.get('x-audio-sample-rate'));
+	if (suffix) song.suffix = suffix;
+	if (Number.isSafeInteger(depth) && depth > 0) song.bitDepth = depth;
+	if (Number.isSafeInteger(rate) && rate > 0) song.sampleRate = rate;
+}
+
 interface ObjectUrl {
 	url: string;
 	revoke: () => void;
 }
 
 /** A downloaded (or fully prefetched) track's blob URL, tagged with the song it plays. */
-interface OfflineCopy {
-	id: string;
+interface OfflineCopy extends MixSource {
 	copy: ObjectUrl;
+}
+
+interface NextPreparation {
+	id: string;
+	/** Transferred to load() if this track starts before the local read finishes. */
+	lookup: Promise<ObjectUrl | null> | null;
+	warm: AbortController | null;
 }
 
 interface BlobJob {
@@ -151,6 +196,8 @@ const DURATION_MISMATCH_RATIO = 1.25;
  * current one, so some element is playing at every moment (see `swapToStandby`).
  */
 const HANDOFF_LEAD_S = 0.6;
+/** Hidden Android pages may receive fewer timeupdates while the screen is locked. */
+const ANDROID_HIDDEN_HANDOFF_LEAD_S = 1;
 
 /**
  * Crossfade (Web Audio): the next song starts this long before the end, and the two
@@ -259,9 +306,8 @@ class Player {
 	history = $derived(this.index > 0 ? this.queue.slice(0, this.index) : []);
 	upNext = $derived(this.queue.slice(this.index + 1));
 	/** Next track in queue that will play when the current track ends. */
-	nextSong = $derived(
-		this.queue[this.index + 1] ?? (this.repeat === 'all' ? this.queue[0] : undefined)
-	);
+	nextSong = $derived(this.index < 0 || this.repeat === 'one' ? undefined :
+		this.queue[nextIndex(this.queue.length, this.index, this.repeat)]);
 	/** The song lyrics are for: the original while its karaoke version plays. */
 	lyricsSong = $derived(
 		this.karaoke && this.current?.id === this.karaoke.version.id ? this.karaoke.original : this.current
@@ -273,6 +319,9 @@ class Player {
 
 	private audio: HTMLAudioElement;
 	private readonly ios = isIOSDevice();
+	private readonly android = /Android/i.test(navigator.userAgent);
+	/** Native position at startup, until the new Android source makes progress. */
+	private androidStartTime: number | null = null;
 	/**
 	 * Web Audio engine (Settings › Playback), or null for plain <audio>. Chosen once per
 	 * page load: an element joined to a graph can't leave it, so a change needs a restart.
@@ -293,12 +342,16 @@ class Player {
 	/** When the current element last fired `playing`. */
 	private playingSince = -Infinity;
 	/** Non-iOS: next track whose stream (not a downloaded copy) goes into the standby element. */
-	private standbyStreamId: string | null = null;
+	private standbyStream: (MixSource & { url: string }) | null = null;
+	private playingSource: MixSource | null = null;
+	private readonly mixPair = new AutoMixPair();
 	private unshuffled: Song[] | null = null;
 	private scrobbled = false;
 	private pendingSeek = 0;
 	/** Invalidates a load still waiting on the offline lookup when another one starts. */
 	private loadToken = 0;
+	/** Set on first playback of this load; aborts its codec request on a track or quality change. */
+	private startedSource: AbortController | null = null;
 	/** Invalidates a karaoke start/poll loop that was turned off or followed another track. */
 	private karaokeRun = 0;
 	/** Server session keeping this song's stems in its memory while we play them. */
@@ -309,6 +362,12 @@ class Player {
 	private streamBust = 0;
 	/** Time offset in seconds when streaming an unseekable/transcoded stream from a seek position. */
 	private streamOffset = 0;
+	/** A server-side seek (`timeOffset`) was just requested: the first real progress
+	 *  tells whether the stream restarts its clock at 0 or keeps the original timestamp. */
+	private streamOffsetUnverified = false;
+	/** load() is awaiting the offline lookup: the outgoing element is still the active
+	 *  one, but its time/end/error belong to the previous track and must be ignored. */
+	private switching = false;
 	/** Offline/prefetched copy now playing, revoked on the next change. */
 	private playingOffline: OfflineCopy | null = null;
 	/**
@@ -316,16 +375,10 @@ class Player {
 	 * downloaded for offline use, or prefetched into a blob while the current track plays.
 	 */
 	private nextReady: OfflineCopy | null = null;
-	/** Track id for which the offline lookup already came back empty (skips an await in load). */
-	private offlineMissFor: string | null = null;
+	private preparation: NextPreparation | null = null;
 	/** In-flight whole-track prefetch, and the last failure (for bounded retries). */
 	private blobJob: BlobJob | null = null;
 	private blobFailure: BlobFailure | null = null;
-	/**
-	 * Track ids whose server-side resolve was already triggered by `warmNext`. Not
-	 * aborted on track change: the server keeps (and caches) the work either way.
-	 */
-	private warmed = new Set<string>();
 	/**
 	 * Server length that playback ends at, or 0. iOS Safari misreads fragmented m4a
 	 * (YouTube Music streams), often at about double, then plays silence up to it.
@@ -366,8 +419,9 @@ class Player {
 	 * this one (`fading` once its fade-in has begun).
 	 */
 	private preroll: { el: HTMLAudioElement; listeners: AbortController; fading: boolean } | null = null;
-	/** Whether the player is currently crossfading between tracks. */
-	crossfading = $state(false);
+	/** The audible overlap. startedAt uses performance.now(), duration is in seconds. */
+	transition = $state.raw<{ song: Song; startedAt: number; duration: number; autoMix: boolean } | null>(null);
+	crossfading = $derived(this.transition !== null);
 
 	constructor() {
 		// Marks where each page load starts in the log, and which build it ran.
@@ -389,7 +443,12 @@ class Player {
 
 		this.stopDiagnostics = this.startDiagnostics();
 		// Sound Check switched mid-song: apply it to the song playing.
-		if (this.output) this.stopAudioSettings = audioSettings.onChange(() => this.applyReplayGain(true));
+		if (this.output) this.stopAudioSettings = audioSettings.onChange(() => {
+			this.applyReplayGain(true);
+			if (!audioSettings.crossfade) this.cancelPreroll();
+			if (!this.autoMixEnabled) this.mixPair.clear();
+			else this.prepareMix();
+		});
 
 		window.addEventListener('pagehide', this.onPageHide);
 		document.addEventListener('visibilitychange', this.onVisibilityChange);
@@ -488,15 +547,17 @@ class Player {
 			this.errorSkips = 0;
 			this.errorOriginIndex = -1;
 			this.watchFrozen(a);
+			this.onPlaybackStarted();
 		});
 		a.addEventListener('canplay', () => {
 			if (this.audio !== a) return;
 			this.buffering = false;
 			if (this.playRequested && a.paused) this.play();
+			this.prepareNextStream();
 		});
 		a.addEventListener('loadedmetadata', () => {
 			if (this.audio !== a) return;
-			if (this.pendingSeek && !this.streamOffset) {
+			if (this.pendingSeek) {
 				a.currentTime = this.pendingSeek;
 				this.pendingSeek = 0;
 			}
@@ -506,7 +567,7 @@ class Player {
 			if (this.audio === a) this.applyDuration();
 		});
 		a.addEventListener('timeupdate', () => {
-			if (this.audio === a) this.onTime();
+			if (this.audio === a && !this.switching) this.onTime();
 		});
 		a.addEventListener('seeked', () => {
 			if (this.audio === a) {
@@ -515,10 +576,10 @@ class Player {
 			}
 		});
 		a.addEventListener('ended', () => {
-			if (this.audio === a) this.onEnded();
+			if (this.audio === a && !this.switching) this.onEnded();
 		});
 		a.addEventListener('error', () => {
-			if (this.audio === a) this.onError();
+			if (this.audio === a && !this.switching) this.onError();
 		});
 		for (const type of LOGGED_EVENTS) {
 			a.addEventListener(type, () => {
@@ -571,14 +632,14 @@ class Player {
 		if (!this.current) return this.playList(songs);
 		this.queue.splice(this.index + 1, 0, ...songs);
 		this.unshuffled?.push(...songs);
-		this.persist();
+		this.queueChanged();
 	}
 
 	addToQueue(songs: Song[]) {
 		if (!this.current) return this.playList(songs);
 		this.queue.push(...songs);
 		this.unshuffled?.push(...songs);
-		this.persist();
+		this.queueChanged();
 	}
 
 	/** Spread songs through the not-yet-played part of the queue (Smart Discover). */
@@ -603,24 +664,30 @@ class Player {
 			...restSection
 		];
 		this.unshuffled?.push(...songs);
-		this.persist();
+		this.queueChanged();
 	}
 
 	removeAt(i: number) {
 		const index = removeAt(this.queue, this.index, i);
 		if (index === null) return;
 		this.index = index;
-		this.persist();
+		this.queueChanged();
 	}
 
 	clearUpNext(keepCount = 0) {
 		if (this.index + 1 + keepCount >= this.queue.length) return;
 		this.queue.splice(this.index + 1 + keepCount);
-		this.persist();
+		this.queueChanged();
 	}
 
 	moveUpNext(from: number, to: number) {
 		this.index = moveItem(this.queue, this.index, from, to);
+		this.queueChanged();
+	}
+
+	private queueChanged() {
+		this.prepareNext();
+		this.prepareMix();
 		this.persist();
 	}
 
@@ -640,7 +707,11 @@ class Player {
 		if (!this.current) return;
 		// A source that errored can't just be played again; reload it. This is also
 		// how the user restarts playback after the player gave up on a dead server.
-		if (!this.audio.src || this.audio.error) {
+		// A stall leaves no `audio.error`, so also reload whenever this load's failure
+		// was already handled: play() on the dead request would spin forever, because
+		// onError ignores a second failure of the same load. (Giving up may also have
+		// moved `index` back to the first failed track, away from the loaded src.)
+		if (!this.audio.src || this.audio.error || this.errorHandledToken === this.loadToken) {
 			this.errorRetriedFor = null;
 			this.errorSkips = 0;
 			this.load(this.index, true, this.time);
@@ -650,6 +721,8 @@ class Player {
 	/** Re-resolve the current track at the same position (e.g. new quality). */
 	reloadCurrent() {
 		if (!this.current) return;
+		this.clearPreparation();
+		if (this.playingOffline?.prefetched) this.releaseOffline();
 		void this.load(this.index, this.playRequested, this.time);
 	}
 
@@ -658,14 +731,15 @@ class Player {
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
 		this.buffering = false;
-		this.interruptions.userPause();		this.cancelPreroll();
+		this.interruptions.userPause();
+		this.cancelPreroll();
 		if (this.retiring) this.finishRetire(this.retiring.el);
 		this.audio.pause();
 	}
 
-	next() {
+	next(automatic = false) {
 		const i = nextIndex(this.queue.length, this.index, this.repeat);
-		if (i >= 0) this.load(i, true);
+		if (i >= 0) this.load(i, true, 0, automatic ? 'advance' : 'selected');
 		else {
 			this.pause();
 			this.seek(0);
@@ -680,9 +754,17 @@ class Player {
 
 	seek(seconds: number) {
 		// Back from the last seconds: the next song isn't due yet (onTime starts it again).
+		// Seeking must not change play/pause: `next()` at the end of the queue pauses
+		// and then seeks to 0, which used to restart server-seek tracks forever.
+		const resume = this.playRequested;
 		this.cancelPreroll();
 		this.setTime(seconds);
 		const a = this.audio;
+		if (!a.src) {
+			// Nothing loaded yet (restored queue): resume() loads from this.time.
+			this.updatePosition();
+			return;
+		}
 		const isOfflineOrBlob = this.playingOffline || (a.src && a.src.startsWith('blob:'));
 
 		if (isOfflineOrBlob) {
@@ -700,20 +782,15 @@ class Player {
 		}
 
 		// A lossless or piped stream cannot be byte-seeked by the browser; seek via server timeOffset.
-		const isLosslessStream =
-			this.streamOffset > 0 ||
-			(this.current && (isLossless(this.current) || this.current.suffix === 'flac' || this.current.id.startsWith('st-'))) ||
-			!Number.isFinite(a.duration) ||
-			a.duration <= 0;
+		// A piped stream with no known length can't be byte-seeked either.
+		const serverSeek =
+			this.streamOffset > 0 || (this.current && seeksOnServer(this.current)) || !Number.isFinite(a.duration) || a.duration <= 0;
 
-		if (isLosslessStream && this.current) {
-			this.streamOffset = seconds;
-			this.pendingSeek = 0;
-			const src = streamUrl(this.current.id, ++this.streamBust, seconds);
+		if (serverSeek && this.current) {
 			logPlayback('stream-seek', `id=${this.current.id} at=${seconds.toFixed(1)}`);
-			a.src = src;
-			a.load();
-			this.play();
+			this.audio.autoplay = resume;
+			this.restartStreamAt(seconds);
+			if (resume) this.play();
 		} else {
 			if (a.src) {
 				try {
@@ -726,6 +803,27 @@ class Player {
 			}
 		}
 		this.updatePosition();
+	}
+
+	/** Re-request the current track's stream from `seconds` (server-side seek). */
+	private restartStreamAt(seconds: number) {
+		const song = this.current;
+		if (!song) return;
+		this.streamOffset = seconds;
+		this.streamOffsetUnverified = seconds > 0;
+		this.pendingSeek = 0;
+		// A fresh request: its own failure must reach onError even if an earlier
+		// one of this load was already handled.
+		this.errorHandledToken = -1;
+		const source = this.fullStream(song, ++this.streamBust, seconds);
+		this.playingSource = source;
+		if (source.mixToken) {
+			this.startedSource?.abort();
+			this.startedSource = null;
+		}
+		this.mixPair.clear();
+		this.audio.src = source.url;
+		this.audio.load();
 	}
 
 	setVolume(v: number) {
@@ -809,7 +907,7 @@ class Player {
 			this.unshuffled = null;
 		}
 		this.applyReplayGain(true);
-		this.persist();
+		this.queueChanged();
 	}
 
 	/**
@@ -820,20 +918,29 @@ class Player {
 	async toggleKaraoke(): Promise<string | null> {
 		if (this.karaoke || this.karaokeWaiting || this.karaokeLoading) {
 			const original = this.karaoke?.original ?? null;
+			const wasSwapped = !!this.karaoke && this.karaoke.version.id !== this.karaoke.original.id;
 			this.leaveKaraoke();
-			if (original) this.replaceCurrent(original);
+			if (original && wasSwapped) this.replaceCurrent(original);
 			return null;
 		}
 		const song = this.current;
-		if (!song) return null;
-		if (song.karaokeOf || song.id.startsWith('yt-') || song.id.startsWith('ytv-') || song.id.startsWith('st-')) {
-			return 'Karaoke works with local library tracks only.';
-		}
+		if (!song || song.karaokeOf) return null;
 		const run = ++this.karaokeRun;
 		const original = $state.snapshot(song) as Song;
-		this.karaokeLoading = true;
-		this.karaokeWaiting = true;
-		this.karaokeError = null;
+		const hasWebAudio = !!this.output;
+		if (hasWebAudio) {
+			// Instant client-side vocal cut: no stream reload or waiting sheet needed.
+			this.output!.setKaraoke(true);
+			this.karaoke = { original, version: original };
+			this.karaokePreview = true;
+			this.karaokeLoading = false;
+			this.karaokeWaiting = false;
+			this.karaokeError = null;
+		} else {
+			this.karaokeLoading = true;
+			this.karaokeWaiting = true;
+			this.karaokeError = null;
+		}
 		let versionId: string | null = null;
 		try {
 			for (;;) {
@@ -848,8 +955,22 @@ class Player {
 				}
 				this.karaokeLoading = false;
 				this.karaokeSession = state.sessionId ?? this.karaokeSession;
-				if (state.streamReady && state.song) {
+				if (hasWebAudio && state.aiAvailable === false) {
+					// Server has no AI stem separator; keep the instant Web Audio vocal cut.
+					if (this.karaokeSession) {
+						const sid = this.karaokeSession;
+						this.karaokeSession = null;
+						void releaseKaraoke(sid);
+					}
+					this.karaokePreview = false;
+					return null;
+				}
+				if (hasWebAudio && state.aiAvailable) {
+					this.karaokePreview = state.preview || state.status === 'processing' || state.status === 'queued';
+				}
+				if (state.streamReady && state.song && (!hasWebAudio || !state.preview)) {
 					if (!versionId) {
+						this.output?.setKaraoke(false);
 						const version: Song = {
 							...state.song,
 							coverArt: song.coverArt ?? state.song.coverArt,
@@ -859,6 +980,7 @@ class Player {
 						logPlayback('karaoke', `id=${song.id} → ${version.id} preview=${state.preview}`);
 						this.karaoke = { original, version };
 						this.karaokePreview = state.preview;
+						this.karaokeWaiting = false;
 						this.replaceCurrent(version);
 					} else if (!state.preview) {
 						// The same `kr-` id now serves the AI stems: reload in place.
@@ -882,6 +1004,12 @@ class Player {
 			const message = e instanceof Error && e.message ? e.message : 'Karaoke generation failed';
 			logPlayback('karaoke-failed', message);
 			this.karaokeLoading = false;
+			if (hasWebAudio && this.karaoke) {
+				// Web Audio vocal cut is already playing cleanly; keep it active.
+				this.karaokeWaiting = false;
+				this.karaokePreview = false;
+				return null;
+			}
 			if (versionId) {
 				// The vocal cut keeps playing; the sheet explains the AI part failed.
 				this.karaokeError = message;
@@ -900,12 +1028,15 @@ class Player {
 	/** Ends karaoke, putting the original back wherever its karaoke mix sits. */
 	private leaveKaraoke() {
 		this.cancelKaraoke();
+		this.output?.setKaraoke(false);
 		const k = this.karaoke;
 		if (!k) return;
 		this.karaoke = null;
-		const swap = (list: Song[]) => list.map((s) => (s.id === k.version.id ? k.original : s));
-		this.queue = swap(this.queue);
-		if (this.unshuffled) this.unshuffled = swap(this.unshuffled);
+		if (k.version.id !== k.original.id) {
+			const swap = (list: Song[]) => list.map((s) => (s.id === k.version.id ? k.original : s));
+			this.queue = swap(this.queue);
+			if (this.unshuffled) this.unshuffled = swap(this.unshuffled);
+		}
 	}
 
 	/** Stops the karaoke loop and frees the server session; the queue is left alone. */
@@ -934,7 +1065,7 @@ class Player {
 
 	cycleRepeat() {
 		this.repeat = cycleRepeat(this.repeat);
-		this.persist();
+		this.queueChanged();
 	}
 
 	/** Opens the system device picker; false when this browser has none. */
@@ -951,7 +1082,7 @@ class Player {
 	 * `playingOffline`, `nextReady`, or known to have no offline copy, there is no
 	 * await at all, which is what lets a track change from `ended` work on a hidden page.
 	 */
-	private async load(i: number, autoplay: boolean, startAt = 0) {
+	private async load(i: number, autoplay: boolean, startAt = 0, reason: 'selected' | 'advance' | 'stream-retry' = 'selected') {
 		// Karaoke is per song: moving to another puts the original back in the queue.
 		const picked = this.queue[i];
 		if ((this.karaoke || this.karaokeWaiting) && picked && picked.id !== this.karaoke?.version.id) {
@@ -959,20 +1090,21 @@ class Player {
 		}
 		const song = this.queue[i];
 		if (!song) return;
+		const incoming = this.preparation?.id === song.id ? this.preparation : null;
 		// A preroll only carries on into the song it was started for, from its start.
-		if (this.preroll && (song.id !== this.upcoming()?.id || !autoplay || startAt !== 0)) this.cancelPreroll();
+		if (this.preroll && (!incoming || !autoplay || startAt !== 0)) this.cancelPreroll();
 		// A handoff still finishing ends with the next change.
 		if (this.retiring) this.finishRetire(this.retiring.el);
 		const token = ++this.loadToken;
+		this.startedSource?.abort();
+		this.startedSource = null;
+		this.playingSource = null;
+		this.mixPair.clear();
+		// A new playlist can keep the same successor. Drop its in-flight network work,
+		// while retaining any ready copy or pending local lookup.
+		if (!incoming && this.preparation && !this.preparation.lookup && !this.nextReady) this.clearPreparation();
 		this.index = i;
-		this.standbyStreamId = null;
-		// A whole-track download for a song that is no longer next (most often the one
-		// starting now, which will stream instead) would only compete with the stream.
-		if (this.blobJob && this.blobJob.id !== this.upcoming()?.id) {
-			logPlayback('blob-cancel', `id=${this.blobJob.id}`);
-			this.blobJob.abort.abort();
-			this.blobJob = null;
-		}
+		this.androidStartTime = null;
 		this.error = null;
 		this.scrobbled = false;
 		this.durationCap = 0;
@@ -1004,6 +1136,11 @@ class Player {
 			}).catch(() => {});
 		}
 
+		// Android can suspend IndexedDB while the media session runs and the page
+		// still reports visible. Keep an automatic handoff or stream retry synchronous
+		// when online. A local copy that finished preparing always wins below.
+		const useStream = this.android && navigator.onLine &&
+			(reason === 'stream-retry' || (!!incoming && (reason === 'advance' || document.hidden)));
 		let offline: OfflineCopy | null = null;
 		if (this.playingOffline?.id === song.id) {
 			// Restarting the same track: keep its URL.
@@ -1012,13 +1149,14 @@ class Player {
 		} else if (this.nextReady?.id === song.id) {
 			offline = this.nextReady;
 			this.nextReady = null;
-		} else if (this.offlineMissFor === song.id) {
-			// prepareNextOffline already checked IndexedDB: no copy. Don't await again.
-			this.offlineMissFor = null;
-		} else {
-			// IndexedDB is local and safe to read in the background. If there is no
-			// explicitly downloaded copy, native <audio> remains the fallback.
-			const copy = await lookupOffline(song.id);
+		} else if ((!incoming || incoming.lookup) && !useStream) {
+			// Take ownership of any local read already underway. A completed miss
+			// skips this await entirely, including during a background handoff.
+			const lookup = incoming?.lookup ?? lookupOffline(song.id);
+			if (incoming) incoming.lookup = null;
+			this.switching = true;
+			this.prepareNext();
+			const copy = await lookup;
 			// The user moved on to another track while we were looking.
 			if (this.destroyed || token !== this.loadToken) {
 				copy?.revoke();
@@ -1026,12 +1164,21 @@ class Player {
 			}
 			if (copy) offline = { id: song.id, copy };
 		}
+		this.switching = false;
+		const wantsPlayback = this.playRequested;
 		const outgoing = this.playingOffline;
 		this.playingOffline = offline;
-		const isLosslessStream = !offline && (isLossless(song) || song.suffix === 'flac' || song.id.startsWith('st-'));
-		this.streamOffset = startAt > 0 && isLosslessStream ? startAt : 0;
-		const src = offline?.copy.url ?? streamUrl(song.id, song.karaokeOf ? this.karaokeBust : 0, this.streamOffset);
-		const handoff = autoplay && startAt === 0 && this.standbyHolds(src);
+		const serverSeek = !offline && seeksOnServer(song);
+		this.streamOffset = startAt > 0 && serverSeek ? startAt : 0;
+		this.streamOffsetUnverified = this.streamOffset > 0;
+		// The server already starts the stream at startAt: don't seek again on metadata.
+		if (this.streamOffset) this.pendingSeek = 0;
+		const prepared = offline ? { id: song.id, url: offline.copy.url, mixToken: offline.mixToken, prefetched: offline.prefetched }
+			: this.standbyStream?.id === song.id ? this.standbyStream : null;
+		const handoff = wantsPlayback && startAt === 0 && !!prepared && this.standbyHolds(prepared.url);
+		const source = prepared && (handoff || offline) ? prepared
+			: this.fullStream(song, song.karaokeOf ? this.karaokeBust : 0, this.streamOffset);
+		this.playingSource = source;
 
 		logPlayback(
 			'load',
@@ -1045,18 +1192,16 @@ class Player {
 			this.cancelPreroll();
 			outgoing?.copy.revoke();
 			this.output?.quickFadeIn(this.audio, 0.22);
-			this.audio.autoplay = autoplay;
+			this.audio.autoplay = wantsPlayback;
 			this.applyVolume(this.audio);
-			this.audio.src = src;
+			this.audio.src = source.url;
 			this.audio.load();
-			if (startAt > 0 && !isLosslessStream) this.audio.currentTime = startAt;
+			if (startAt > 0 && !serverSeek) this.audio.currentTime = startAt;
 		}
 		this.output?.trackChanged(isLossless(song));
 		this.applyReplayGain();
-		void this.learnCodec(song, Boolean(offline));
-		// The standby copy was either just promoted or no longer matches `nextReady`.
-		this.primeStandby();
-		if (autoplay) {
+		if (wantsPlayback) {
+			if (this.android) this.androidStartTime = this.audio.currentTime;
 			// Unlike Navidrome, play() right away rather than waiting for `canplay`: a cold
 			// YouTube track takes seconds to arrive, and Android/iOS refuse to start audio
 			// from a background page that has been silent that long. `canplay` still retries.
@@ -1064,12 +1209,7 @@ class Player {
 			if (!song.karaokeOf) scrobble(song.id, false, song.coverArt);
 		}
 		this.persist();
-		this.prepareNextOffline();
-	}
-
-	/** The track `next()` would load when the current one ends. */
-	private upcoming(): Song | undefined {
-		return this.queue[this.index + 1] ?? (this.repeat === 'all' ? this.queue[0] : undefined);
+		this.prepareNext();
 	}
 
 	/**
@@ -1078,14 +1218,43 @@ class Player {
 	 * keeps to the single element that got the user's tap.
 	 */
 	private standbyAllowed(): boolean {
-		return !this.ios || !!this.preroll || (this.crossfadeFor(Infinity) > 0 && !document.hidden);
+		return !this.ios || !!this.preroll || (!!this.output && audioSettings.crossfade && !sleepTimer.isEndOfTrack && !document.hidden);
 	}
 
-	/** Seconds to crossfade a song of `dur` seconds into the next one; 0 to cut. */
-	private crossfadeFor(dur: number): number {
-		// An end-of-track sleep timer stops at the very end, so no early handoff.
-		if (!this.output || !audioSettings.crossfade || sleepTimer.isEndOfTrack) return 0;
-		return dur >= CROSSFADE_S * 3 ? CROSSFADE_S : 0;
+	private get autoMixEnabled(): boolean {
+		return !!this.output && audioSettings.crossfade && audioSettings.autoMix;
+	}
+
+	private fullStream(song: Song, bust = 0, offset = 0) {
+		// The same song ID can resolve to different media. Bind analysis to this request.
+		const mixToken = this.autoMixEnabled && !song.karaokeOf && !offset
+			? Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('')
+			: undefined;
+		return { id: song.id, url: streamUrl(song.id, bust, offset, undefined, mixToken), mixToken };
+	}
+
+	private prepareMix() {
+		if (!this.autoMixEnabled) return;
+		const current = this.current;
+		const next = this.nextSong;
+		if (!this.playingSource?.mixToken || !current || !next || current.id === next.id || current.karaokeOf || next.karaokeOf || sleepTimer.isEndOfTrack) {
+			this.mixPair.clear();
+			return;
+		}
+		if (!this.startedSource || !this.playRequested || this.audio.paused || this.preroll || !navigator.onLine) return;
+		const duration = this.duration || current.duration || Infinity;
+		if (duration < CROSSFADE_S * 3) return;
+		const source = this.standbySource();
+		const issued = source?.kind === 'stream' && this.standbyFor !== source.url ? null : source;
+		this.mixPair.prepare(this.playingSource, issued, duration - this.time);
+	}
+
+	private mixDurationLimit() {
+		const outgoing = this.duration || this.current?.duration || Infinity;
+		const reported = this.nextSong?.duration ?? 0;
+		const el = this.standby;
+		const decoded = el && el.readyState >= 1 && Number.isFinite(el.duration) && el.duration >= 0 ? el.duration : Infinity;
+		return Math.min(outgoing, reported > 0 ? reported : Infinity, decoded) / 3;
 	}
 
 	/** Sound Check: the playing song's ReplayGain onto its element (unity when off). */
@@ -1110,12 +1279,14 @@ class Player {
 	 * still waits for this song's `ended`, so what's shown is the song ending; by then
 	 * the next one is already playing and simply takes over (`swapToStandby`).
 	 */
-	private startPreroll(remaining: number) {
+	private startPreroll(remaining: number, autoMix: boolean) {
 		const el = this.standby;
 		const output = this.output;
-		if (!el || !output) return;
+		const song = this.nextSong;
+		if (!el || !output || !song) return;
 		const nextIndex = this.queue[this.index + 1] ? this.index + 1 : 0;
 		const endsAt = performance.now() + remaining * 1000;
+		const checkMixDuration = this.autoMixEnabled;
 		const preroll = { el, listeners: new AbortController(), fading: false };
 		this.preroll = preroll;
 		output.silenceFade(el);
@@ -1125,9 +1296,18 @@ class Player {
 		el.addEventListener(
 			'playing',
 			() => {
-				const seconds = Math.max(0.5, (endsAt - performance.now()) / 1000);
+				const startedAt = performance.now();
+				const seconds = Math.max(0.5, (endsAt - startedAt) / 1000);
+				// Metadata can arrive between scheduling play() and the first audible frame.
+				if (checkMixDuration) {
+					const limit = this.mixDurationLimit();
+					if (limit < 1 || seconds > limit) {
+						this.cancelPreroll();
+						return;
+					}
+				}
 				preroll.fading = true;
-				this.crossfading = true;
+				this.transition = { song, startedAt, duration: seconds, autoMix };
 				logPlayback('crossfade', `${seconds.toFixed(1)}s`);
 				output.crossfade(this.audio, el, seconds);
 			},
@@ -1145,7 +1325,7 @@ class Player {
 		const preroll = this.preroll;
 		if (!preroll) return;
 		this.preroll = null;
-		this.crossfading = false;
+		this.transition = null;
 		preroll.listeners.abort();
 		preroll.el.pause();
 		try {
@@ -1163,6 +1343,10 @@ class Player {
 		return (
 			!!this.standby &&
 			this.standbyFor === url &&
+			!this.standby.error &&
+			// Android may suppress preload with the screen locked. Keep using the
+			// active media element when the second one still has nothing to play.
+			(!this.android || !document.hidden || this.standby.readyState >= HAVE_FUTURE_DATA) &&
 			!this.retiring &&
 			this.standbyAllowed() &&
 			// Casting follows the element that started it; a swap would drop the session.
@@ -1172,13 +1356,16 @@ class Player {
 
 	/**
 	 * What the standby element should hold for the upcoming track: its downloaded copy
-	 * when there is one, else its stream once `standbyStreamId` asks for it.
+	 * when there is one, else the stream URL chosen when standby preparation began.
 	 */
-	private standbySource(): { id: string; url: string; kind: 'copy' | 'stream' } | null {
-		const next = this.upcoming();
+	private standbySource(): (MixSource & { url: string; kind: 'copy' | 'stream' }) | null {
+		const next = this.nextSong;
 		if (!next || next.id === this.current?.id) return null;
-		if (this.nextReady?.id === next.id) return { id: next.id, url: this.nextReady.copy.url, kind: 'copy' };
-		if (this.standbyStreamId === next.id) return { id: next.id, url: streamUrl(next.id), kind: 'stream' };
+		if (this.nextReady?.id === next.id) {
+			const { id, copy, mixToken, prefetched } = this.nextReady;
+			return { id, url: copy.url, mixToken, prefetched, kind: 'copy' };
+		}
+		if (this.standbyStream?.id === next.id) return { ...this.standbyStream, kind: 'stream' };
 		return null;
 	}
 
@@ -1188,8 +1375,8 @@ class Player {
 	 * next track changes. Waits while a handoff is still finishing on that element.
 	 */
 	private primeStandby() {
-		if (!this.standbyAllowed() || this.retiring || this.destroyed) return;
-		const source = this.standbySource();
+		if (this.retiring || this.destroyed) return;
+		const source = this.standbyAllowed() ? this.standbySource() : null;
 		const url = source?.url ?? null;
 		if (url === this.standbyFor) return;
 		// The next song changed (queue edit) while it was prerolling.
@@ -1219,16 +1406,18 @@ class Player {
 	 * with both streams for bandwidth.
 	 */
 	private standbyNextStream() {
-		const next = this.upcoming();
-		if (!this.standbyAllowed() || !next || next.id === this.current?.id) return;
-		if (this.nextReady?.id === next.id || this.standbyStreamId === next.id) return;
-		this.standbyStreamId = next.id;
+		const next = this.nextSong;
+		if (!this.startedSource || !this.standbyAllowed() || !next || this.preparation?.id !== next.id || this.preparation.lookup) return;
+		if (this.nextReady?.id === next.id || this.standbyStream?.id === next.id) return;
+		this.standbyStream = this.fullStream(next);
+		this.preparation.warm?.abort();
 		if (this.blobJob?.id === next.id) {
 			logPlayback('blob-cancel', `id=${next.id} streaming on standby instead`);
 			this.blobJob.abort.abort();
 			this.blobJob = null;
 		}
 		this.primeStandby();
+		this.prepareMix();
 	}
 
 	/**
@@ -1245,10 +1434,13 @@ class Player {
 		this.standbyFor = null;
 		this.bindActiveAudio(next);
 		this.applyVolume(next);
+		// Its loadedmetadata fired while it was the standby (ignored then) and won't
+		// fire again: take the real length now, or the metadata guess sticks.
+		if (next.readyState >= 1) this.applyDuration();
 		const preroll = this.preroll;
 		if (preroll) {
 			this.preroll = null;
-			this.crossfading = false;
+			this.transition = null;
 			preroll.listeners.abort();
 			// It never got to play under the old song, or a skip cut the fade short:
 			// full level now.
@@ -1284,26 +1476,40 @@ class Player {
 		this.primeStandby();
 	}
 
-	private prepareNextOffline() {
-		const next = this.upcoming();
-		if (!next || next.id === this.current?.id || this.nextReady?.id === next.id) return;
-		void lookupOffline(next.id).then((copy) => {
-			if (this.destroyed || this.upcoming()?.id !== next.id) {
+	private clearPreparation() {
+		this.preparation?.warm?.abort();
+		this.preparation = null;
+		this.blobJob?.abort.abort();
+		this.blobJob = null;
+		this.blobFailure = null;
+		this.cancelPreroll();
+		this.standbyStream = null;
+		const ready = this.nextReady;
+		this.nextReady = null;
+		this.primeStandby();
+		ready?.copy.revoke();
+	}
+
+	private prepareNext() {
+		const next = this.nextSong;
+		const id = next?.id !== this.current?.id ? next?.id : undefined;
+		if (this.preparation?.id === id) return;
+		this.clearPreparation();
+		if (!next || !id || this.switching || !this.audio.src || this.destroyed) return;
+		const lookup = lookupOffline(id);
+		const preparation: NextPreparation = { id, lookup, warm: null };
+		this.preparation = preparation;
+		void lookup.then((copy) => {
+			if (!preparation.lookup) return; // load() owns the result
+			preparation.lookup = null;
+			if (this.preparation !== preparation) {
 				copy?.revoke();
 				return;
 			}
 			if (!copy) {
-				this.offlineMissFor = next.id;
-				// No downloaded copy: the server will have to resolve it. Start that now,
-				// while the current track is still playing and the page is not suspended.
-				void this.warmNext();
+				this.prepareNextStream();
 				return;
 			}
-			if (this.nextReady?.id === next.id) {
-				copy.revoke();
-				return;
-			}
-			this.nextReady?.copy.revoke();
 			this.nextReady = { id: next.id, copy };
 			this.primeStandby();
 		});
@@ -1313,55 +1519,41 @@ class Player {
 	 * Ask the server for two bytes of the next track as soon as the current one starts.
 	 * A cold YouTube track can take over a minute to resolve on the server; doing it here,
 	 * while audio is playing and the page is still running, means the later whole-track
-	 * download or stream request is answered from the server's cache. Deliberately not
-	 * aborted on track change or by `load()`: finishing the resolve is the whole point.
+	 * download or stream request is answered from the server's cache.
 	 */
-	private async warmNext() {
-		const next = this.upcoming();
-		if (!next || next.id === this.current?.id) return;
-		if (this.nextReady?.id === next.id || this.warmed.has(next.id)) return;
-		this.warmed.add(next.id);
+	private async warmNext(next: Song, signal: AbortSignal) {
 		const started = performance.now();
 		logPlayback('warm-start', `id=${next.id}`);
 		try {
-			const res = await fetch(streamUrl(next.id), { headers: { Range: 'bytes=0-1' }, cache: 'no-store' });
-			if (res.ok) {
-				const suffix = suffixFromContentType(res.headers.get('content-type'));
-				if (suffix && next.suffix !== suffix) next.suffix = suffix;
-				const depth = Number(res.headers.get('x-audio-bit-depth')) || undefined;
-				const rate = Number(res.headers.get('x-audio-sample-rate')) || undefined;
-				if (depth && next.bitDepth !== depth) next.bitDepth = depth;
-				if (rate && next.sampleRate !== rate) next.sampleRate = rate;
-				void res.body?.cancel();
-			}
+			const res = await fetch(streamUrl(next.id), { headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal });
+			void res.body?.cancel();
+			if (signal.aborted) return;
+			const target = this.nextSong;
+			if (res.ok && target?.id === next.id) applyStreamFormat(target, res.headers);
 			logPlayback('warm-done', `id=${next.id} status=${res.status} ${Math.round(performance.now() - started)}ms`);
-			// A non-2xx answer did not resolve anything: allow another attempt.
-			if (!res.ok) this.warmed.delete(next.id);
 		} catch (e) {
-			// Allow a later retry (e.g. a proxy timeout cut the request short).
-			this.warmed.delete(next.id);
+			if (signal.aborted) return;
 			logPlayback('warm-failed', `id=${next.id} ${Math.round(performance.now() - started)}ms ${e instanceof Error ? e.message : String(e)}`);
 		}
 	}
 
-	private async learnCodec(song: Song, offline: boolean) {
-		if (offline) return;
+	private onPlaybackStarted() {
+		if (this.switching || !this.playRequested || this.audio.paused || !this.current) return;
+		if (!this.startedSource) {
+			this.startedSource = new AbortController();
+			if (!this.playingOffline) void this.learnCodec(this.current, this.startedSource.signal);
+		}
+		this.prepareNextStream();
+		this.prepareMix();
+	}
+
+	private async learnCodec(song: Song, signal: AbortSignal) {
 		if (!song.id.startsWith('st-') && !song.id.startsWith('yt-') && !song.id.startsWith('ytv-')) return;
 		try {
-			// The same two-byte probe `warmNext` uses; it also resolves a cold YouTube
-			// track on the server, so it is not wasted work.
-			const res = await fetch(streamUrl(song.id), { headers: { Range: 'bytes=0-1' }, cache: 'no-store' });
-			const suffix = res.ok ? suffixFromContentType(res.headers.get('content-type')) : '';
-			const depth = res.ok ? Number(res.headers.get('x-audio-bit-depth')) || undefined : undefined;
-			const rate = res.ok ? Number(res.headers.get('x-audio-sample-rate')) || undefined : undefined;
-			if (res.ok) void res.body?.cancel();
-			if (!suffix) return;
-			const target = this.queue[this.index];
-			if (target && target.id === song.id) {
-				if (target.suffix !== suffix) target.suffix = suffix;
-				if (depth && target.bitDepth !== depth) target.bitDepth = depth;
-				if (rate && target.sampleRate !== rate) target.sampleRate = rate;
-			}
+			const res = await fetch(streamUrl(song.id), { headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal });
+			void res.body?.cancel();
+			const target = this.current;
+			if (res.ok && !signal.aborted && target?.id === song.id) applyStreamFormat(target, res.headers);
 		} catch {
 			/* the badge simply stays as it was */
 		}
@@ -1383,6 +1575,19 @@ class Player {
 		return 0;
 	}
 
+	private prepareNextStream() {
+		const next = this.nextSong;
+		const prep = this.preparation;
+		if (!this.startedSource || !this.playRequested || this.audio.paused || !next || !prep || prep.id !== next.id || prep.lookup) return;
+		if (this.standbyStream?.id === next.id || this.nextReady?.id === next.id || this.blobJob?.id === next.id) return;
+		const duration = this.duration || this.current?.duration || 0;
+		if (duration > 0 && duration - this.time <= blobLeadFor(next.id)) void this.prefetchNextBlob(next, prep);
+		if (!prep.warm && !this.blobJob && !this.blobFailure) {
+			prep.warm = new AbortController();
+			void this.warmNext(next, prep.warm.signal);
+		}
+	}
+
 	/**
 	 * Download the whole next track into memory while the current one still plays,
 	 * so the `ended` handler can start it with no await and no network.
@@ -1390,19 +1595,7 @@ class Player {
 	 * Failures are retried a few times, spaced out, because the lead is long enough
 	 * for a flaky or slow server to recover before the track ends.
 	 */
-	private async prefetchNextBlob() {
-		const next = this.upcoming();
-		if (!next || next.id === this.current?.id) return;
-		// Already streaming into the standby element: a download would only compete with it.
-		if (this.standbyStreamId === next.id) return;
-		// A copy for a track that is no longer next (the queue changed) is dead weight.
-		if (this.nextReady && this.nextReady.id !== next.id) {
-			this.nextReady.copy.revoke();
-			this.nextReady = null;
-			this.primeStandby();
-		}
-		if (this.nextReady?.id === next.id || this.blobJob?.id === next.id) return;
-
+	private async prefetchNextBlob(next: Song, prep: NextPreparation) {
 		// If the current track is streaming over HTTP (not playing from a local blob/offline copy),
 		// don't compete with it if it is currently buffering or running low on forward buffer.
 		if (!this.playingOffline && this.audio.src && !this.audio.src.startsWith('blob:')) {
@@ -1423,7 +1616,7 @@ class Player {
 			return;
 		}
 
-		this.blobJob?.abort.abort();
+		prep.warm?.abort();
 		const job: BlobJob = { id: next.id, abort: new AbortController(), timedOut: false };
 		this.blobJob = job;
 		const timeout = setTimeout(() => {
@@ -1433,29 +1626,55 @@ class Player {
 		const attempt = (failure?.count ?? 0) + 1;
 		logPlayback('blob-start', `id=${next.id} "${next.title}" attempt=${attempt}`);
 		try {
-			const res = await fetch(streamUrl(next.id), { signal: job.abort.signal });
-			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const source = this.fullStream(next);
+			const res = await fetch(source.url, { signal: job.abort.signal });
+			if (this.blobJob !== job) {
+				void res.body?.cancel();
+				return;
+			}
+			if (!res.ok) {
+				void res.body?.cancel();
+				throw new Error(`HTTP ${res.status}`);
+			}
+			// Some upstreams answer even an unrestricted GET with a partial range.
+			// Only a range covering the entire file can be promoted to a playable blob.
+			const range = res.headers.get('content-range');
+			const complete = range?.match(/^bytes 0-(\d+)\/(\d+)$/i);
+			if ((res.status === 206 || range) && (!complete || Number(complete[1]) + 1 !== Number(complete[2]))) {
+				void res.body?.cancel();
+				throw new Error('partial track');
+			}
 			const length = Number(res.headers.get('content-length') ?? 0);
-			if (length > MAX_BLOB_BYTES) {
+			const encoding = res.headers.get('content-encoding')?.trim().toLowerCase();
+			const expected = complete ? Number(complete[2]) : encoding && encoding !== 'identity' ? 0 : length;
+			if (Math.max(length, expected) > MAX_BLOB_BYTES) {
 				void res.body?.cancel();
 				this.blobFailure = { id: next.id, count: attempt, at: performance.now(), final: true };
 				logPlayback('blob-skipped', `id=${next.id} too large (${length} bytes), will stream`);
 				return;
 			}
-			const blob = await res.blob();
-			if (this.destroyed || this.upcoming()?.id !== next.id) return;
+			const blob = await readCapped(res, MAX_BLOB_BYTES);
+			const target = this.nextSong;
+			if (this.blobJob !== job || target?.id !== next.id) return;
+			if (job.timedOut) throw new Error('timeout');
+			if (!blob || blob.size > MAX_BLOB_BYTES) {
+				this.blobFailure = { id: next.id, count: attempt, at: performance.now(), final: true };
+				logPlayback('blob-skipped', `id=${next.id} too large (no length, > ${MAX_BLOB_BYTES} bytes), will stream`);
+				return;
+			}
 			if (blob.size < MIN_BLOB_BYTES) throw new Error(`too small (${blob.size} bytes)`);
-			// An offline copy could have landed while we downloaded.
-			if (this.nextReady?.id === next.id) return;
+			if (expected && blob.size !== expected) throw new Error(`incomplete track (${blob.size}/${expected} bytes)`);
 			const url = URL.createObjectURL(blob);
 			this.nextReady?.copy.revoke();
-			this.nextReady = { id: next.id, copy: { url, revoke: () => URL.revokeObjectURL(url) } };
+			this.nextReady = { id: next.id, mixToken: source.mixToken, copy: { url, revoke: () => URL.revokeObjectURL(url) }, prefetched: true };
+			applyStreamFormat(target, res.headers);
 			this.primeStandby();
+			this.prepareMix();
 			this.blobFailure = null;
 			logPlayback('blob-ready', `id=${next.id} bytes=${blob.size} type=${blob.type}`);
 		} catch (e) {
 			// Superseded by a newer job or by unload(): not a failure.
-			if (job.abort.signal.aborted && !job.timedOut) return;
+			if (this.blobJob !== job) return;
 			this.blobFailure = { id: next.id, count: attempt, at: performance.now(), final: false };
 			logPlayback(
 				'blob-failed',
@@ -1478,6 +1697,8 @@ class Player {
 			if (token === this.loadToken && !this.audio.paused) {
 				this.playing = true;
 				this.buffering = false;
+				// A standby element that already played under a crossfade may not emit playing again.
+				if (this.audio.readyState >= HAVE_FUTURE_DATA) this.onPlaybackStarted();
 			}
 		}).catch((e: unknown) => {
 			logPlayback('play-rejected', e instanceof DOMException ? `${e.name}: ${e.message}` : String(e));
@@ -1517,6 +1738,7 @@ class Player {
 			// Invalidate the watchdog now, including a callback iOS may hold and release
 			// on the next foreground.
 			this.disarmStallCheck();
+			if (this.playRequested && this.androidStartTime !== null) this.armStallCheck();
 			return;
 		}
 		this.output?.resume();
@@ -1552,7 +1774,8 @@ class Player {
 		this.playRequested = true;
 		this.resumeWhenVisible = false;
 		// A source that failed while the network was cut can't just be played again.
-		if (this.audio.error || !this.audio.src || stalledInBackground) {
+		// Nor can one this load already gave up on (see resume()).
+		if (this.audio.error || !this.audio.src || stalledInBackground || this.errorHandledToken === this.loadToken) {
 			this.errorRetriedFor = null;
 			this.errorSkips = 0;
 			this.load(this.index, true, this.time);
@@ -1601,9 +1824,20 @@ class Player {
 	private onTime() {
 		const a = this.audio;
 		if (a.seeking) return;
-		if (this.streamOffset > 0 && a.currentTime >= this.streamOffset - 3) {
-			// The stream already preserved the timestamp (e.g. ffmpeg DASH copy)
-			this.streamOffset = 0;
+		if (this.streamOffsetUnverified) {
+			// Nothing decoded yet from the new request: hold the clock at the seek target
+			// (old element times or a 0 before the first frame must not move it).
+			if (a.currentTime <= 0.05) {
+				this.time = this.streamOffset;
+				if (!document.hidden) this.currentTime = this.time;
+				return;
+			}
+			// Decide once, on the first progress. The server re-encodes seeked streams so
+			// they restart at ~0, but an older server (stream copy) keeps the original
+			// timestamp and reports ~offset. Checking on every timeupdate instead would
+			// mistake a restarted stream for a preserved one after (offset - 3) s of play.
+			this.streamOffsetUnverified = false;
+			if (a.currentTime >= this.streamOffset / 2) this.streamOffset = 0;
 		}
 		this.time = this.streamOffset + a.currentTime;
 		if (!document.hidden) this.currentTime = this.time;
@@ -1619,6 +1853,7 @@ class Player {
 			this.lastProgressTime = a.currentTime;
 			this.lastProgressAt = performance.now();
 		}
+		if (this.androidStartTime !== null && a.currentTime !== this.androidStartTime) this.androidStartTime = null;
 		// It has played for a while: a later failure is a new incident and gets its own retry.
 		if (this.time > ERROR_REARM_AFTER_S) this.errorRetriedFor = null;
 		// Resync the lock-screen position once per 5 s slot. (A `% 5` check stays true
@@ -1628,8 +1863,8 @@ class Player {
 			this.lastPositionSlot = slot;
 			this.updatePosition();
 		}
-		const upcoming = this.upcoming();
-		if (dur > 0 && upcoming && dur - this.time <= blobLeadFor(upcoming.id)) void this.prefetchNextBlob();
+		this.prepareNextStream();
+		this.prepareMix();
 		// The real audio is over; don't sit through the silence up to the misread length.
 		// Switch straight to the next track without pausing: on a hidden iOS page a pause
 		// ends the audio session, and the next track then never gets past its metadata.
@@ -1639,18 +1874,23 @@ class Player {
 			this.onEnded();
 			return;
 		}
-		if (dur <= 0 || a.paused || this.repeat === 'one') return;
+		if (dur <= 0 || a.paused || this.repeat === 'one' || sleepTimer.isEndOfTrack) return;
 		const remaining = dur - this.time;
 		if (remaining <= STREAM_STANDBY_LEAD_S) this.standbyNextStream();
 		const source = this.standbySource();
 		const ready = !!source && this.standbyHolds(source.url);
 		// Crossfade: start the next song under this one's last seconds. The switch to it
 		// waits for `ended`, which also keeps some element playing throughout.
-		const fade = this.crossfadeFor(dur);
-		if (fade && ready && !this.preroll && remaining <= fade) this.startPreroll(remaining);
+		if (this.output && audioSettings.crossfade && ready && !this.preroll && dur >= CROSSFADE_S * 3) {
+			const adaptive = this.autoMixEnabled ? this.mixPair.overlap(this.playingSource, source) : 0;
+			const fade = this.autoMixEnabled ? Math.min(adaptive || CROSSFADE_S, this.mixDurationLimit()) : CROSSFADE_S;
+			if (fade >= 1 && remaining <= fade) this.startPreroll(remaining, adaptive > 0);
+		}
 		// Otherwise hand over to the standby element just before the end, while this
 		// one still plays.
-		if (!this.preroll && ready && remaining <= HANDOFF_LEAD_S) {
+		const handoffLead = this.android && document.hidden && !(this.output && audioSettings.crossfade)
+			? ANDROID_HIDDEN_HANDOFF_LEAD_S : HANDOFF_LEAD_S;
+		if (!this.preroll && ready && remaining <= handoffLead) {
 			logPlayback(
 				'handoff-early',
 				`t=${a.currentTime.toFixed(2)} dur=${dur.toFixed(2)} ${source!.kind} standby rs=${this.standby?.readyState}`
@@ -1686,14 +1926,11 @@ class Player {
 	// times a minute for the whole session, screen off included). `onTime` keeps
 	// `lastProgressAt` fresh, so nothing has to be re-armed per timeupdate.
 	//
-	// The watchdog never runs while the page is hidden: it can't recover anything there
-	// (reloading a stream in the background aborts play() with an AbortError), and iOS
-	// may hold its timer and release it the instant the page is shown again, when "no
-	// progress for 15 s" is just the background time. It is disarmed on `hidden` and
-	// re-armed (with a fresh progress clock) when playback is resumed on `visible`.
+	// Only Android startup is watched while hidden. WebKit may hold a timer until
+	// the screen unlocks and refuses a background reload, so it recovers on visible.
 	private armStallCheck() {
 		this.lastProgressAt = performance.now();
-		if (document.hidden) return;
+		if (document.hidden && this.androidStartTime === null) return;
 		if (this.stallTimer === undefined) this.scheduleStallCheck(STALL_TIMEOUT_MS);
 	}
 
@@ -1715,15 +1952,19 @@ class Player {
 		if (gen !== this.stallGen) return;
 		this.stallTimer = undefined;
 		if (!this.playRequested || !this.current) return;
-		// Belt and braces: armed while visible but the page was hidden since.
 		if (document.hidden) {
-			this.resumeWhenVisible = true;
-			return;
+			if (this.androidStartTime === null) return;
+			// Screen-off timeupdate events can be throttled while native playback
+			// continues. Only a genuinely stationary incoming element needs a retry.
+			if (this.audio.currentTime !== this.androidStartTime || (this.audio.paused && !this.buffering)) {
+				this.androidStartTime = null;
+				return;
+			}
 		}
-		// Held by the OS and released late: no information about real progress. Start a
-		// fresh window instead of treating the held time as a stall.
+		// A late visible callback may have been held by the OS. During hidden Android
+		// startup the native clock check above already confirmed the source is still stuck.
 		const late = performance.now() - this.stallDueAt;
-		if (late > STALL_LATE_MS) {
+		if (!document.hidden && late > STALL_LATE_MS) {
 			logPlayback('stall-check-late', `${Math.round(late)}ms, ignored`);
 			this.lastProgressAt = performance.now();
 			return this.scheduleStallCheck(STALL_TIMEOUT_MS);
@@ -1739,8 +1980,11 @@ class Player {
 		// Still loading as far as the request goes: the `pause` handler keeps
 		// playRequested while buffering, so the retry below isn't cancelled.
 		this.buffering = true;
-		this.audio.pause();
+		if (!document.hidden) this.audio.pause();
 		logPlayback('stall-timeout', `t=${this.time.toFixed(1)} rs=${this.audio.readyState}`);
+		// Already handled for this load (onError would ignore it): never leave the
+		// spinner up with nothing re-armed; stop and show the error instead.
+		if (this.errorHandledToken === this.loadToken) return this.giveUp();
 		this.onError();
 	};
 
@@ -1760,8 +2004,11 @@ class Player {
 		this.errorHandledToken = this.loadToken;
 		logPlayback('media-error', `id=${song.id} code=${a.error?.code} ${a.error?.message ?? ''}`);
 		void this.probeSource(a.src);
-		// A prefetched blob that fails to play is bad: forget it so the retry uses the stream.
+		let retryStream = !a.src.startsWith('blob:');
 		if (this.playingOffline?.id === song.id && this.playingOffline.copy.url === a.src) {
+			// Re-fetch a failed network prefetch. An explicitly saved track can be
+			// reopened from its on-device copy.
+			retryStream = this.playingOffline.prefetched === true;
 			this.releaseOffline();
 		}
 		// If WebKit destroyed the element's hardware decoder (MEDIA_ERR_DECODE),
@@ -1773,19 +2020,26 @@ class Player {
 		}
 		if (this.playRequested && this.errorRetriedFor !== song.id) {
 			this.errorRetriedFor = song.id;
-			this.afterErrorDelay(() => this.load(this.index, true, this.time));
+			this.afterErrorDelay(() => this.load(this.index, true, this.time, retryStream ? 'stream-retry' : 'selected'));
 			return;
 		}
 		this.error = `Couldn't play “${song.title}”`;
-		if (this.playRequested && this.upcoming() && this.errorSkips < MAX_ERROR_SKIPS) {
+		if (this.playRequested && nextIndex(this.queue.length, this.index, this.repeat) >= 0 && this.errorSkips < MAX_ERROR_SKIPS) {
 			if (this.errorSkips === 0) this.errorOriginIndex = this.index;
 			this.errorSkips++;
-			this.afterErrorDelay(() => this.next());
+			this.afterErrorDelay(() => this.next(true));
 			return;
 		}
-		// Several different tracks failed in a row: that is the connection or the
-		// session, not the tracks. Go back to the first failed track instead of
-		// burning through the queue, and resume it when the app is visible again.
+		this.giveUp();
+	}
+
+	/**
+	 * Stop retrying. Several different tracks failed in a row: that is the connection
+	 * or the session, not the tracks. Go back to the first failed track instead of
+	 * burning through the queue, and resume it when the app is visible again.
+	 */
+	private giveUp() {
+		if (!this.error && this.current) this.error = `Couldn't play “${this.current.title}”`;
 		if (this.errorOriginIndex >= 0 && this.errorOriginIndex !== this.index && this.queue[this.errorOriginIndex]) {
 			this.index = this.errorOriginIndex;
 			this.setTime(0);
@@ -1793,6 +2047,7 @@ class Player {
 			setMediaMetadata(this.current);
 		}
 		this.errorOriginIndex = -1;
+		this.clearPreparation();
 		const wanted = this.playRequested;
 		// A failed element can still report "not paused": stop it so the button shows play.
 		this.pause();
@@ -1836,21 +2091,26 @@ class Player {
 	}
 
 	private onEnded() {
+		if (sleepTimer.onTrackEnded()) {
+			logPlayback('sleep-timer-stop');
+			return;
+		}
 		if (this.repeat === 'one') {
+			// A crossfade already under way would keep the next song playing unseen.
+			this.cancelPreroll();
 			this.scrobbled = false;
-			this.streamOffset = 0;
-			if (this.current && (isLossless(this.current) || this.current.suffix === 'flac' || this.current.id.startsWith('st-'))) {
-				const src = streamUrl(this.current.id, ++this.streamBust, 0);
-				this.audio.src = src;
-				this.audio.load();
+			// An offline copy rewinds in place; only a live server-seek stream is re-requested.
+			if (!this.playingOffline && this.current && seeksOnServer(this.current)) {
+				this.restartStreamAt(0);
 			} else {
+				this.streamOffset = 0;
+				this.streamOffsetUnverified = false;
 				this.audio.currentTime = 0;
 			}
 			this.play();
 			return;
 		}
-		if (sleepTimer.onTrackEnded()) logPlayback('sleep-timer-stop');
-		else this.next();
+		this.next(true);
 	}
 
 	private updatePosition() {
@@ -1866,6 +2126,11 @@ class Player {
 	private unload() {
 		this.cancelPreroll();
 		this.loadToken++;
+		this.mixPair.clear();
+		this.playingSource = null;
+		this.startedSource?.abort();
+		this.startedSource = null;
+		this.androidStartTime = null;
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
 		this.buffering = false;
@@ -1875,19 +2140,13 @@ class Player {
 		this.disarmStallCheck();
 		clearTimeout(this.errorTimer);
 		this.errorOriginIndex = -1;
-		this.blobJob?.abort.abort();
-		this.blobJob = null;
-		this.blobFailure = null;
-		this.warmed.clear();
-		this.offlineMissFor = null;
+		this.clearPreparation();
 		this.releaseOffline();
-		this.nextReady?.copy.revoke();
-		this.nextReady = null;
 		this.retiring?.copy?.copy.revoke();
 		this.retiring?.listeners.abort();
 		this.retiring = null;
 		this.standbyFor = null;
-		this.standbyStreamId = null;
+		this.standbyStream = null;
 		if (this.standby) {
 			this.standby.autoplay = false;
 			this.standby.pause();

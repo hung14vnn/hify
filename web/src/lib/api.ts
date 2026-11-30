@@ -50,6 +50,22 @@ export function getSession() {
 	return session;
 }
 
+/**
+ * Bearer-token sessions (this server's /auth/login) carry no username, but offline
+ * copies are stored per username: without one, downloading failed with "Not signed
+ * in" and saved copies were never found. Fill it in once from getUser and persist it,
+ * so it is there when the device is actually offline. Auth ignores it with an apiKey.
+ */
+export function rememberUsername(name: string | undefined) {
+	if (!session || session.username || !name) return;
+	session = { ...session, username: name };
+	try {
+		localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+	} catch {
+		/* storage unavailable */
+	}
+}
+
 export function clearSession() {
 	session = null;
 	clearCache();
@@ -266,7 +282,7 @@ function buildUrl(s: Session, endpoint: string, params: Params = {}) {
 import { logApiError } from './playback/debugLog';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function call<T = any>(endpoint: string, params: Params = {}, s: Session | null = session): Promise<T> {
+async function call<T = any>(endpoint: string, params: Params = {}, s: Session | null = session, init?: RequestInit): Promise<T> {
 	if (!s) {
 		const err = new SubsonicError(10, 'Not signed in');
 		logApiError(endpoint, 'Not signed in');
@@ -274,8 +290,9 @@ async function call<T = any>(endpoint: string, params: Params = {}, s: Session |
 	}
 	let res: Response;
 	try {
-		res = await fetch(buildUrl(s, endpoint, params));
+		res = await fetch(buildUrl(s, endpoint, params), init);
 	} catch (e) {
+		if (init?.signal?.aborted) throw e;
 		const msg = e instanceof Error ? e.message : String(e);
 		logApiError(endpoint, 'Fetch failed', msg);
 		throw e;
@@ -284,6 +301,7 @@ async function call<T = any>(endpoint: string, params: Params = {}, s: Session |
 	try {
 		body = await res.json();
 	} catch {
+		if (init?.signal?.aborted) throw init.signal.reason;
 		const msg = `Server returned ${res.status} (not a Subsonic endpoint?)`;
 		logApiError(endpoint, 'Invalid JSON response', msg);
 		throw new SubsonicError(0, msg);
@@ -321,6 +339,13 @@ export async function login(opts: { server: string; username?: string; password?
 				if (data.token) {
 					const s: Session = { base: root, apiKey: data.token };
 					await call('ping', {}, s);
+					// Offline copies are keyed by username (see rememberUsername).
+					try {
+						const me = await call('getUser', { username: 'me' }, s);
+						s.username = me.user?.username || undefined;
+					} catch {
+						/* loadMe() fills it in later */
+					}
 					session = s;
 					localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
 					return s;
@@ -379,12 +404,66 @@ export function coverUrl(id: string | undefined, size = 300) {
 	return buildUrl(session, 'getCoverArt', { id, size: snapped });
 }
 
-export function streamUrl(id: string, bust?: number, timeOffset?: number) {
+function isIOS(): boolean {
+	if (typeof navigator === 'undefined') return false;
+	return (
+		/iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+		(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+	);
+}
+
+export function streamUrl(id: string, bust?: number, timeOffset?: number, format?: string, mixToken?: string) {
 	if (!session) return '';
 	const params: Record<string, string | number> = { id };
 	if (bust) params._ = bust;
 	if (timeOffset && timeOffset > 0) params.timeOffset = Math.round(timeOffset * 100) / 100;
+	if (mixToken && !params.timeOffset) {
+		params.autoMix = 1;
+		params.mixToken = mixToken;
+	}
+	const fmt = format ?? (isIOS() ? 'm4a' : undefined);
+	if (fmt) params.format = fmt;
 	return buildUrl(session, 'stream', params);
+}
+
+export interface AutoMixInfo {
+	introSeconds: number;
+	outroSeconds: number;
+}
+
+/** An absent result can become available once the server finishes receiving the stream. */
+export async function getAutoMixInfo(id: string, mixToken: string, signal: AbortSignal): Promise<AutoMixInfo | null> {
+	if (!session || !mixToken) return null;
+	const { autoMixInfo } = await call<{ autoMixInfo?: AutoMixInfo }>('getAutoMixInfo', { id, mixToken }, session, { signal, cache: 'no-store' });
+	return autoMixInfo && Number.isFinite(autoMixInfo.introSeconds) && Number.isFinite(autoMixInfo.outroSeconds)
+		? autoMixInfo : null;
+}
+
+/**
+ * Ask the server to resolve a track's stream without playing it. Two bytes are
+ * enough: the backend caches the resolved URL, so a later Play starts instantly.
+ * Fire this as soon as a track is about to be shown/hovered, not on Play.
+ */
+export async function warmTrack(id: string, signal?: AbortSignal): Promise<Response | null> {
+	if (!session || !id) return null;
+	const res = await fetch(streamUrl(id), {
+		headers: { Range: 'bytes=0-1' },
+		cache: 'no-store',
+		signal
+	}).catch(() => null);
+	// Headers are all we need. A DASH track answers 200 with a piped whole-file
+	// body; leaving it open would download ~40 MB per probe.
+	if (res) void res.body?.cancel();
+	return res;
+}
+
+export function downloadUrl(id: string, lossless = false, format?: string) {
+	if (!session) return '';
+	const params: Record<string, string | number | boolean> = { id };
+	if (lossless) params.lossless = 1;
+	const fmt = format ?? (!lossless && isIOS() ? 'm4a' : undefined);
+	if (fmt) params.format = fmt;
+	return buildUrl(session, 'download', params);
 }
 
 /**
@@ -740,7 +819,8 @@ export async function connectLastfm(): Promise<string> {
 	return data.url;
 }
 
-export type PlaybackQuality = 'HI_RES_LOSSLESS' | 'LOSSLESS' | 'HIGH';
+/** HIGH is the lossless source's own lossy tier (AAC); LOW streams YouTube via yt-dlp. */
+export type PlaybackQuality = 'HI_RES_LOSSLESS' | 'LOSSLESS' | 'HIGH' | 'LOW';
 
 function qualityEndpoint(): string {
 	if (!session) throw new SubsonicError(10, 'Not signed in');
@@ -754,7 +834,7 @@ export async function getPlaybackQuality(): Promise<PlaybackQuality> {
 	const res = await fetch(qualityEndpoint());
 	if (!res.ok) throw new Error('Couldn’t read playback quality');
 	const data = (await res.json()) as { quality?: PlaybackQuality };
-	return data.quality ?? 'HI_RES_LOSSLESS';
+	return data.quality ?? 'LOSSLESS';
 }
 
 export async function setPlaybackQuality(value: PlaybackQuality): Promise<PlaybackQuality> {
@@ -822,6 +902,8 @@ export interface KaraokeState {
 	streamReady: boolean;
 	/** The stream is the fast vocal-cut preview rather than the AI stems. */
 	preview: boolean;
+	/** Whether the server has AI stem separation available. */
+	aiAvailable?: boolean;
 	error?: string;
 }
 

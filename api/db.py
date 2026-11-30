@@ -5,6 +5,7 @@ import json
 import secrets
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,13 @@ CREATE TABLE IF NOT EXISTS play_history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_user ON play_history(user_id, played_at DESC);
 
+CREATE TABLE IF NOT EXISTS auto_mix_recordings (
+    recording_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    intro_seconds REAL NOT NULL,
+    outro_seconds REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS play_queue (
     user_id    TEXT PRIMARY KEY,
     payload    TEXT NOT NULL,
@@ -94,7 +102,7 @@ CREATE TABLE IF NOT EXISTS lastfm_connections (
 
 CREATE TABLE IF NOT EXISTS user_prefs (
     user_id TEXT PRIMARY KEY,
-    quality TEXT NOT NULL DEFAULT 'HI_RES_LOSSLESS'
+    quality TEXT NOT NULL DEFAULT 'LOSSLESS'
 );
 
 CREATE TABLE IF NOT EXISTS legacy_users (
@@ -143,11 +151,38 @@ def init_db() -> None:
     settings.music_db_path.parent.mkdir(parents=True, exist_ok=True)
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        # One-time migration: the old default was HI_RES_LOSSLESS. Anyone still on
+        # that value never actively chose it, so move them to the new LOSSLESS
+        # default; explicit choices (HIGH/LOW/LOSSLESS) are left alone.
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            conn.execute(
+                "UPDATE user_prefs SET quality = 'LOSSLESS' WHERE quality = 'HI_RES_LOSSLESS'"
+            )
+            conn.execute("PRAGMA user_version = 1")
         conn.commit()
 
 
 async def _run(fn):  # type: ignore[no-untyped-def]
     return await asyncio.to_thread(fn)
+
+
+def auto_mix_info(recording_id: str, version: int) -> dict[str, float] | None:
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT intro_seconds, outro_seconds FROM auto_mix_recordings WHERE recording_id = ? AND version = ?",
+            (recording_id, version),
+        ).fetchone()
+        return {"introSeconds": row[0], "outroSeconds": row[1]} if row else None
+
+
+def save_auto_mix_info(recording_id: str, version: int, intro: float, outro: float) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO auto_mix_recordings VALUES (?, ?, ?, ?) ON CONFLICT(recording_id) DO UPDATE SET "
+            "version = excluded.version, intro_seconds = excluded.intro_seconds, outro_seconds = excluded.outro_seconds "
+            "WHERE excluded.version >= auto_mix_recordings.version",
+            (recording_id, version, intro, outro),
+        )
 
 
 # --- sessions ---------------------------------------------------------------
@@ -272,37 +307,26 @@ def _create_playlist(user: dict[str, Any], name: str, song_ids: list[str]) -> st
             " VALUES (?, ?, ?, '', ?, 1, ?, ?)",
             (playlist_id, user["user_id"], name, user["username"], now, now),
         )
+        if song_ids:
+            _append_items(conn, user["user_id"], playlist_id, song_ids, 0)
         conn.commit()
-    if song_ids:
-        _append_items(playlist_id, song_ids)
     return playlist_id
 
 
-def _append_items(playlist_id: str, song_ids: list[str], payloads: dict[str, dict] | None = None) -> None:
-    from providers.meta import get_song, remember
+def _append_items(
+    conn: sqlite3.Connection, user_id: str, playlist_id: str, song_ids: list[str], position: int
+) -> None:
+    from providers.meta import get_library_song
 
-    payloads = payloads or {}
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT COALESCE(MAX(position), -1) AS p FROM playlist_items WHERE playlist_id = ?",
-            (playlist_id,),
-        ).fetchone()
-        position = int(row["p"] or -1) + 1
-        for song_id in song_ids:
-            payload = payloads.get(song_id) or get_song(song_id)
-            if not payload:
-                continue
-            remember(payload)
-            conn.execute(
-                "INSERT OR REPLACE INTO playlist_items (playlist_id, position, track_id, payload)"
-                " VALUES (?, ?, ?, ?)",
-                (playlist_id, position, song_id, json.dumps(payload, ensure_ascii=False)),
-            )
-            position += 1
+    for song_id in song_ids:
+        payload = get_library_song(song_id, user_id)
+        if not payload:
+            continue
         conn.execute(
-            "UPDATE playlists SET updated_at = ? WHERE id = ?", (int(time.time()), playlist_id)
+            "INSERT INTO playlist_items (playlist_id, position, track_id, payload) VALUES (?, ?, ?, ?)",
+            (playlist_id, position, song_id, json.dumps(payload, ensure_ascii=False)),
         )
-        conn.commit()
+        position += 1
 
 
 async def create_playlist(user: dict[str, Any], name: str, song_ids: list[str]) -> str:
@@ -311,10 +335,22 @@ async def create_playlist(user: dict[str, Any], name: str, song_ids: list[str]) 
 
 def _playlists_for(user_id: str) -> list[dict[str, Any]]:
     with _connect() as conn:
+        # Keep metadata and entries in the same snapshot during concurrent edits.
+        conn.execute("BEGIN")
         rows = conn.execute(
             "SELECT * FROM playlists WHERE user_id = ? ORDER BY updated_at DESC", (user_id,)
-        ).fetchall()
-    return [dict(row) for row in rows]
+        )
+        playlists = {row["id"]: dict(row, entry=[]) for row in rows}
+        if playlists:
+            items = conn.execute(
+                "SELECT playlist_id, payload FROM playlist_items"
+                " WHERE playlist_id IN (SELECT id FROM playlists WHERE user_id = ?)"
+                " ORDER BY playlist_id, position",
+                (user_id,),
+            )
+            for item in items:
+                playlists[item["playlist_id"]]["entry"].append(json.loads(item["payload"]))
+    return list(playlists.values())
 
 
 async def playlists_for(user_id: str) -> list[dict[str, Any]]:
@@ -353,46 +389,37 @@ def _update_playlist(
     add_ids: list[str],
     remove_indexes: list[int],
 ) -> None:
-    from providers.meta import get_song
-
     with _connect() as conn:
-        row = _playlist_row(conn, playlist_id)
-        if row is None or row["user_id"] != user_id:
+        updated = conn.execute(
+            "UPDATE playlists SET updated_at = ?, name = COALESCE(?, name),"
+            " comment = COALESCE(?, comment), public = COALESCE(?, public)"
+            " WHERE id = ? AND user_id = ?",
+            (int(time.time()), name, comment, public, playlist_id, user_id),
+        )
+        if not updated.rowcount:
             return
-        items = [
-            dict(item)
-            for item in conn.execute(
+        if remove_indexes:
+            removed = set(remove_indexes)
+            items = conn.execute(
                 "SELECT track_id, payload FROM playlist_items WHERE playlist_id = ? ORDER BY position",
                 (playlist_id,),
-            ).fetchall()
-        ]
-        for index in sorted(set(remove_indexes), reverse=True):
-            if 0 <= index < len(items):
-                items.pop(index)
-        for song_id in add_ids:
-            payload = get_song(song_id)
-            if payload:
-                items.append({"track_id": song_id, "payload": json.dumps(payload, ensure_ascii=False)})
-        conn.execute("DELETE FROM playlist_items WHERE playlist_id = ?", (playlist_id,))
-        for position, item in enumerate(items):
-            conn.execute(
+            )
+            remaining = [item for index, item in enumerate(items) if index not in removed]
+            conn.execute("DELETE FROM playlist_items WHERE playlist_id = ?", (playlist_id,))
+            conn.executemany(
                 "INSERT INTO playlist_items (playlist_id, position, track_id, payload)"
                 " VALUES (?, ?, ?, ?)",
-                (playlist_id, position, item["track_id"], item["payload"]),
+                (
+                    (playlist_id, position, item["track_id"], item["payload"])
+                    for position, item in enumerate(remaining)
+                ),
             )
-        sets = ["updated_at = ?"]
-        values: list[Any] = [int(time.time())]
-        if name is not None:
-            sets.append("name = ?")
-            values.append(name)
-        if comment is not None:
-            sets.append("comment = ?")
-            values.append(comment)
-        if public is not None:
-            sets.append("public = ?")
-            values.append(1 if public else 0)
-        values.append(playlist_id)
-        conn.execute(f"UPDATE playlists SET {', '.join(sets)} WHERE id = ?", values)
+        if add_ids:
+            position = conn.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?",
+                (playlist_id,),
+            ).fetchone()[0]
+            _append_items(conn, user_id, playlist_id, add_ids, position)
         conn.commit()
 
 
@@ -472,8 +499,45 @@ async def history_list(user_id: str, limit: int, offset: int) -> list[dict[str, 
     return await _run(lambda: _history_list(user_id, limit, offset))
 
 
-def _save_queue(user_id: str, songs: list[dict[str, Any]], current: str | None, position: float) -> None:
+def _save_queue(user_id: str, song_ids: list[str], current: str | None, position: float) -> None:
+    from providers.meta import get_library_song, library_song
+
+    known = {song_id: get_library_song(song_id, user_id) for song_id in set(song_ids)}
+    missing = {song_id for song_id, song in known.items() if song is None}
     with _connect() as conn:
+        if missing:
+            # Serialize the read of the prior queue with its replacement. A single JSON
+            # parameter works for queues larger than SQLite's bound-variable limit.
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("""
+                WITH wanted(id) AS (SELECT value FROM json_each(:ids))
+                SELECT json_extract(e.value, '$.id') AS track_id, e.value AS payload
+                  FROM play_queue q, json_each(q.payload) e
+                 WHERE q.user_id = :owner AND e.type = 'object' AND track_id IN wanted
+                UNION ALL
+                SELECT track_id, payload FROM liked_tracks
+                 WHERE user_id = :owner AND track_id IN wanted
+                UNION ALL
+                SELECT i.track_id, i.payload FROM playlists p JOIN playlist_items i ON i.playlist_id = p.id
+                 WHERE p.user_id = :owner AND i.track_id IN wanted
+                UNION ALL
+                SELECT track_id, payload FROM play_history
+                 WHERE user_id = :owner AND track_id IN wanted
+            """, {"owner": user_id, "ids": json.dumps(list(missing))})
+            for track_id, payload in rows:
+                if track_id not in missing:
+                    continue
+                try:
+                    song = library_song(json.loads(payload))
+                except (ValueError, TypeError):
+                    continue
+                if song and song["id"] == track_id:
+                    known[track_id] = song
+                    missing.remove(track_id)
+                if not missing:
+                    break
+            rows.close()
+        songs = [known[song_id] for song_id in song_ids if known[song_id] is not None]
         conn.execute(
             "INSERT OR REPLACE INTO play_queue (user_id, payload, current, position, updated_at)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -488,8 +552,8 @@ def _save_queue(user_id: str, songs: list[dict[str, Any]], current: str | None, 
         conn.commit()
 
 
-async def save_queue(user_id: str, songs: list[dict[str, Any]], current: str | None, position: float) -> None:
-    await _run(lambda: _save_queue(user_id, songs, current, position))
+async def save_queue(user_id: str, song_ids: list[str], current: str | None, position: float) -> None:
+    await _run(lambda: _save_queue(user_id, song_ids, current, position))
 
 
 def _get_queue(user_id: str) -> dict[str, Any] | None:
@@ -573,8 +637,11 @@ async def lastfm_usernames() -> set[str]:
 
 # --- playback quality -------------------------------------------------------
 
-DEFAULT_QUALITY = "HI_RES_LOSSLESS"
-QUALITY_VALUES = ("HI_RES_LOSSLESS", "LOSSLESS", "HIGH")
+DEFAULT_QUALITY = "LOSSLESS"
+# HI_RES_LOSSLESS / LOSSLESS / HIGH are asked of the lossless (Eclipse) source, which
+# has its own HIGH (AAC); LOW skips that source and streams YouTube through yt-dlp.
+QUALITY_VALUES = ("HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW")
+YT_ONLY_QUALITY = "LOW"
 
 
 def _get_quality(user_id: str) -> str:
