@@ -195,4 +195,19 @@
 	.spacer {
 		height: 50vh;
 	}
+	@media (max-width: 899px) {
+		.status {
+			font-size: 16px;
+			font-weight: 500;
+		}
+		.line {
+			font-size: 20px;
+			font-weight: 600;
+			padding: 8px 10px;
+		}
+		.plain {
+			font-size: 17px;
+			font-weight: 500;
+		}
+	}
 </style>

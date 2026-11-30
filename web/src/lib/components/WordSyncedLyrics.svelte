@@ -222,6 +222,13 @@
 			.download-controls {
 				display: none !important;
 			}
+			@media (max-width: 899px) {
+				.lyrics-line,
+				.lyric-line {
+					font-size: 20px !important;
+					font-weight: 600 !important;
+				}
+			}
 		`;
 		root.appendChild(style);
 	}
@@ -368,5 +375,11 @@
 		--am-lyrics-inactive-scale: 0.95;
 		--am-lyrics-highlight-color: #fff;
 		--highlight-color: #fff;
+	}
+	@media (max-width: 899px) {
+		.word-synced-host :global(.word-synced-element) {
+			font-size: 20px;
+			font-weight: 600;
+		}
 	}
 </style>
