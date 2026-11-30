@@ -210,20 +210,27 @@ class KaraokeCut {
 
 		const sideHighpass = ctx.createBiquadFilter();
 		sideHighpass.type = 'highpass';
-		sideHighpass.frequency.value = 150;
+		sideHighpass.frequency.value = 180;
 		sideHighpass.Q.value = Math.SQRT1_2;
+
+		// Roll off >4.5 kHz on the L-R side channel: vocal sibilance, stereo reverb,
+		// and lossy joint-stereo coding noise live here and sound scratchy when center is cut.
+		const sideTame = ctx.createBiquadFilter();
+		sideTame.type = 'highshelf';
+		sideTame.frequency.value = 4200;
+		sideTame.gain.value = -10;
 
 		const sideGain = ctx.createGain();
 		sideGain.gain.value = 0.85;
-		merger.connect(sideHighpass).connect(sideGain).connect(this.output);
+		merger.connect(sideHighpass).connect(sideTame).connect(sideGain).connect(this.output);
 
 		const bassLowpass = ctx.createBiquadFilter();
 		bassLowpass.type = 'lowpass';
-		bassLowpass.frequency.value = 150;
+		bassLowpass.frequency.value = 180;
 		bassLowpass.Q.value = Math.SQRT1_2;
 
 		const bassGain = ctx.createGain();
-		bassGain.gain.value = 0.85;
+		bassGain.gain.value = 0.9;
 		this.input.connect(bassLowpass).connect(bassGain).connect(this.output);
 	}
 }
@@ -408,6 +415,7 @@ export class WebAudioOutput {
 		if (this.karaokeEnabled === enabled) return;
 		this.karaokeEnabled = enabled;
 		this.applyKaraoke();
+		this.applyEnhancer();
 	}
 
 	/** Play a 1-sample silent buffer directly to destination to force iOS CoreAudio to bind the hardware device. */
@@ -548,7 +556,8 @@ export class WebAudioOutput {
 	}
 
 	private applyEnhancer() {
-		const on = audioSettings.enhancer;
+		// Bypass the harmonic exciter during vocal-cut karaoke so vocal sibilance isn't amplified.
+		const on = audioSettings.enhancer && !this.karaokeEnabled;
 		this.enhancer.setLevel(audioSettings.enhancerLevel);
 		if (on === this.enhancerRouted) return;
 		const first = this.enhancerRouted === null;

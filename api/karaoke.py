@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
+import httpx
 from fastapi.responses import StreamingResponse
 
 from errors import SubsonicError
@@ -26,14 +27,25 @@ logger = logging.getLogger("hify.karaoke")
 _IDLE_TTL_S = 15 * 60
 _VOCAL_CUT_FILTER = (
     "asplit=2[a][b];"
-    "[a]lowpass=f=150[bass];"
-    "[b]pan=stereo|c0=c0-c1|c1=c1-c0,highpass=f=150[side];"
-    "[bass][side]amix=inputs=2:normalize=0:weights='0.85 0.85'"
+    "[a]lowpass=f=180[bass];"
+    "[b]pan=stereo|c0=c0-c1|c1=c1-c0,highpass=f=180,highshelf=f=4200:g=-10[side];"
+    "[bass][side]amix=inputs=2:normalize=0:weights='0.9 0.85'"
 )
 
 
 def _has_demucs() -> bool:
     return importlib.util.find_spec("demucs") is not None
+
+
+def _worker_config() -> tuple[str, Path, Path, str, str] | None:
+    url = os.getenv("KARAOKE_WORKER_URL", "").strip().rstrip("/")
+    if not url:
+        return None
+    in_dir = Path(os.getenv("KARAOKE_WORKER_INPUT_DIR", "/karaoke-input"))
+    out_dir = Path(os.getenv("KARAOKE_WORKER_OUTPUT_DIR", "/karaoke-cache/karaoke/tmp"))
+    in_prefix = os.getenv("KARAOKE_WORKER_INPUT_PREFIX", "/music/.hify-karaoke-tmp").rstrip("/")
+    out_prefix = os.getenv("KARAOKE_WORKER_OUTPUT_PREFIX", "/app/cache/karaoke/tmp").rstrip("/")
+    return url, in_dir, out_dir, in_prefix, out_prefix
 
 
 @dataclass
@@ -64,7 +76,8 @@ class KaraokeService:
         self._root.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, _KaraokeJob] = {}
         self._sessions: dict[str, str] = {}
-        self._ai_available = _has_demucs()
+        self._worker = _worker_config()
+        self._ai_available = bool(self._worker) or _has_demucs()
         self._reaper: asyncio.Task[None] | None = None
 
     @property
@@ -269,6 +282,48 @@ class KaraokeService:
             return wav
         raise RuntimeError("demucs did not produce no_vocals.wav")
 
+    async def _run_worker_ai(self, job: _KaraokeJob, src: Path) -> Path:
+        assert self._worker is not None
+        url, in_dir, out_dir, in_prefix, out_prefix = self._worker
+        job_in_dir = in_dir / job.kr_id
+        job_out_dir = out_dir / job.kr_id
+        job_in_dir.mkdir(parents=True, exist_ok=True)
+        job_out_dir.mkdir(parents=True, exist_ok=True)
+        # Worker container runs as non-root user `karaoke`, so make shared dirs/files accessible.
+        try:
+            in_dir.chmod(0o755)
+            job_in_dir.chmod(0o755)
+            job_out_dir.chmod(0o777)
+        except OSError:
+            pass
+        worker_src = job_in_dir / "source.bin"
+        shutil.copyfile(src, worker_src)
+        try:
+            worker_src.chmod(0o644)
+        except OSError:
+            pass
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+                resp = await client.post(
+                    f"{url}/separate",
+                    json={
+                        "input_path": f"{in_prefix}/{job.kr_id}/source.bin",
+                        "output_dir": f"{out_prefix}/{job.kr_id}",
+                    },
+                )
+            if resp.status_code != 200:
+                detail = resp.text[:300]
+                raise RuntimeError(f"karaoke-worker HTTP {resp.status_code}: {detail}")
+            worker_inst = job_out_dir / "instrumental.m4a"
+            if not worker_inst.is_file() or worker_inst.stat().st_size == 0:
+                raise RuntimeError("karaoke-worker did not produce instrumental.m4a")
+            dst = job.work_dir / "ai_instrumental.m4a"
+            shutil.copyfile(worker_inst, dst)
+            return dst
+        finally:
+            shutil.rmtree(job_in_dir, ignore_errors=True)
+            shutil.rmtree(job_out_dir, ignore_errors=True)
+
     async def _run_job(self, job: _KaraokeJob) -> None:
         try:
             src = await self._download_source(job)
@@ -283,7 +338,11 @@ class KaraokeService:
                 job.preview = True
                 job.status = "processing"
                 try:
-                    ai_path = await self._run_demucs(src, job.work_dir / "demucs")
+                    ai_path = (
+                        await self._run_worker_ai(job, src)
+                        if self._worker
+                        else await self._run_demucs(src, job.work_dir / "demucs")
+                    )
                     job.audio_path = ai_path
                     job.content_type = "audio/wav" if ai_path.suffix == ".wav" else "audio/mp4"
                     job.preview = False
