@@ -980,6 +980,7 @@ class Player {
 						logPlayback('karaoke', `id=${song.id} → ${version.id} preview=${state.preview}`);
 						this.karaoke = { original, version };
 						this.karaokePreview = state.preview;
+						this.karaokeWaiting = false;
 						this.replaceCurrent(version);
 					} else if (!state.preview) {
 						// The same `kr-` id now serves the AI stems: reload in place.
