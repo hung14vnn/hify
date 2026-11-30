@@ -918,20 +918,29 @@ class Player {
 	async toggleKaraoke(): Promise<string | null> {
 		if (this.karaoke || this.karaokeWaiting || this.karaokeLoading) {
 			const original = this.karaoke?.original ?? null;
+			const wasSwapped = !!this.karaoke && this.karaoke.version.id !== this.karaoke.original.id;
 			this.leaveKaraoke();
-			if (original) this.replaceCurrent(original);
+			if (original && wasSwapped) this.replaceCurrent(original);
 			return null;
 		}
 		const song = this.current;
-		if (!song) return null;
-		if (song.karaokeOf || song.id.startsWith('yt-') || song.id.startsWith('ytv-') || song.id.startsWith('st-')) {
-			return 'Karaoke works with local library tracks only.';
-		}
+		if (!song || song.karaokeOf) return null;
 		const run = ++this.karaokeRun;
 		const original = $state.snapshot(song) as Song;
-		this.karaokeLoading = true;
-		this.karaokeWaiting = true;
-		this.karaokeError = null;
+		const hasWebAudio = !!this.output;
+		if (hasWebAudio) {
+			// Instant client-side vocal cut: no stream reload or waiting sheet needed.
+			this.output!.setKaraoke(true);
+			this.karaoke = { original, version: original };
+			this.karaokePreview = false;
+			this.karaokeLoading = false;
+			this.karaokeWaiting = false;
+			this.karaokeError = null;
+		} else {
+			this.karaokeLoading = true;
+			this.karaokeWaiting = true;
+			this.karaokeError = null;
+		}
 		let versionId: string | null = null;
 		try {
 			for (;;) {
@@ -946,8 +955,18 @@ class Player {
 				}
 				this.karaokeLoading = false;
 				this.karaokeSession = state.sessionId ?? this.karaokeSession;
-				if (state.streamReady && state.song) {
+				if (hasWebAudio && state.aiAvailable === false) {
+					// Server has no AI stem separator; keep the instant Web Audio vocal cut.
+					if (this.karaokeSession) {
+						const sid = this.karaokeSession;
+						this.karaokeSession = null;
+						void releaseKaraoke(sid);
+					}
+					return null;
+				}
+				if (state.streamReady && state.song && (!hasWebAudio || !state.preview)) {
 					if (!versionId) {
+						this.output?.setKaraoke(false);
 						const version: Song = {
 							...state.song,
 							coverArt: song.coverArt ?? state.song.coverArt,
@@ -980,6 +999,11 @@ class Player {
 			const message = e instanceof Error && e.message ? e.message : 'Karaoke generation failed';
 			logPlayback('karaoke-failed', message);
 			this.karaokeLoading = false;
+			if (hasWebAudio && this.karaoke) {
+				// Web Audio vocal cut is already playing cleanly; keep it active.
+				this.karaokeWaiting = false;
+				return null;
+			}
 			if (versionId) {
 				// The vocal cut keeps playing; the sheet explains the AI part failed.
 				this.karaokeError = message;
@@ -998,12 +1022,15 @@ class Player {
 	/** Ends karaoke, putting the original back wherever its karaoke mix sits. */
 	private leaveKaraoke() {
 		this.cancelKaraoke();
+		this.output?.setKaraoke(false);
 		const k = this.karaoke;
 		if (!k) return;
 		this.karaoke = null;
-		const swap = (list: Song[]) => list.map((s) => (s.id === k.version.id ? k.original : s));
-		this.queue = swap(this.queue);
-		if (this.unshuffled) this.unshuffled = swap(this.unshuffled);
+		if (k.version.id !== k.original.id) {
+			const swap = (list: Song[]) => list.map((s) => (s.id === k.version.id ? k.original : s));
+			this.queue = swap(this.queue);
+			if (this.unshuffled) this.unshuffled = swap(this.unshuffled);
+		}
 	}
 
 	/** Stops the karaoke loop and frees the server session; the queue is left alone. */

@@ -902,6 +902,8 @@ export interface KaraokeState {
 	streamReady: boolean;
 	/** The stream is the fast vocal-cut preview rather than the AI stems. */
 	preview: boolean;
+	/** Whether the server has AI stem separation available. */
+	aiAvailable?: boolean;
 	error?: string;
 }
 

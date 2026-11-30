@@ -363,10 +363,17 @@
 		overflow-x: hidden;
 		display: flex;
 		flex-direction: column;
+		padding-bottom: 16px;
 
 		/* Firefox & W3C Standard: thumb color | track color */
 		scrollbar-width: thin;
 		scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+	}
+	@media (max-width: 899px) {
+		.queue-content {
+			/* Clear the floating playback controls + bottom fade mask in NowPlaying. */
+			padding-bottom: 200px;
+		}
 	}
 	.queue-content > :global(*) {
 		flex-shrink: 0;

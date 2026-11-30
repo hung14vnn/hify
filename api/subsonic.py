@@ -181,6 +181,8 @@ async def stream(request: Request, user=Depends(current_user)):
     recording = None
     if request.query_params.get("autoMix") == "1" and not offset_s and re.fullmatch(r"[\w-]{1,96}", token, re.ASCII):
         recording = PlaybackRecording()
+    if song_id.startswith("kr-"):
+        return await services["karaoke"].stream_karaoke(song_id, range_header)
     response = await services["stream"].stream(
         song_id,
         range_header,
@@ -201,6 +203,32 @@ async def get_auto_mix_info(request: Request, user=Depends(current_user)) -> JSO
     token = request.query_params.get("mixToken") or ""
     info = await _services(request)["auto_mix"].info(user["user_id"], song_id, token)
     return _ok(autoMixInfo=info)
+
+
+@router.get("/getKaraoke")
+async def get_karaoke(request: Request, user=Depends(current_user)) -> JSONResponse:
+    q = request.query_params
+    song_id = q.get("id") or ""
+    if not song_id:
+        raise SubsonicError(70, "Song not found")
+    karaoke = await _services(request)["karaoke"].get_karaoke(
+        song_id,
+        user["user_id"],
+        session_id=q.get("session") or None,
+        title=q.get("title") or None,
+        artist=q.get("artist") or None,
+        duration=_int(q.get("duration"), 0) or None,
+        cover_art=q.get("coverArt") or None,
+    )
+    return _ok(karaoke=karaoke)
+
+
+@router.get("/releaseKaraoke")
+async def release_karaoke(request: Request, user=Depends(current_user)) -> JSONResponse:
+    session_id = request.query_params.get("sessionId") or ""
+    if session_id:
+        _services(request)["karaoke"].release(session_id)
+    return _ok()
 
 
 @router.get("/download")

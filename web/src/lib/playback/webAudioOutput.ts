@@ -2,7 +2,7 @@
 // element the player creates is fed into one graph:
 //
 //   element → MediaElementSource → trim → fade ─┐
-//   element → MediaElementSource → trim → fade ─┴→ bus → [preamp → 10 EQ bands] → eqOut
+//   element → MediaElementSource → trim → fade ─┴→ bus → [KaraokeCut] → karaokeOut → [preamp → 10 EQ bands] → eqOut
 //        eqOut → [Sound Enhancer] → volume → speakers
 //
 // Optional stages are spliced in only while they are on, so the default path is
@@ -166,9 +166,75 @@ class SoundEnhancer {
 	}
 }
 
+/**
+ * Real-time mid-side vocal cut for karaoke: subtracts the centered mono voice
+ * (L − R on left, R − L on right) above ~150 Hz while preserving the mono low-end
+ * (kick/bass) so the backing track stays full.
+ */
+class KaraokeCut {
+	readonly input: GainNode;
+	readonly output: GainNode;
+
+	constructor(ctx: AudioContext) {
+		this.input = ctx.createGain();
+		this.output = ctx.createGain();
+
+		const splitter = ctx.createChannelSplitter(2);
+		const merger = ctx.createChannelMerger(2);
+
+		const lPos = ctx.createGain();
+		const rNeg = ctx.createGain();
+		lPos.gain.value = 1;
+		rNeg.gain.value = -1;
+
+		const rPos = ctx.createGain();
+		const lNeg = ctx.createGain();
+		rPos.gain.value = 1;
+		lNeg.gain.value = -1;
+
+		const sideL = ctx.createGain();
+		const sideR = ctx.createGain();
+
+		this.input.connect(splitter);
+		splitter.connect(lPos, 0);
+		splitter.connect(rNeg, 1);
+		lPos.connect(sideL);
+		rNeg.connect(sideL);
+		sideL.connect(merger, 0, 0);
+
+		splitter.connect(rPos, 1);
+		splitter.connect(lNeg, 0);
+		rPos.connect(sideR);
+		lNeg.connect(sideR);
+		sideR.connect(merger, 0, 1);
+
+		const sideHighpass = ctx.createBiquadFilter();
+		sideHighpass.type = 'highpass';
+		sideHighpass.frequency.value = 150;
+		sideHighpass.Q.value = Math.SQRT1_2;
+
+		const sideGain = ctx.createGain();
+		sideGain.gain.value = 0.85;
+		merger.connect(sideHighpass).connect(sideGain).connect(this.output);
+
+		const bassLowpass = ctx.createBiquadFilter();
+		bassLowpass.type = 'lowpass';
+		bassLowpass.frequency.value = 150;
+		bassLowpass.Q.value = Math.SQRT1_2;
+
+		const bassGain = ctx.createGain();
+		bassGain.gain.value = 0.85;
+		this.input.connect(bassLowpass).connect(bassGain).connect(this.output);
+	}
+}
+
 export class WebAudioOutput {
 	private readonly ctx: AudioContext;
 	private readonly bus: GainNode;
+	private readonly karaokeOut: GainNode;
+	private karaokeCut: KaraokeCut | null = null;
+	private karaokeEnabled = false;
+	private karaokeRouted: boolean | null = null;
 	private readonly preamp: GainNode;
 	private readonly filters: BiquadFilterNode[];
 	private readonly eqOut: GainNode;
@@ -199,6 +265,7 @@ export class WebAudioOutput {
 			window.AudioContext ?? (window as unknown as { webkitAudioContext: AudioContextCtor }).webkitAudioContext;
 		this.ctx = new Ctor({ latencyHint: 'playback' });
 		this.bus = this.ctx.createGain();
+		this.karaokeOut = this.ctx.createGain();
 		this.preamp = this.ctx.createGain();
 		this.eqOut = this.ctx.createGain();
 		this.volume = this.ctx.createGain();
@@ -336,6 +403,13 @@ export class WebAudioOutput {
 		this.volume.gain.setTargetAtTime(value, this.ctx.currentTime, RAMP_S);
 	}
 
+	/** Real-time mid-side vocal cut for instant client-side karaoke. */
+	setKaraoke(enabled: boolean) {
+		if (this.karaokeEnabled === enabled) return;
+		this.karaokeEnabled = enabled;
+		this.applyKaraoke();
+	}
+
 	/** Play a 1-sample silent buffer directly to destination to force iOS CoreAudio to bind the hardware device. */
 	private kickAudioDevice() {
 		try {
@@ -436,8 +510,23 @@ export class WebAudioOutput {
 	};
 
 	private applySettings() {
+		this.applyKaraoke();
 		this.applyEq();
 		this.applyEnhancer();
+	}
+
+	private applyKaraoke() {
+		const on = this.karaokeEnabled;
+		if (on === this.karaokeRouted) return;
+		if (on && !this.karaokeCut) {
+			this.karaokeCut = new KaraokeCut(this.ctx);
+			this.karaokeCut.output.connect(this.karaokeOut);
+		}
+		if (this.karaokeRouted !== null) {
+			this.bus.disconnect(this.karaokeRouted ? this.karaokeCut!.input : this.karaokeOut);
+		}
+		this.karaokeRouted = on;
+		this.bus.connect(on ? this.karaokeCut!.input : this.karaokeOut);
 	}
 
 	private applyEq() {
@@ -452,10 +541,10 @@ export class WebAudioOutput {
 
 		if (on === this.eqRouted) return;
 		// Only that edge: the cutoff detector's analyser may be tapping the bus too.
-		if (this.eqRouted !== null) this.bus.disconnect(this.eqRouted ? this.preamp : this.eqOut);
+		if (this.eqRouted !== null) this.karaokeOut.disconnect(this.eqRouted ? this.preamp : this.eqOut);
 		this.eqRouted = on;
 		// Off: skip the filters entirely (they still exist, just out of the path).
-		this.bus.connect(on ? this.preamp : this.eqOut);
+		this.karaokeOut.connect(on ? this.preamp : this.eqOut);
 	}
 
 	private applyEnhancer() {

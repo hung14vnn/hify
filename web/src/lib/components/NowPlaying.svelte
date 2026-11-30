@@ -1481,6 +1481,28 @@
 				</div>
 			{/if}
 		</div>
+
+		{#if !isMobile && ui.panel === "lyrics"}
+			<button
+				class="sing-corner"
+				class:on={!!player.karaoke}
+				aria-pressed={!!player.karaoke}
+				aria-label={player.karaoke
+					? "Karaoke on — back to the original"
+					: "Karaoke"}
+				title="Karaoke"
+				disabled={player.karaokeLoading}
+				onclick={toggleKaraoke}
+				in:fadeOnly={{ duration: 200 }}
+				out:fadeOnly={{ duration: 150 }}
+			>
+				{#if player.karaokeLoading}
+					<span class="karaoke-spin" aria-hidden="true"></span>
+				{:else}
+					<Icon name="micSing" size={20} />
+				{/if}
+			</button>
+		{/if}
 	{:else}
 		<div class="nothing">
 			<Icon name="note" size={56} />
@@ -2436,8 +2458,31 @@
 			position: absolute;
 			left: 20px;
 			top: 16px;
+		}
+		.sing-corner {
+			position: absolute;
+			right: max(20px, env(safe-area-inset-right));
+			bottom: max(20px, env(safe-area-inset-bottom));
+			z-index: 20;
+			width: 40px;
+			height: 40px;
 			border-radius: 50%;
-			background: rgb(255 255 255 / 0.1);
+			display: grid;
+			place-items: center;
+			color: #fff;
+			background: rgb(255 255 255 / 0.16);
+			backdrop-filter: blur(20px);
+			-webkit-backdrop-filter: blur(20px);
+			transition:
+				background-color 0.2s ease,
+				color 0.2s ease;
+		}
+		.sing-corner.on {
+			background: rgb(255 255 255 / 0.9);
+			color: #000;
+		}
+		.sing-corner:disabled {
+			cursor: wait;
 		}
 		.dismiss :global(svg) {
 			display: block;
