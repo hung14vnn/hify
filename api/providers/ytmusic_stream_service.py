@@ -27,6 +27,7 @@ import httpx
 from yt_dlp import YoutubeDL
 from ytmusicapi import YTMusic
 
+import db
 from config import settings
 from providers import PlaybackRecording
 
@@ -472,10 +473,22 @@ class YTMusicStreamService:
 
         Raises ``ValueError`` when no match is found.
         """
-        key = _StreamCache.search_key(artist, track) + f":{fmt}"
+        base_key = _StreamCache.search_key(artist, track)
+        key = f"{base_key}:{fmt}"
         cached = self._cache.get_by_search(key)
         if cached is not None:
             return replace(cached, video_id=_bare_video_id(cached.video_id))
+
+        db_key = f"yt:{base_key}"
+        db_cached = await db.get_stream_resolve(db_key)
+        if db_cached and db_cached[0] == "youtube":
+            try:
+                info = await self._extract_by_video_id(db_cached[1], fmt)
+                info = info.with_metadata(title=track, artist=artist)
+                self._cache.put(replace(info, video_id=f"{info.video_id}:{fmt}"), search_key=key)
+                return info
+            except Exception as exc:  # noqa: BLE001 - fall back to fresh search
+                logger.info("Cached video id %s failed for %r: %s", db_cached[1], base_key, exc)
 
         query = f"{artist} {track}".strip()
         # ytmusicapi answers in well under a second with ids *and* durations;
@@ -486,6 +499,7 @@ class YTMusicStreamService:
             if info is not None:
                 info = info.with_metadata(title=track, artist=artist)
                 self._cache.put(replace(info, video_id=f"{info.video_id}:{fmt}"), search_key=key)
+                await db.save_stream_resolve(db_key, "youtube", info.video_id)
                 return info
 
         result = await self._run_blocking(_YtDlp.search, query, fmt, what="search")
@@ -496,6 +510,7 @@ class YTMusicStreamService:
         info = result.with_metadata(title=track, artist=artist)
         remember_duration(info.video_id, info.duration_s)
         self._cache.put(replace(info, video_id=f"{info.video_id}:{fmt}"), search_key=key)
+        await db.save_stream_resolve(db_key, "youtube", info.video_id)
         return info
 
     async def _candidate_ids(self, query: str, expected_duration_s: float | None) -> list[str]:

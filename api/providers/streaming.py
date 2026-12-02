@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 _STREAM_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
 _MAX_REDIRECTS = 3
+_FLAC_HEAD_START_S = 1.5
+_FLAC_MAX_WAIT_S = 8.0
 
 
 def _content_disposition(artist: str, title: str, content_type: str) -> str:
@@ -476,25 +478,64 @@ class StreamService:
         else:
             flac_artist, flac_title, flac_duration = artist, title, duration
         # LOW: data saver, straight to YouTube (yt-dlp) without asking the lossless source.
-        flac = (
-            None
-            if quality == db.YT_ONLY_QUALITY
-            else await self._flac.resolve(
+        if quality == db.YT_ONLY_QUALITY:
+            if is_yt:
+                return await self._proxy_yt(song_id[3:], range_header, **yt_kwargs)
+            info = await self._ytmusic.search(
+                artist, title, fmt=effective_fmt, expected_duration_s=duration
+            )
+            return await self._proxy_yt(info.video_id, range_header, **yt_kwargs)
+
+        async def resolve_flac():
+            found = await self._flac.resolve(
                 artist=flac_artist,
                 title=flac_title,
                 duration_s=flac_duration,
                 quality=quality,
             )
-        )
-        if not flac and is_yt and quality != db.YT_ONLY_QUALITY and "," in flac_artist:
-            primary_artist = flac_artist.split(",", 1)[0].strip()
-            if primary_artist:
-                flac = await self._flac.resolve(
-                    artist=primary_artist,
-                    title=flac_title,
-                    duration_s=flac_duration,
-                    quality=quality,
+            if not found and is_yt and "," in flac_artist:
+                primary_artist = flac_artist.split(",", 1)[0].strip()
+                if primary_artist:
+                    found = await self._flac.resolve(
+                        artist=primary_artist,
+                        title=flac_title,
+                        duration_s=flac_duration,
+                        quality=quality,
+                    )
+            return found
+
+        flac_task = asyncio.create_task(resolve_flac())
+        yt_task: asyncio.Task[Any] | None = None
+        flac = None
+        try:
+            done, _ = await asyncio.wait({flac_task}, timeout=_FLAC_HEAD_START_S)
+            if not done:
+                if not is_yt:
+                    yt_task = asyncio.create_task(
+                        self._ytmusic.search(
+                            artist, title, fmt=effective_fmt, expected_duration_s=duration
+                        )
+                    )
+                done, _ = await asyncio.wait(
+                    {flac_task}, timeout=max(0.0, _FLAC_MAX_WAIT_S - _FLAC_HEAD_START_S)
                 )
+            if done:
+                flac = flac_task.result()
+            else:
+                flac_task.cancel()
+                logger.warning(
+                    "flac_bridge: lookup timed out after %.1fs for %s, falling back to YT",
+                    _FLAC_MAX_WAIT_S,
+                    song_id,
+                )
+        except asyncio.CancelledError:
+            flac_task.cancel()
+            if yt_task is not None:
+                yt_task.cancel()
+            raise
+        except Exception as exc:
+            logger.warning("flac_bridge: resolve failed for %s: %s", song_id, exc)
+
         if flac:
             try:
                 quality_headers: dict[str, str] = {}
@@ -512,13 +553,22 @@ class StreamService:
                     )
                 if recording is not None:
                     recording.observe(flac.recording_key)
+                if yt_task is not None:
+                    if not yt_task.done():
+                        yt_task.cancel()
+                    else:
+                        yt_task.exception()
                 return response
             except (httpx.HTTPError, ValueError, SubsonicError, OSError) as exc:
                 logger.warning("flac_bridge: proxy failed, falling back to YT: %s", exc)
         if is_yt:
             return await self._proxy_yt(song_id[3:], range_header, **yt_kwargs)
-        info = await self._ytmusic.search(
-            artist, title, fmt=effective_fmt, expected_duration_s=duration
+        info = (
+            await yt_task
+            if yt_task is not None
+            else await self._ytmusic.search(
+                artist, title, fmt=effective_fmt, expected_duration_s=duration
+            )
         )
         return await self._proxy_yt(info.video_id, range_header, **yt_kwargs)
 

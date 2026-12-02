@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 
+import db
 from config import settings
 from providers import start_lookup
 
@@ -390,6 +391,8 @@ class FlacBridge:
         artist, title, duration_s, isrc, effective = key
         now = time.monotonic()
         cached = self._resolved.get(key)
+        db_key = f"flac:{_norm(artist)}|{_norm(title)}|{int(duration_s) if duration_s else ''}"
+        db_cached = None if (cached and cached[0] > now) else await db.get_stream_resolve(db_key)
         for base in self._addons:
             manifest = await self._manifest(base)
             if manifest is None:
@@ -401,6 +404,11 @@ class FlacBridge:
                     stream = await self._stream_url(base, track_id, effective, addon_id=addon_id)
                     if stream:
                         return stream
+            elif db_cached and db_cached[0] == base:
+                stream = await self._stream_url(base, db_cached[1], effective, addon_id=addon_id)
+                if stream:
+                    self._resolved[key] = (now + _RESOLVE_TTL, base, db_cached[1])
+                    return stream
             track_id = None
             resources: set[str] = manifest.get("resources") or set()
             if isrc and "isrc" in resources:
@@ -414,5 +422,6 @@ class FlacBridge:
             stream = await self._stream_url(base, track_id, effective, addon_id=addon_id)
             if stream:
                 self._resolved[key] = (now + _RESOLVE_TTL, base, track_id)
+                await db.save_stream_resolve(db_key, base, track_id)
                 return stream
         return None

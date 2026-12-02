@@ -5,7 +5,7 @@ import json
 import secrets
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +135,13 @@ CREATE TABLE IF NOT EXISTS legacy_downloads (
 );
 CREATE INDEX IF NOT EXISTS idx_legacy_downloads_user
     ON legacy_downloads(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS stream_resolve_cache (
+    cache_key  TEXT PRIMARY KEY,
+    provider   TEXT NOT NULL,
+    target_id  TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -183,6 +190,52 @@ def save_auto_mix_info(recording_id: str, version: int, intro: float, outro: flo
             "WHERE excluded.version >= auto_mix_recordings.version",
             (recording_id, version, intro, outro),
         )
+
+
+@contextmanager
+def _open_conn():
+    cm = _connect()
+    if isinstance(cm, sqlite3.Connection):
+        with closing(cm) as conn, conn:
+            yield conn
+    else:
+        with cm as conn:
+            yield conn
+
+
+def _get_stream_resolve(cache_key: str, max_age_s: int) -> tuple[str, str] | None:
+    cutoff = int(time.time()) - max_age_s
+    try:
+        with _open_conn() as conn:
+            row = conn.execute(
+                "SELECT provider, target_id FROM stream_resolve_cache WHERE cache_key = ? AND updated_at >= ?",
+                (cache_key, cutoff),
+            ).fetchone()
+            return (str(row[0]), str(row[1])) if row else None
+    except sqlite3.OperationalError:
+        return None
+
+
+def _save_stream_resolve(cache_key: str, provider: str, target_id: str) -> None:
+    now = int(time.time())
+    try:
+        with _open_conn() as conn:
+            conn.execute(
+                "INSERT INTO stream_resolve_cache (cache_key, provider, target_id, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(cache_key) DO UPDATE SET provider = excluded.provider, "
+                "target_id = excluded.target_id, updated_at = excluded.updated_at",
+                (cache_key, provider, target_id, now),
+            )
+    except sqlite3.OperationalError:
+        pass
+
+
+async def get_stream_resolve(cache_key: str, max_age_s: int = 7 * 86400) -> tuple[str, str] | None:
+    return await _run(lambda: _get_stream_resolve(cache_key, max_age_s))
+
+
+async def save_stream_resolve(cache_key: str, provider: str, target_id: str) -> None:
+    await _run(lambda: _save_stream_resolve(cache_key, provider, target_id))
 
 
 # --- sessions ---------------------------------------------------------------
