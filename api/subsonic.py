@@ -758,6 +758,15 @@ async def save_play_queue(request: Request, user=Depends(current_user)) -> JSONR
     return _ok()
 
 
+_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_bg(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
 @router.get("/scrobble")
 async def scrobble(request: Request, user=Depends(current_user)) -> JSONResponse:
     services = _services(request)
@@ -773,9 +782,9 @@ async def scrobble(request: Request, user=Depends(current_user)) -> JSONResponse
         lastfm: LastfmService = services["lastfm"]
         if submission:
             await db.history_add(user["user_id"], song)
-            await lastfm.scrobble(user["user_id"], artist, title, album, duration, timestamp)
+            _spawn_bg(lastfm.scrobble(user["user_id"], artist, title, album, duration, timestamp))
         else:
-            await lastfm.now_playing(user["user_id"], artist, title, album, duration)
+            _spawn_bg(lastfm.now_playing(user["user_id"], artist, title, album, duration))
     return _ok()
 
 

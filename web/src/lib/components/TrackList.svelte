@@ -4,8 +4,10 @@
 	// One observer is shared by every bars element on the page.
 	let observer: IntersectionObserver | undefined;
 	// Shared by every list on the page: hovering the same row twice must not
-	// start two identical 2-byte probes.
+	// start two identical 2-byte probes, and only one hover probe runs at a time
+	// so rapid browsing cannot saturate the browser's per-origin socket pool.
 	const warmed = new Set<string>();
+	let activeWarm: AbortController | null = null;
 
 	function pauseOffscreen(node: HTMLElement) {
 		observer ??= new IntersectionObserver((entries) => {
@@ -77,6 +79,8 @@
 	// `songs`, which `onplay`/`extraMenu` callers (e.g. playlist removal) rely on.
 	function play(i: number) {
 		clearTimeout(warmTimer);
+		activeWarm?.abort();
+		activeWarm = null;
 		if (onplay) return onplay(i);
 		if (!ui.removedSongs.size) return player.playList(songs, i);
 		const before = songs.slice(0, i).filter((s) => ui.removedSongs.has(s.id)).length;
@@ -95,8 +99,14 @@
 		clearTimeout(warmTimer);
 		warmTimer = setTimeout(() => {
 			if (warmed.has(id) || player.current?.id === id) return;
+			activeWarm?.abort();
+			const controller = new AbortController();
+			activeWarm = controller;
 			warmed.add(id);
-			void warmTrack(id);
+			void warmTrack(id, controller.signal).then((res) => {
+				if (activeWarm === controller) activeWarm = null;
+				if (controller.signal.aborted || !res?.ok) warmed.delete(id);
+			});
 		}, 180);
 	}
 

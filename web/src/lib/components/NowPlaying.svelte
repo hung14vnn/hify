@@ -4,34 +4,33 @@
 	// (lyrics · output device · queue). Lyrics/queue sit beside the art on desktop
 	// and replace it on phones.
 	import { tick } from "svelte";
-	import { browser } from "$app/environment";
 	import { cubicOut } from "svelte/easing";
 	import { time } from "../format";
 	import { toggleKaraoke } from "../karaoke";
 	import { songMenu } from "../menus";
 	import type { TransitionConfig } from "svelte/transition";
-	import { fadeOnly, pop, rise, sheet, textSwap } from "../motion";
+	import { artSwap, fadeOnly, pop, rise, sheet, textSwap } from "../motion";
 	import {
-		coverUrl,
 		getPlaybackQuality,
 		setPlaybackQuality,
 		type PlaybackQuality,
 	} from "../api";
-	import { artworkTint } from "../palette";
+	import { artworkTint, softArt, type Tint } from "../palette";
 	import { getPlayer } from "../player.svelte";
 	import { sleepTimer } from "../sleepTimer.svelte";
 	import { audioSettings } from "../playback/audioSettings.svelte";
 	import { ui } from "../ui.svelte";
 	import Artwork from "./Artwork.svelte";
-	import TrackBlend from "./TrackBlend.svelte";
 	import ArtistLinks from "./ArtistLinks.svelte";
 	import Icon from "./Icon.svelte";
 	import Lyrics from "./Lyrics.svelte";
+	import MarqueeText from "./MarqueeText.svelte";
 	import Queue from "./Queue.svelte";
 	import Slider from "./Slider.svelte";
 
 	const player = getPlayer();
 	const song = $derived(player.current);
+	const nextSong = $derived(player.nextSong);
 	const mix = $derived(player.transition);
 	let scrub = $state<number | null>(null);
 	const shownTime = $derived(scrub ?? player.currentTime);
@@ -50,10 +49,101 @@
 	let controlsTimer: ReturnType<typeof setTimeout> | undefined;
 	let wakeLock: WakeLockSentinel | null = null;
 
-	// Prime the next cover palette before the audio overlap starts.
+	interface DisplayTrack {
+		id: string;
+		coverArt?: string;
+		title?: string;
+		artist?: string;
+		album?: string;
+		tint: Tint | null;
+	}
+
+	let currentDisplay = $state<DisplayTrack | null>(null);
+	let incomingDisplay = $state<DisplayTrack | null>(null);
+	let incomingActive = $state(false);
+	let tint: Tint | null = $state(null);
+	let nextTint: Tint | null = $state(null);
+
 	$effect(() => {
-		const art = player.nextSong?.coverArt;
-		if (art) void artworkTint(art);
+		const art = song?.coverArt;
+		let cancelled = false;
+		Promise.resolve(artworkTint(art)).then((t) => {
+			if (cancelled) return;
+			tint = t;
+			if (currentDisplay && currentDisplay.id === song?.id)
+				currentDisplay.tint = t;
+		});
+		return () => (cancelled = true);
+	});
+
+	$effect(() => {
+		const art = nextSong?.coverArt;
+		let cancelled = false;
+		if (!art) {
+			nextTint = null;
+			return;
+		}
+		Promise.resolve(artworkTint(art)).then((t) => {
+			if (cancelled) return;
+			nextTint = t;
+			if (incomingDisplay && incomingDisplay.id === nextSong?.id)
+				incomingDisplay.tint = t;
+		});
+		return () => (cancelled = true);
+	});
+
+	$effect(() => {
+		const cur = song;
+		if (!cur) {
+			currentDisplay = null;
+			incomingDisplay = null;
+			return;
+		}
+		if (!currentDisplay || cur.id !== currentDisplay.id) {
+			if (incomingDisplay && incomingDisplay.id === cur.id) {
+				// Seamless handoff from the audio crossfade.
+				currentDisplay = incomingDisplay;
+				incomingDisplay = null;
+				incomingActive = false;
+			} else {
+				currentDisplay = {
+					id: cur.id,
+					coverArt: cur.coverArt,
+					title: cur.title,
+					artist: cur.artist,
+					album: cur.album,
+					tint,
+				};
+			}
+		}
+	});
+
+	$effect(() => {
+		const isCf = player.crossfading;
+		const nxt = player.nextSong;
+		if (isCf && nxt) {
+			incomingDisplay = {
+				id: nxt.id,
+				coverArt: nxt.coverArt,
+				title: nxt.title,
+				artist: nxt.artist,
+				album: nxt.album,
+				tint: nextTint,
+			};
+			requestAnimationFrame(() => {
+				requestAnimationFrame(() => (incomingActive = true));
+			});
+		} else if (
+			!isCf &&
+			incomingDisplay &&
+			incomingDisplay.id !== song?.id
+		) {
+			incomingActive = false;
+			const timer = setTimeout(() => {
+				if (!player.crossfading) incomingDisplay = null;
+			}, 500);
+			return () => clearTimeout(timer);
+		}
 	});
 
 	const LOSSLESS = new Set([
@@ -265,13 +355,9 @@
 	// ---- mobile panel + FLIP ---------------------------------------------------
 	// Track the mobile breakpoint (matches the 900px CSS media query).
 	let isMobile = $state(false);
-	/** Phone in portrait: the cover is a hero image in the backdrop, not the art box. */
-	let isPortrait = $state(false);
 	/** Panel content mounts one frame after the animation starts, so a heavy
 		Queue/Lyrics mount can't delay the first frames on slow (Android) devices. */
 	let panelReady = $state(true);
-	let backdropEl = $state<HTMLDivElement | null>(null);
-	let heroAnims: Animation[] = [];
 	type Panel = "lyrics" | "queue";
 	// Single source of truth: is a panel open on mobile?
 	const mobileOpen = $derived(isMobile && !!ui.panel);
@@ -287,20 +373,10 @@
 
 	$effect(() => {
 		const mq = window.matchMedia("(max-width: 899px)");
-		const pq = window.matchMedia(
-			"(max-width: 899px) and (orientation: portrait)",
-		);
-		const update = () => {
-			isMobile = mq.matches;
-			isPortrait = pq.matches;
-		};
+		const update = () => (isMobile = mq.matches);
 		update();
 		mq.addEventListener("change", update);
-		pq.addEventListener("change", update);
-		return () => {
-			mq.removeEventListener("change", update);
-			pq.removeEventListener("change", update);
-		};
+		return () => mq.removeEventListener("change", update);
 	});
 
 	// Panel only uses opacity + transform, never touches layout.
@@ -343,117 +419,19 @@
 		};
 	}
 
-	const FLIP_EASING = "cubic-bezier(0.25, 1, 0.4, 1)";
-	const FLIP_MS_OPEN = 600;
-	const FLIP_MS_CLOSE = 520;
-
-	/**
-	 * Portrait phones: the big cover is the backdrop hero, the small cover is the
-	 * art box. Opening a panel shrinks the hero into the thumbnail; closing grows
-	 * it back. Single-element flight prevents any ghosting/double-image artifacts.
-	 */
-	function heroFlip(opening: boolean, layersBefore?: DOMRect) {
-		heroAnims.forEach((a) => a.cancel());
-		heroAnims = [];
-		if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-
-		const wrap = mainEl?.querySelector<HTMLElement>(".art-wrap");
-		const layers = mainEl?.querySelector<HTMLElement>(".art-layers");
-		const heroes = Array.from(
-			backdropEl?.querySelectorAll<HTMLElement>(".backdrop-art") ?? [],
-		);
-		if (!wrap || !layers || !heroes.length) return;
-
-		const h = heroes[0].getBoundingClientRect();
-		const thumb = opening ? layers.getBoundingClientRect() : layersBefore;
-		if (!thumb || h.width < 1 || h.height < 1 || thumb.width < 1) return;
-
-		const small = `translate3d(${thumb.left - h.left}px, ${thumb.top - h.top}px, 0) scale(${thumb.width / h.width}, ${thumb.height / h.height})`;
-		const full = "translate3d(0, 0, 0) scale(1, 1)";
-		const duration = opening ? FLIP_MS_OPEN : FLIP_MS_CLOSE;
-		const opts: KeyframeAnimationOptions = {
-			duration,
-			easing: FLIP_EASING,
-		};
-		const run = (el: HTMLElement, frames: Keyframe[]) => {
-			const anim = el.animate(frames, opts);
-			anim.onfinish = () => anim.cancel();
-			heroAnims.push(anim);
-		};
-
-		for (const hero of heroes) {
-			run(
-				hero,
-				opening
-					? [
-							{
-								offset: 0,
-								transformOrigin: "0 0",
-								transform: full,
-								opacity: 1,
-							},
-							{
-								offset: 0.92,
-								transformOrigin: "0 0",
-								transform: small,
-								opacity: 1,
-							},
-							{
-								offset: 1,
-								transformOrigin: "0 0",
-								transform: small,
-								opacity: 0,
-							},
-						]
-					: [
-							{
-								offset: 0,
-								transformOrigin: "0 0",
-								transform: small,
-								opacity: 1,
-							},
-							{
-								offset: 1,
-								transformOrigin: "0 0",
-								transform: full,
-								opacity: 1,
-							},
-						],
-			);
-		}
-
-		if (opening) {
-			// Keep thumbnail hidden during flight so only the hero image moves;
-			// hand off right at the destination to eliminate any ghost/double image.
-			run(wrap, [
-				{ offset: 0, opacity: 0 },
-				{ offset: 0.9, opacity: 0 },
-				{ offset: 1, opacity: 1 },
-			]);
-		} else {
-			// Closing: thumbnail hides immediately so only the hero expands outward.
-			run(wrap, [
-				{ offset: 0, opacity: 0 },
-				{ offset: 1, opacity: 0 },
-			]);
-		}
-	}
+	const FLIP_EASING = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+	const FLIP_MS_OPEN = 550;
 
 	async function flip(mutate: () => void) {
 		if (!mainEl) return mutate();
 
-		const portrait = isPortrait;
-		const wasOpen = mobileOpen;
 		const els = () =>
 			Array.from(mainEl!.querySelectorAll<HTMLElement>("[data-flip]"));
 
-		// FIRST: measure (works even if a previous animation is mid-flight)
+		// FIRST: measure (works even if a previous animation is mid-flight).
 		const first = new Map(
 			els().map((el) => [el.dataset.flip!, el.getBoundingClientRect()]),
 		);
-		const layersBefore = mainEl
-			.querySelector<HTMLElement>(".art-layers")
-			?.getBoundingClientRect();
 		const m = mainEl.getBoundingClientRect();
 		const p = panelEl?.getBoundingClientRect();
 		leaveBox = p
@@ -469,18 +447,11 @@
 		await tick();
 		leaveBox = null;
 
-		// Cancel old animations before measuring LAST so we get the true final position
+		// Cancel old animations before measuring LAST so we get the true final position.
 		const rows = els();
 		rows.forEach((el) => el.getAnimations().forEach((a) => a.cancel()));
 
-		const heroToggle = portrait && wasOpen !== mobileOpen;
-		const opening = !wasOpen && mobileOpen;
-		const duration = opening ? FLIP_MS_OPEN : FLIP_MS_CLOSE;
-
 		for (const el of rows) {
-			// In portrait the art box is hidden while no panel is open, so it can't fly:
-			// the hero image does it instead (heroFlip).
-			if (heroToggle && el.dataset.flip === "art") continue;
 			const before = first.get(el.dataset.flip!);
 			if (!before) continue;
 			const after = el.getBoundingClientRect();
@@ -503,11 +474,9 @@
 					},
 					{ transform: "translate3d(0, 0, 0) scale(1, 1)" },
 				],
-				{ duration, easing: FLIP_EASING },
+				{ duration: FLIP_MS_OPEN, easing: FLIP_EASING },
 			);
 		}
-
-		if (heroToggle) heroFlip(!wasOpen, layersBefore);
 	}
 
 	let panelReadyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -566,6 +535,7 @@
 	// The curve is gentler than the dock's so the pill visibly grows instead of
 	// jumping most of the way in the first frames.
 	const MORPH_EASE = "cubic-bezier(0.3, 0.7, 0.2, 1)";
+	const ART_RADIUS = 14;
 	// Title/artist are not in this list: they fly from the mini player instead.
 	const MORPH_FADE =
 		".grab, .info .round, .progress, .transport .skip:first-child, .volume, .bottom, .panel, .nothing, .art-row.mini .meta-btn";
@@ -660,42 +630,53 @@
 				anchor.left - box.left,
 			];
 
-			// Artwork: the cover flies between the mini player's thumbnail and the
-			// hero box, so both directions read as the same image moving.
-			// With a panel open (portrait) the big image is hidden; the thumbnail flies instead.
-			const heroes = node.querySelectorAll<HTMLElement>(
-				mobileOpen && isPortrait
-					? ".art-row .art-wrap"
-					: ".backdrop-art",
-			);
+			// Artwork: transform the wrapper (origin 0 0) so the inner art lands
+			// exactly on the mini player's artwork.
+			const wrap = node.querySelector<HTMLElement>(".art-wrap");
+			const art = wrap?.querySelector<HTMLElement>(".art");
 			const from = document
 				.querySelector<HTMLElement>("[data-np-art]")
 				?.getBoundingClientRect();
-			for (const hero of heroes) {
-				if (!from?.width) break;
-				const to = hero.getBoundingClientRect();
-				if (to.width > 1 && to.height > 1) {
-					const sx = from.width / to.width;
-					const sy = from.height / to.height;
-					const dx = from.left - to.left;
-					const dy = from.top - to.top;
-					play(hero, [
-						{
-							offset: 0,
-							transformOrigin: "0 0",
-							transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
-						},
-						{
-							offset: 1,
-							transformOrigin: "0 0",
-							transform: "translate3d(0, 0, 0) scale(1, 1)",
-						},
-					]);
+			if (wrap && art && from?.width) {
+				wrap.getAnimations().forEach((a) => a.cancel());
+				const w = wrap.getBoundingClientRect();
+				const b = art.getBoundingClientRect();
+				const s = from.width / b.width;
+				const dx = from.left - w.left - s * (b.left - w.left);
+				const dy = from.top - w.top - s * (b.top - w.top);
+				play(wrap, [
+					{
+						offset: 0,
+						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
+					},
+					{ offset: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+				]);
+
+				// Counter the scale on the corner radius so the art keeps rounded
+				// corners while small (sampled, since scale and radius are inverse).
+				const img = art.querySelector(".art");
+				if (img) {
+					const k = b.width / w.width;
+					const frames: Keyframe[] = [];
+					for (let i = 0; i <= 8; i++) {
+						const p = i / 8;
+						const scale = s + (1 - s) * p;
+						const visible =
+							ART_RADIUS + (ART_RADIUS * k - ART_RADIUS) * p;
+						frames.push({
+							offset: p,
+							borderRadius: `${visible / (k * scale)}px`,
+						});
+					}
+					play(img, frames);
 				}
 			}
 
 			// The sheet starts as a solid copy of the mini pill (same box, radius and
 			// colour) and grows to full screen; the tinted backdrop fades in over it.
+			const pill = anchorEl
+				? getComputedStyle(anchorEl).backgroundColor
+				: "";
 			// Title and artist: move and scale (by font size) from the mini player's
 			// text onto the big text, so they read as the same line.
 			// The title's flight, so a line with no visible source (the artist, hidden
@@ -817,9 +798,17 @@
 				`inset(${inset.map((v) => `${v * (1 - p)}px`).join(" ")} round ${r}px)`;
 			const radius = anchor.height / 2;
 			play(node, [
-				{ offset: 0, clipPath: clip(0, radius) },
-				{ offset: 0.8, clipPath: clip(0.8, radius) },
-				{ offset: 1, clipPath: "inset(0 round 28px 28px 0 0)" },
+				{ offset: 0, backgroundColor: pill, clipPath: clip(0, radius) },
+				{
+					offset: 0.8,
+					backgroundColor: pill,
+					clipPath: clip(0.8, radius),
+				},
+				{
+					offset: 1,
+					backgroundColor: pill,
+					clipPath: "inset(0 round 28px 28px 0 0)",
+				},
 			]);
 
 			// Play/pause and next fly onto the mini player's buttons (scaled by icon
@@ -878,14 +867,13 @@
 			}
 
 			const backdrop = node.querySelector(".backdrop");
-			if (backdrop) {
-				// Keep the artwork visible throughout: the sheet clip (and the hero
-				// art flight) carry the transition, never a plain fade.
+			if (backdrop)
 				play(backdrop, [
-					{ offset: 0, opacity: 1 },
+					{ offset: 0, opacity: 0 },
+					{ offset: 0.15, opacity: 0 },
+					{ offset: 0.6, opacity: 1 },
 					{ offset: 1, opacity: 1 },
 				]);
-			}
 			for (const el of node.querySelectorAll(MORPH_FADE))
 				play(el, [
 					{ offset: 0, opacity: 0 },
@@ -936,43 +924,65 @@
 	aria-modal="true"
 	aria-label="Now Playing"
 >
-	<div class="backdrop" bind:this={backdropEl} aria-hidden="true">
-		<TrackBlend>
-			{#snippet children(track)}
-				<div class="backdrop-art">
-					<Artwork
-						src={coverUrl(track.coverArt, 1200)}
-						size={600}
-						seed={track.album ?? track.title}
-						priority
-					/>
-				</div>
-				{#await browser ? artworkTint(track.coverArt) : null then tint}
-					{#if tint}
-						<div
-							class="tint-flat"
-							style:--top={tint.ambient ?? tint.top}
-							style:--bottom={tint.bottom}
-						></div>
+	<div class="backdrop" aria-hidden="true">
+		{#if currentDisplay}
+			{#key currentDisplay.id}
+				<div
+					class="backdrop-layer active"
+					in:fadeOnly={{ duration: 520 }}
+					out:fadeOnly={{ duration: 380 }}
+				>
+					<canvas
+						class="backdrop-canvas"
+						use:softArt={currentDisplay.coverArt}
+					></canvas>
+					{#if currentDisplay.tint}
 						<div
 							class="tint"
-							style:--top={tint.ambient ?? tint.top}
-							style:--bottom={tint.bottom}
-							style:--glow={tint.glow ?? "transparent"}
-							in:fadeOnly={{ duration: 180 }}
+							style:--top={currentDisplay.tint.top}
+							style:--bottom={currentDisplay.tint.bottom}
+							style:--accent={currentDisplay.tint.accent ??
+								currentDisplay.tint.top}
+							style:--glow={currentDisplay.tint.glow ??
+								"transparent"}
 						>
 							<div
 								class="mesh-aura"
-								class:paused={!player.playing || mobileOpen}
+								class:paused={!player.playing}
 							></div>
 						</div>
 					{/if}
-				{/await}
-			{/snippet}
-		</TrackBlend>
+				</div>
+			{/key}
+		{/if}
+		{#if incomingDisplay}
+			<div
+				class="backdrop-layer incoming"
+				class:fading-in={incomingActive}
+			>
+				<canvas
+					class="backdrop-canvas"
+					use:softArt={incomingDisplay.coverArt}
+				></canvas>
+				{#if incomingDisplay.tint}
+					<div
+						class="tint"
+						style:--top={incomingDisplay.tint.top}
+						style:--bottom={incomingDisplay.tint.bottom}
+						style:--accent={incomingDisplay.tint.accent ??
+							incomingDisplay.tint.top}
+						style:--glow={incomingDisplay.tint.glow ??
+							"transparent"}
+					>
+						<div
+							class="mesh-aura"
+							class:paused={!player.playing}
+						></div>
+					</div>
+				{/if}
+			</div>
+		{/if}
 	</div>
-
-	<div class="panel-veil" class:visible={mobileOpen} aria-hidden="true"></div>
 
 	<div class="grab" role="presentation">
 		<button class="dismiss" aria-label="Close Now Playing" onclick={close}>
@@ -1030,9 +1040,9 @@
 								onclick={() => chooseQuality(option.value)}
 							>
 								<span class="quality-copy">
-									<span class="quality-label"
-										>{option.label}</span
-									>
+									<span class="quality-label">
+										{option.label}
+									</span>
 									<small>{option.detail}</small>
 								</span>
 								{#if playbackQuality === option.value}
@@ -1166,28 +1176,51 @@
 					<div class="art-wrap" data-flip="art">
 						<div class="art" class:paused={!player.playing}>
 							<div class="art-layers">
-								<TrackBlend>
-									{#snippet children(track)}
+								{#if currentDisplay}
+									{#key currentDisplay.id}
+										<div
+											class="art-layer active"
+											in:artSwap={{ duration: 420 }}
+											out:fadeOnly={{ duration: 320 }}
+										>
+											<Artwork
+												id={currentDisplay.coverArt}
+												size={600}
+												seed={currentDisplay.album ??
+													currentDisplay.title}
+												priority
+											/>
+										</div>
+									{/key}
+								{/if}
+								{#if incomingDisplay}
+									<div
+										class="art-layer incoming"
+										class:fading-in={incomingActive}
+									>
 										<Artwork
-											id={track.coverArt}
+											id={incomingDisplay.coverArt}
 											size={600}
-											seed={track.album ?? track.title}
+											seed={incomingDisplay.album ??
+												incomingDisplay.title}
 											priority
 										/>
-									{/snippet}
-								</TrackBlend>
+									</div>
+								{/if}
 							</div>
 						</div>
 					</div>
-					<div class="meta" inert={!mobileOpen ? true : undefined}>
+					<div
+						class="meta"
+						data-flip={mobileOpen ? "title" : undefined}
+						inert={!mobileOpen ? true : undefined}
+					>
 						{#key song.id}
 							<div
 								class="compact-caption"
 								in:textSwap={{ dx: 5, duration: 220 }}
 							>
-								<span class="c-title ellipsis"
-									>{song.title}</span
-								>
+								<MarqueeText class="c-title" text={song.title} />
 								<ArtistLinks
 									class="c-artist ellipsis"
 									item={song}
@@ -1198,6 +1231,7 @@
 					</div>
 					<button
 						class="round meta-btn"
+						data-flip={mobileOpen ? "star" : undefined}
 						inert={!mobileOpen ? true : undefined}
 						aria-label="Favorite"
 						onclick={() => ui.toggleLove("song", song)}
@@ -1209,6 +1243,7 @@
 					</button>
 					<button
 						class="round meta-btn"
+						data-flip={mobileOpen ? "more" : undefined}
 						inert={!mobileOpen ? true : undefined}
 						aria-label="More options"
 						onclick={(e) => ui.openMenu(e, songMenu(song))}
@@ -1238,21 +1273,15 @@
 						!controlsVisible}
 				>
 					{#if !mobileOpen}
-						<div
-							class="info"
-							data-flip="info"
-							in:fadeOnly={{ duration: 260 }}
-						>
-							<div class="text-stage">
+						<div class="info">
+							<div class="text-stage" data-flip="title">
 								{#each [song] as track (track.id)}
 									<div
 										class="text"
 										in:textSwap={{ dx: 7, duration: 260 }}
 										out:fadeOnly={{ duration: 120 }}
 									>
-										<span class="title ellipsis"
-											>{track.title}</span
-										>
+										<MarqueeText class="title" text={track.title} />
 										<ArtistLinks
 											class="artist ellipsis"
 											item={track}
@@ -1264,6 +1293,7 @@
 							<button
 								class="round"
 								class:on={ui.isLoved(song)}
+								data-flip="star"
 								aria-label="Favorite"
 								aria-pressed={ui.isLoved(song)}
 								onclick={() => ui.toggleLove("song", song)}
@@ -1284,6 +1314,7 @@
 							</button>
 							<button
 								class="round"
+								data-flip="more"
 								aria-label="More options"
 								onclick={(e) => ui.openMenu(e, songMenu(song))}
 							>
@@ -1331,13 +1362,17 @@
 									<button
 										class="quality muted"
 										onclick={() => player.toggleMute()}
-										>Muted · Tap to unmute</button
 									>
+										Muted · Tap to unmute
+									</button>
 								{:else if player.karaoke || player.karaokeWaiting || player.karaokeLoading}
 									{#if player.karaokeLoading || player.karaokeWaiting || player.karaokePreview}
 										<span
 											class="fade-notice"
-											in:rise={{ distance: 5, duration: 260 }}
+											in:rise={{
+												distance: 5,
+												duration: 260,
+											}}
 											out:fadeOnly={{ duration: 180 }}
 										>
 											<span class="fade-notice-text">
@@ -1348,8 +1383,9 @@
 										<span
 											class="quality sing-label"
 											in:fadeOnly={{ duration: 200 }}
-											>Sing</span
 										>
+											Sing
+										</span>
 									{/if}
 								{:else if sleepTimer.isActive}
 									<button
@@ -1380,9 +1416,9 @@
 										title="Stat for nerds"
 										in:fadeOnly={{ duration: 200 }}
 									>
-										<span class="badge-text"
-											>{qualityBadgeLabel}</span
-										>
+										<span class="badge-text">
+											{qualityBadgeLabel}
+										</span>
 									</button>
 								{/if}
 							</div>
@@ -1395,8 +1431,9 @@
 							class="skip"
 							aria-label="Previous"
 							onclick={() => player.previous()}
-							><Icon name="previous" size={36} /></button
 						>
+							<Icon name="previous" size={36} />
+						</button>
 						<button
 							class="pp has-ring"
 							aria-label={player.active ? "Pause" : "Play"}
@@ -1420,8 +1457,9 @@
 							class="skip"
 							aria-label="Next"
 							onclick={() => player.next()}
-							><Icon name="next" size={36} /></button
 						>
+							<Icon name="next" size={36} />
+						</button>
 					</div>
 
 					{#if !mobileOpen}
@@ -1433,8 +1471,9 @@
 							<button
 								aria-label={player.muted ? "Unmute" : "Mute"}
 								onclick={() => player.toggleMute()}
-								><Icon name="speakerLow" size={15} /></button
 							>
+								<Icon name="speakerLow" size={15} />
+							</button>
 							<Slider
 								value={player.muted ? 0 : player.volume}
 								max={1}
@@ -1553,47 +1592,53 @@
 		contain: strict;
 		overflow: hidden;
 	}
-	.panel-veil {
+	.backdrop-layer {
 		position: absolute;
 		inset: 0;
-		z-index: 0;
-		opacity: 0;
-		background: rgb(0 0 0 / 0.16);
-		transition: opacity 0.35s ease;
+		overflow: hidden;
 		pointer-events: none;
 	}
-	.panel-veil.visible {
+	.backdrop-layer.active {
+		z-index: 1;
 		opacity: 1;
 	}
-	.backdrop-art {
-		position: absolute;
-		inset: -4%;
-		width: 108%;
-		height: 108%;
-		z-index: 0;
-		--art-radius: 0;
-		--art-shadow: none;
-		filter: saturate(1.08);
-		pointer-events: none;
-		user-select: none;
+	.backdrop-layer.incoming {
+		z-index: 2;
+		opacity: 0;
+		transition: opacity 6.5s cubic-bezier(0.4, 0, 0.2, 1);
+		will-change: opacity;
 	}
-	.backdrop-art :global(.art) {
-		height: 100%;
+	.backdrop-layer.incoming.fading-in {
+		opacity: 1;
+	}
+	.backdrop-canvas {
+		position: absolute;
+		inset: -15%;
+		width: 130%;
+		height: 130%;
+		z-index: 0;
+		opacity: 0.85;
+		pointer-events: none;
+		transform: scale(1.05);
 	}
 	.tint {
 		position: absolute;
 		inset: 0;
 		z-index: 1;
-		background: linear-gradient(
-				180deg,
-				rgb(0 0 0 / 0.06) 0%,
-				rgb(0 0 0 / 0.16) 38%,
-				rgb(0 0 0 / 0.62) 100%
+		background: radial-gradient(
+				110% 70% at 20% 0%,
+				color-mix(in srgb, var(--accent, var(--top)) 70%, transparent),
+				transparent 70%
 			),
 			radial-gradient(
-				120% 80% at 50% 25%,
-				transparent 45%,
-				rgb(0 0 0 / 0.32) 100%
+				100% 60% at 85% 25%,
+				color-mix(in srgb, var(--top) 70%, transparent),
+				transparent 75%
+			),
+			linear-gradient(
+				180deg,
+				color-mix(in srgb, var(--top) 40%, transparent) 0%,
+				color-mix(in srgb, var(--bottom) 85%, #000 15%) 100%
 			);
 		overflow: hidden;
 	}
@@ -1610,14 +1655,9 @@
 	.np.closing .backdrop::after {
 		display: none;
 	}
-	.np.closing .tint,
-	.np.closing .tint-flat {
+	.np.closing .tint {
 		opacity: 0;
 		transition: none;
-	}
-	/* Flat tint shown instead of the cover while a panel is open (portrait only). */
-	.tint-flat {
-		display: none;
 	}
 	.mesh-aura {
 		position: absolute;
@@ -1804,6 +1844,27 @@
 		aspect-ratio: 1;
 		border-radius: var(--art-radius, 14px);
 	}
+	.art-layer {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		border-radius: var(--art-radius, 14px);
+		overflow: hidden;
+	}
+	.art-layer.active {
+		z-index: 1;
+		opacity: 1;
+	}
+	.art-layer.incoming {
+		z-index: 2;
+		opacity: 0;
+		transition: opacity 6.5s cubic-bezier(0.4, 0, 0.2, 1);
+		will-change: opacity;
+	}
+	.art-layer.incoming.fading-in {
+		opacity: 1;
+	}
 	/* On mobile, the row also carries the compact title/buttons — collapsed to
 	   zero width (and hidden) whenever the art is at full size, since the art
 	   itself already claims all the row's width at that point. */
@@ -1813,16 +1874,11 @@
 		overflow: hidden;
 		display: flex;
 		flex-direction: column;
-		opacity: 0;
-		transition: opacity 0.2s ease;
 	}
 	.compact-caption {
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
-	}
-	.meta-btn {
-		transition: opacity 0.2s ease;
 	}
 	.art-row:not(.mini) .meta,
 	.art-row:not(.mini) .meta-btn {
@@ -1883,7 +1939,7 @@
 		align-items: flex-start;
 		gap: 1px;
 	}
-	.title {
+	.text :global(.title) {
 		font-size: 20px;
 		font-weight: 600;
 		letter-spacing: -0.01em;
@@ -2398,7 +2454,7 @@
 		.art-row.mini .art {
 			--art-radius: 6px;
 		}
-		.c-title {
+		.compact-caption :global(.c-title) {
 			font-weight: 600;
 			font-size: 16px;
 		}
@@ -2536,96 +2592,6 @@
 		.controls {
 			flex: 0 0 auto;
 			gap: 18px;
-		}
-	}
-
-	/* Portrait phones: cover hero on top, tint wash below, card hidden. */
-	@media (max-width: 899px) and (orientation: portrait) {
-		/* The drag handle always floats over the art. Reserving its space on the
-		   layout (only while a panel is open) avoids the end-of-close snap. */
-		.grab {
-			position: absolute;
-			top: 0;
-			left: 0;
-			right: 0;
-			z-index: 30;
-			pointer-events: none;
-		}
-		.grab :global(.dismiss) {
-			pointer-events: auto;
-		}
-		.layout.mobile-panel {
-			padding-top: max(34px, env(safe-area-inset-top));
-		}
-		.art-row:not(.mini) {
-			padding-top: 0;
-		}
-		.art-row:not(.mini) .art-wrap {
-			opacity: 0;
-			pointer-events: none;
-		}
-		.art-row:not(.mini) .art-wrap::before {
-			display: none;
-		}
-		.backdrop-art {
-			inset: 0 0 auto 0;
-			width: 100%;
-			height: 52vh;
-			object-position: center;
-			filter: none;
-		}
-		.mesh-aura {
-			animation: none;
-		}
-		.tint {
-			background: none;
-		}
-		/* Hero state: transparent over the cover, tinted wash below. */
-		.tint::before {
-			content: "";
-			position: absolute;
-			inset: 0;
-			background: linear-gradient(
-				180deg,
-				rgb(0 0 0 / 0) 0%,
-				rgb(0 0 0 / 0) 42%,
-				color-mix(in srgb, var(--top) 26%, rgb(0 0 0 / 0.25)) 52%,
-				color-mix(in srgb, var(--bottom) 62%, #000 38%) 100%
-			);
-			transition: opacity 0.55s ease;
-		}
-		/* Panel state: no cover behind, just one tint. Opacity only (compositor). */
-		.tint-flat {
-			display: block;
-			position: absolute;
-			inset: 0;
-			z-index: 0;
-			opacity: 0;
-			background: linear-gradient(
-				180deg,
-				color-mix(in srgb, var(--top) 70%, #000 30%) 0%,
-				color-mix(in srgb, var(--bottom) 62%, #000 38%) 100%
-			);
-			transition: opacity 0.55s ease;
-		}
-		.np.panel-open .tint-flat {
-			opacity: 1;
-		}
-		.np.panel-open .tint::before {
-			opacity: 0;
-		}
-		/* The cover is hidden while a panel is open; heroFlip animates it in/out. */
-		.np.panel-open .backdrop-art {
-			opacity: 0;
-		}
-	}
-
-	@media (orientation: landscape) {
-		.backdrop-art {
-			display: none;
-		}
-		.tint {
-			background: linear-gradient(180deg, var(--top), var(--bottom));
 		}
 	}
 </style>

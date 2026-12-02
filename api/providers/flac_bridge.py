@@ -123,24 +123,32 @@ class FlacBridge:
         return await asyncio.shield(task)
 
     async def _request_token(self, addon_id: str) -> str | None:
-        now = time.monotonic()
-        try:
-            resp = await self._http.post(
-                "https://api.eclipsemusic.app/api/addon-access/token",
-                params={"addon": addon_id},
-                headers={"Authorization": f"Bearer {settings.eclipse_bearer_token}"},
-                timeout=settings.eclipse_timeout_s,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                token = data.get("token")
-                expires_in = float(data.get("expiresIn") or 300)
-                ttl = max(60.0, expires_in - 30.0)
-                self._access_tokens[addon_id] = (now + ttl, token)
-                return token
-            logger.warning("Failed to fetch Eclipse access token: %s %s", resp.status_code, resp.text)
-        except Exception as exc:
-            logger.warning("Failed to fetch Eclipse access token: %s", exc)
+        token_timeout = min(settings.eclipse_timeout_s, 5.0)
+        for attempt in range(2):
+            now = time.monotonic()
+            try:
+                resp = await self._http.post(
+                    "https://api.eclipsemusic.app/api/addon-access/token",
+                    params={"addon": addon_id},
+                    headers={"Authorization": f"Bearer {settings.eclipse_bearer_token}"},
+                    timeout=token_timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    token = data.get("token")
+                    expires_in = float(data.get("expiresIn") or 300)
+                    ttl = max(60.0, expires_in - 30.0)
+                    self._access_tokens[addon_id] = (now + ttl, token)
+                    return token
+                logger.warning("Failed to fetch Eclipse access token: %s %s", resp.status_code, resp.text)
+                return None
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                if attempt == 0:
+                    continue
+                logger.warning("Failed to fetch Eclipse access token: %s", exc or type(exc).__name__)
+            except Exception as exc:
+                logger.warning("Failed to fetch Eclipse access token: %s", exc or type(exc).__name__)
+                return None
         return None
 
     async def _json(
@@ -149,21 +157,28 @@ class FlacBridge:
         params: dict[str, Any] | None = None,
         addon_id: str | None = None,
     ) -> dict[str, Any] | None:
-        headers = {}
-        if addon_id:
-            token = await self._get_access_token(addon_id)
-            if token:
+        needs_token = bool(addon_id and settings.eclipse_bearer_token)
+        for attempt in range(2 if needs_token else 1):
+            headers = {}
+            if needs_token and addon_id:
+                token = await self._get_access_token(addon_id)
+                if not token:
+                    return None
                 headers["X-Eclipse-Access"] = token
-        try:
-            response = await self._http.get(
-                url, params=params, headers=headers if headers else None, timeout=settings.eclipse_timeout_s
-            )
-            if response.status_code >= 400:
+            try:
+                response = await self._http.get(
+                    url, params=params, headers=headers if headers else None, timeout=settings.eclipse_timeout_s
+                )
+                if response.status_code in (401, 403) and needs_token and addon_id and attempt == 0:
+                    self._access_tokens.pop(addon_id, None)
+                    continue
+                if response.status_code >= 400:
+                    return None
+                data = response.json()
+                return data if isinstance(data, dict) else None
+            except (httpx.HTTPError, ValueError):
                 return None
-            data = response.json()
-            return data if isinstance(data, dict) else None
-        except (httpx.HTTPError, ValueError):
-            return None
+        return None
 
     async def warm_manifests(self) -> None:
         """Prefetch manifests and access tokens for configured add-ons in background.
