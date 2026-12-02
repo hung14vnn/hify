@@ -17,6 +17,7 @@
 	type SortKey = 'added' | 'title' | 'artist' | 'album';
 	let query = $state('');
 	let sort = $state<SortKey>('added');
+	let sortDir = $state<'asc' | 'desc'>('desc');
 
 	function fold(value: string): string {
 		return value
@@ -77,11 +78,13 @@
 
 	function view(songs: Song[]): Song[] {
 		const sorted = [...songs].sort((a, b) => {
-			if (sort === 'artist') return (a.artist ?? '').localeCompare(b.artist ?? '');
-			if (sort === 'album') return (a.album ?? '').localeCompare(b.album ?? '');
-			if (sort === 'added')
-				return String(b.starred ?? '').localeCompare(String(a.starred ?? ''));
-			return a.title.localeCompare(b.title);
+			let order = 0;
+			if (sort === 'artist') order = (a.artist ?? '').localeCompare(b.artist ?? '');
+			else if (sort === 'album') order = (a.album ?? '').localeCompare(b.album ?? '');
+			else if (sort === 'added')
+				order = String(a.starred ?? '').localeCompare(String(b.starred ?? ''));
+			else order = a.title.localeCompare(b.title);
+			return sortDir === 'asc' ? order : -order;
 		});
 		const term = fold(query);
 		if (!term) return sorted;
@@ -95,27 +98,23 @@
 		<button class="back" onclick={() => router.go('/library')}>
 			<Icon name="chevronLeft" size={18} />Library
 		</button>
+		<SortMenu
+			value={sort}
+			options={[
+				{ value: 'added', label: 'Recently Added' },
+				{ value: 'title', label: 'Title' },
+				{ value: 'artist', label: 'Artist' },
+				{ value: 'album', label: 'Album' }
+			]}
+			direction={sortDir}
+			ondirection={(direction) => (sortDir = direction)}
+			onchange={(value) => {
+				sort = value as SortKey;
+				sortDir = value === 'added' ? 'desc' : 'asc';
+			}}
+		/>
 	</div>
-	<div class="title-row">
-		<h1 class="page-title">Songs</h1>
-		{#await data then s}
-			{@const songs = view(s.songs)}
-			{#if songs.length}
-				<div class="actions">
-					<button class="btn secondary" onclick={() => player.playList(songs)}>
-						<Icon name="play" size={14} />Play
-					</button>
-					<button
-						class="btn secondary"
-						onclick={() => player.playList(songs, 0, { shuffle: true })}
-					>
-						<Icon name="shuffle" size={14} />Shuffle
-					</button>
-				</div>
-			{/if}
-		{/await}
-	</div>
-
+	<h1 class="page-title">Songs</h1>
 	<div class="tools">
 		<label class="search">
 			<Icon name="search" size={16} />
@@ -126,22 +125,25 @@
 				bind:value={query}
 			/>
 		</label>
-		<SortMenu
-			value={sort}
-			options={[
-				{ value: 'added', label: 'Recently Added' },
-				{ value: 'title', label: 'Title' },
-				{ value: 'artist', label: 'Artist' },
-				{ value: 'album', label: 'Album' }
-			]}
-			onchange={(value) => (sort = value as SortKey)}
-		/>
 	</div>
 
 	{#await data}
 		<div class="spinner"></div>
 	{:then s}
 		{@const songs = view(s.songs)}
+		{#if songs.length}
+			<div class="actions">
+				<button class="btn secondary" onclick={() => player.playList(songs)}>
+					<Icon name="play" size={14} />Play
+				</button>
+				<button
+					class="btn secondary"
+					onclick={() => player.playList(songs, 0, { shuffle: true })}
+				>
+					<Icon name="shuffle" size={14} />Shuffle
+				</button>
+			</div>
+		{/if}
 		{#if !s.songs.length}
 			<div class="empty-state">
 				<Icon name="note" size={44} />
@@ -167,6 +169,8 @@
 	.head {
 		display: flex;
 		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
 		padding: 0 var(--gutter);
 		margin-bottom: 8px;
 	}
@@ -176,34 +180,25 @@
 		gap: 2px;
 		color: var(--accent);
 		font-size: 14px;
-	}
-	.title-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		padding-right: var(--gutter);
-	}
-	.title-row .page-title {
-		margin-bottom: 12px;
+		white-space: nowrap;
 	}
 	.actions {
 		display: flex;
-		gap: 8px;
-		margin-bottom: 12px;
+		gap: 10px;
+		margin: 0 var(--gutter) 16px;
 	}
 	.actions .btn {
+		flex: 1;
 		min-width: 0;
-		height: 28px;
+		height: 34px;
 		padding: 0 12px;
-		font-size: 13px;
-		flex: none;
+		font-size: 14px;
+		justify-content: center;
 	}
 	.tools {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		margin: 0 var(--gutter) 16px;
+		margin: 0 var(--gutter) 14px;
 	}
 	.search {
 		flex: 1;

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Card from '../components/Card.svelte';
 	import Icon from '../components/Icon.svelte';
+	import SortMenu from '../components/SortMenu.svelte';
 	import { plural } from '../format';
 	import { playlistMenu, playlistSongs } from '../menus';
 	import { getPlayer } from '../player.svelte';
@@ -11,13 +12,18 @@
 	const player = getPlayer();
 	let loading = $state(true);
 	let sort = $state<'title' | 'added' | 'played' | 'updated' | 'type'>('title');
+	let sortDir = $state<'asc' | 'desc'>('asc');
 	ui.refreshPlaylists().finally(() => (loading = false));
-	const sortedPlaylists = $derived([...ui.playlists].sort((a, b) => {
-		if (sort === 'added' || sort === 'played') return (b.changed ?? '').localeCompare(a.changed ?? '');
-		if (sort === 'updated') return (b.changed ?? '').localeCompare(a.changed ?? '');
-		if (sort === 'type') return (a.public === b.public ? 0 : a.public ? -1 : 1);
-		return a.name.localeCompare(b.name);
-	}));
+	const sortedPlaylists = $derived.by(() => {
+		const direction = sortDir === 'asc' ? 1 : -1;
+		return [...ui.playlists].sort((a, b) => {
+			let order = 0;
+			if (sort === 'title') order = a.name.localeCompare(b.name);
+			else if (sort === 'type') order = a.public === b.public ? 0 : a.public ? -1 : 1;
+			else order = String(a.changed ?? '').localeCompare(String(b.changed ?? ''));
+			return order * direction;
+		});
+	});
 
 	async function create() {
 		const name = prompt('Playlist name', 'New Playlist');
@@ -28,7 +34,22 @@
 <div class="page">
 	<div class="head">
 		<button class="back" onclick={() => router.go('/library')}><Icon name="chevronLeft" size={18} />Library</button>
-		<label class="sort"><span>Sort</span><select bind:value={sort}><option value="title">Title</option><option value="added">Recently Added</option><option value="played">Recently Played</option><option value="updated">Recently Updated</option><option value="type">Playlist Type</option></select></label>
+		<SortMenu
+			value={sort}
+			options={[
+				{ value: 'title', label: 'Title' },
+				{ value: 'added', label: 'Recently Added' },
+				{ value: 'played', label: 'Recently Played' },
+				{ value: 'updated', label: 'Recently Updated' },
+				{ value: 'type', label: 'Playlist Type' }
+			]}
+			direction={sortDir}
+			ondirection={(direction) => (sortDir = direction)}
+			onchange={(value) => {
+				sort = value as typeof sort;
+				sortDir = sort === 'title' || sort === 'type' ? 'asc' : 'desc';
+			}}
+		/>
 	</div>
 	<h1 class="page-title">Playlists</h1>
 	<div class="playlist-action"><button class="btn secondary" onclick={create}><Icon name="plus" size={16} />New Playlist</button></div>
@@ -66,10 +87,6 @@
 		margin-bottom: 8px;
 	}
 	.back { display: inline-flex; align-items: center; gap: 2px; color: var(--accent); font-size: 14px; white-space: nowrap; }
-	.sort { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); margin-left: auto; }
-	select { color: var(--text); background: var(--fill); border: 0; border-radius: 7px; padding: 7px 6px; font: inherit; }
-	.sort { position: relative; color: var(--accent); }
-	.sort select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
 	.playlist-action { display: flex; justify-content: flex-end; margin: -8px var(--gutter) 16px; }
 	.playlist-action .btn { min-width: 0; }
 	@media (max-width: 699px) {

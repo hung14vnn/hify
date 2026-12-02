@@ -21,6 +21,9 @@
 	}: { title: string; initialType?: AlbumListType; genre?: string; sortable?: boolean; limit?: number } = $props();
 
 	let type = $state<AlbumListType>(untrack(() => initialType));
+	let sortDir = $state<'asc' | 'desc'>(
+		untrack(() => (initialType.startsWith('alphabetical') ? 'asc' : 'desc')),
+	);
 	let albums = $state<Album[]>([]);
 	let done = $state(false);
 	let loading = $state(false);
@@ -34,6 +37,20 @@
 		{ value: 'recent', label: 'Recently Played' },
 		{ value: 'frequent', label: 'Most Played' }
 	];
+
+	const visibleAlbums = $derived.by(() => {
+		const direction = sortDir === 'asc' ? 1 : -1;
+		return [...albums].sort((a, b) => {
+			let order = 0;
+			if (type === 'alphabeticalByArtist')
+				order =
+					(a.artist ?? '').localeCompare(b.artist ?? '') ||
+					a.name.localeCompare(b.name);
+			else if (type === 'alphabeticalByName') order = a.name.localeCompare(b.name);
+			else order = String(a.starred ?? '').localeCompare(String(b.starred ?? ''));
+			return order * direction;
+		});
+	});
 
 	async function more() {
 		if (loading || done) return;
@@ -81,7 +98,16 @@
 	<div class="head">
 		<button class="back" onclick={() => router.go('/library')}><Icon name="chevronLeft" size={18} />Library</button>
 		{#if sortable}
-			<SortMenu value={type} options={sorts} onchange={(value) => (type = value as AlbumListType)} />
+			<SortMenu
+				value={type}
+				options={sorts}
+				direction={sortDir}
+				ondirection={(direction) => (sortDir = direction)}
+				onchange={(value) => {
+					type = value as AlbumListType;
+					sortDir = type.startsWith('alphabetical') ? 'asc' : 'desc';
+				}}
+			/>
 		{/if}
 	</div>
 	<h1 class="page-title">{title}</h1>
@@ -91,7 +117,7 @@
 		<div class="empty-state"><h3>No Albums</h3></div>
 	{:else}
 		<div class="grid">
-			{#each albums as album (album.id)}<AlbumCard {album} />{/each}
+			{#each visibleAlbums as album (album.id)}<AlbumCard {album} />{/each}
 		</div>
 		{#if !done}<Sentinel onvisible={more} {loading} />{/if}
 	{/if}

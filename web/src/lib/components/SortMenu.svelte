@@ -7,12 +7,16 @@
 		value,
 		options,
 		label = 'Sort',
-		onchange
+		direction,
+		onchange,
+		ondirection
 	}: {
 		value: string;
 		options: SortOption[];
 		label?: string;
+		direction?: 'asc' | 'desc';
 		onchange: (value: string) => void;
+		ondirection?: (direction: 'asc' | 'desc') => void;
 	} = $props();
 
 	let open = $state(false);
@@ -37,6 +41,22 @@
 		<span class="sort-value">{selected?.label}</span>
 		<Icon name="chevronDown" size={14} />
 	</button>
+	{#if direction && ondirection}
+		<button
+			class="dir-button"
+			type="button"
+			aria-label={direction === 'desc' ? 'Sort ascending' : 'Sort descending'}
+			title={direction === 'desc' ? 'Ascending' : 'Descending'}
+			aria-pressed={direction === 'desc'}
+			onclick={(event) => {
+				event.stopPropagation();
+				open = false;
+				ondirection(direction === 'desc' ? 'asc' : 'desc');
+			}}
+		>
+			<Icon name={direction === 'desc' ? 'arrowDown' : 'arrowUp'} size={16} />
+		</button>
+	{/if}
 	{#if open}
 		<div class="sort-menu" role="listbox" aria-label={label}>
 			{#each options as option}
@@ -65,6 +85,7 @@
 		position: relative;
 		display: flex;
 		align-items: center;
+		gap: 6px;
 		margin-left: auto;
 	}
 	.sort-button {
@@ -83,6 +104,21 @@
 		-webkit-tap-highlight-color: transparent;
 	}
 	.sort-button:active { opacity: 0.75; }
+	.dir-button {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 32px;
+		height: 32px;
+		padding: 0;
+		border: 0;
+		border-radius: 9px;
+		color: var(--accent);
+		background: var(--fill);
+		cursor: pointer;
+		-webkit-tap-highlight-color: transparent;
+	}
+	.dir-button:active { opacity: 0.75; }
 	.sort-caption { color: var(--text-2); }
 	.sort-value { font-weight: 600; }
 	.sort-button :global(svg) { transition: transform 160ms ease; }

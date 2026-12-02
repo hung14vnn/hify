@@ -14,6 +14,7 @@
 	let shown = $state(120);
 	let query = $state('');
 	let sort = $state<'name' | 'albums'>('name');
+	let sortDir = $state<'asc' | 'desc'>('asc');
 
 	function sections(list: Artist[]) {
 		const map = new Map<string, Artist[]>();
@@ -29,7 +30,12 @@
 	function filtered(list: Artist[]) {
 		return list
 			.filter((artist) => artist.name.toLowerCase().includes(query.toLowerCase()))
-			.sort((a, b) => sort === 'albums' ? (b.albumCount ?? 0) - (a.albumCount ?? 0) : a.name.localeCompare(b.name));
+			.sort((a, b) => {
+				const order = sort === 'albums'
+					? (a.albumCount ?? 0) - (b.albumCount ?? 0)
+					: a.name.localeCompare(b.name);
+				return sortDir === 'asc' ? order : -order;
+			});
 	}
 </script>
 
@@ -39,7 +45,12 @@
 		<SortMenu
 			value={sort}
 			options={[{ value: 'name', label: 'Name' }, { value: 'albums', label: 'Albums' }]}
-			onchange={(value) => (sort = value as typeof sort)}
+			direction={sortDir}
+			ondirection={(direction) => (sortDir = direction)}
+			onchange={(value) => {
+				sort = value as typeof sort;
+				sortDir = sort === 'albums' ? 'desc' : 'asc';
+			}}
 		/>
 	</div>
 	<h1 class="page-title">Artists</h1>

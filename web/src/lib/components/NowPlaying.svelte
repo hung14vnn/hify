@@ -962,10 +962,7 @@
 							style:--glow={currentDisplay.tint.glow ??
 								"transparent"}
 						>
-							<div
-								class="mesh-aura"
-								class:paused={!player.playing}
-							></div>
+							<div class="mesh-aura"></div>
 						</div>
 					{/if}
 				</div>
@@ -990,10 +987,7 @@
 						style:--glow={incomingDisplay.tint.glow ??
 							"transparent"}
 					>
-						<div
-							class="mesh-aura"
-							class:paused={!player.playing}
-						></div>
+						<div class="mesh-aura"></div>
 					</div>
 				{/if}
 			</div>
@@ -1702,31 +1696,7 @@
 			transparent 60%
 		);
 		opacity: 0.65;
-		animation: auraPulse 16s ease-in-out infinite alternate;
-		will-change: transform, opacity;
 		pointer-events: none;
-	}
-	.mesh-aura.paused {
-		animation-play-state: paused;
-	}
-	@keyframes auraPulse {
-		0% {
-			transform: scale(0.96) translate3d(0, 0, 0);
-			opacity: 0.45;
-		}
-		50% {
-			transform: scale(1.06) translate3d(2%, -1%, 0);
-			opacity: 0.8;
-		}
-		100% {
-			transform: scale(1) translate3d(-1%, 2%, 0);
-			opacity: 0.55;
-		}
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.mesh-aura {
-			animation: none;
-		}
 	}
 	.backdrop::after {
 		content: "";
@@ -1858,7 +1828,6 @@
 		pointer-events: none;
 		z-index: 0;
 		transform: scale(1.08);
-		filter: blur(28px);
 	}
 	.art {
 		position: relative;
@@ -2581,9 +2550,7 @@
 			display: grid;
 			place-items: center;
 			color: #fff;
-			background: rgb(255 255 255 / 0.16);
-			backdrop-filter: blur(20px);
-			-webkit-backdrop-filter: blur(20px);
+			background: rgb(255 255 255 / 0.22);
 			transition:
 				background-color 0.2s ease,
 				color 0.2s ease;
