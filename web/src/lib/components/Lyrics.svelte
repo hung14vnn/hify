@@ -201,12 +201,12 @@
 			font-weight: 500;
 		}
 		.line {
-			font-size: 21px;
+			font-size: 22px;
 			font-weight: 600;
 			padding: 8px 10px;
 		}
 		.plain {
-			font-size: 18px;
+			font-size: 19px;
 			font-weight: 500;
 		}
 	}

@@ -61,6 +61,7 @@
 	let currentDisplay = $state<DisplayTrack | null>(null);
 	let incomingDisplay = $state<DisplayTrack | null>(null);
 	let incomingActive = $state(false);
+	let handoffId = $state<string | null>(null);
 	let tint: Tint | null = $state(null);
 	let nextTint: Tint | null = $state(null);
 
@@ -101,11 +102,22 @@
 		}
 		if (!currentDisplay || cur.id !== currentDisplay.id) {
 			if (incomingDisplay && incomingDisplay.id === cur.id) {
-				// Seamless handoff from the audio crossfade.
+				// Seamless handoff from the audio crossfade: keep .incoming on top
+				// for a brief moment while the new .active <Artwork> and <canvas>
+				// mount and decode underneath, so there is no 1-frame flash.
+				handoffId = cur.id;
 				currentDisplay = incomingDisplay;
+				const timer = setTimeout(() => {
+					if (!player.crossfading && incomingDisplay?.id === cur.id) {
+						incomingDisplay = null;
+						incomingActive = false;
+					}
+				}, 120);
+				return () => clearTimeout(timer);
+			} else {
+				handoffId = null;
 				incomingDisplay = null;
 				incomingActive = false;
-			} else {
 				currentDisplay = {
 					id: cur.id,
 					coverArt: cur.coverArt,
@@ -929,8 +941,12 @@
 			{#key currentDisplay.id}
 				<div
 					class="backdrop-layer active"
-					in:fadeOnly={{ duration: 520 }}
-					out:fadeOnly={{ duration: 380 }}
+					in:fadeOnly={{
+						duration: handoffId === currentDisplay.id ? 0 : 520,
+					}}
+					out:fadeOnly={{
+						duration: handoffId === currentDisplay.id ? 0 : 380,
+					}}
 				>
 					<canvas
 						class="backdrop-canvas"
@@ -1180,8 +1196,20 @@
 									{#key currentDisplay.id}
 										<div
 											class="art-layer active"
-											in:artSwap={{ duration: 420 }}
-											out:fadeOnly={{ duration: 320 }}
+											in:artSwap={{
+												duration:
+													handoffId ===
+													currentDisplay.id
+														? 0
+														: 420,
+											}}
+											out:fadeOnly={{
+												duration:
+													handoffId ===
+													currentDisplay.id
+														? 0
+														: 320,
+											}}
 										>
 											<Artwork
 												id={currentDisplay.coverArt}
@@ -1220,7 +1248,10 @@
 								class="compact-caption"
 								in:textSwap={{ dx: 5, duration: 220 }}
 							>
-								<MarqueeText class="c-title" text={song.title} />
+								<MarqueeText
+									class="c-title"
+									text={song.title}
+								/>
 								<ArtistLinks
 									class="c-artist ellipsis"
 									item={song}
@@ -1281,7 +1312,10 @@
 										in:textSwap={{ dx: 7, duration: 260 }}
 										out:fadeOnly={{ duration: 120 }}
 									>
-										<MarqueeText class="title" text={track.title} />
+										<MarqueeText
+											class="title"
+											text={track.title}
+										/>
 										<ArtistLinks
 											class="artist ellipsis"
 											item={track}
@@ -1800,6 +1834,7 @@
 	}
 	.art-wrap {
 		position: relative;
+		z-index: 2;
 		flex-shrink: 0;
 		width: min(100%, 50vh);
 	}
@@ -1869,6 +1904,8 @@
 	   zero width (and hidden) whenever the art is at full size, since the art
 	   itself already claims all the row's width at that point. */
 	.meta {
+		position: relative;
+		z-index: 1;
 		flex: 1;
 		min-width: 0;
 		overflow: hidden;

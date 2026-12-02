@@ -567,32 +567,6 @@
 		color: var(--text-2);
 		font-size: 12px;
 	}
-	.art img,
-	.art-empty {
-		display: grid;
-		place-items: center;
-		width: 48px;
-		height: 48px;
-		border-radius: var(--art-radius);
-		object-fit: cover;
-		background: var(--fill);
-		color: var(--text-2);
-	}
-	.dur {
-		flex-shrink: 0;
-		color: var(--text-2);
-		font-size: 12px;
-		font-variant-numeric: tabular-nums;
-	}
-	.sheet li.status {
-		padding: 16px 12px;
-		color: var(--text-2);
-		font-size: 14px;
-		text-align: center;
-	}
-	.sheet li.status:empty {
-		display: none;
-	}
 
 	.confirm .body {
 		margin: 0;
