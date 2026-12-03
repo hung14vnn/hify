@@ -317,6 +317,11 @@ class Player {
 		return this.output?.sampleRate;
 	}
 
+	/** Default audible crossfade overlap (seconds) when AutoMix has no adaptive value. */
+	get crossfadeSeconds(): number {
+		return CROSSFADE_S;
+	}
+
 	private audio: HTMLAudioElement;
 	private readonly ios = isIOSDevice();
 	private readonly android = /Android/i.test(navigator.userAgent);

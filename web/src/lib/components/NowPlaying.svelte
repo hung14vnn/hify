@@ -243,16 +243,24 @@
 	}
 
 	const sampleRateLabel = $derived.by(() => {
-		const sr = player.sampleRate ?? 44100;
+		const sr = song?.sampleRate ?? player.sampleRate ?? 44100;
 		return `${(sr / 1000).toFixed(1)} kHz`;
 	});
 
 	const bitDepthLabel = $derived.by(() => {
+		if (typeof song?.bitDepth === "number" && song.bitDepth > 0) return `${song.bitDepth}-bit`;
 		const s = song?.suffix?.toLowerCase() ?? "";
 		if (LOSSLESS.has(s)) {
 			return song?.bitRate && song.bitRate > 1500 ? "24-bit" : "16-bit";
 		}
 		return "16-bit";
+	});
+
+	const transitionLabel = $derived.by(() => {
+		if (!(player.webAudio && audioSettings.crossfade)) return "Off";
+		const kind = audioSettings.autoMix ? "AutoMix" : "Crossfade";
+		const secs = player.transition?.duration ?? player.crossfadeSeconds;
+		return `${kind} · ${Math.round(secs)}s`;
 	});
 
 	const replayGainLabel = $derived.by(() => {
@@ -1100,11 +1108,7 @@
 						</div>
 						<div class="specs-row">
 							<dt>Audio Engine</dt>
-							<dd>
-								{player.webAudio
-									? "Web Audio DSP"
-									: "Native Audio"}
-							</dd>
+							<dd>{player.webAudio ? "Web Audio DSP" : "Native Audio"}{player.webAudio && player.sampleRate ? ` · ${(player.sampleRate / 1000).toFixed(1)} kHz` : ""}</dd>
 						</div>
 						<div class="specs-row">
 							<dt>Sound Check</dt>
@@ -1117,18 +1121,12 @@
 									? audioSettings.preset
 									: audioSettings.enhancer
 										? "Sound Enhancer"
-										: "Flat"}
+										: "Off"}
 							</dd>
 						</div>
 						<div class="specs-row">
 							<dt>Song Transitions</dt>
-							<dd>
-								{player.webAudio && audioSettings.crossfade
-									? audioSettings.autoMix
-										? "AutoMix"
-										: "Crossfade"
-									: "Off"}
-							</dd>
+							<dd>{transitionLabel}</dd>
 						</div>
 						<div class="specs-row">
 							<dt>Output</dt>

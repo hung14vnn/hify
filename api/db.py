@@ -142,6 +142,16 @@ CREATE TABLE IF NOT EXISTS stream_resolve_cache (
     target_id  TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS flac_file_cache (
+    track_key   TEXT PRIMARY KEY,
+    rel_path    TEXT NOT NULL,
+    size        INTEGER NOT NULL DEFAULT 0,
+    sample_rate INTEGER,
+    bit_depth   INTEGER,
+    created_at  INTEGER NOT NULL,
+    last_used   INTEGER NOT NULL
+);
 """
 
 
@@ -158,6 +168,12 @@ def init_db() -> None:
     settings.music_db_path.parent.mkdir(parents=True, exist_ok=True)
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        # Older databases predate the sample_rate / bit_depth columns.
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(flac_file_cache)")}
+        if "sample_rate" not in cols:
+            conn.execute("ALTER TABLE flac_file_cache ADD COLUMN sample_rate INTEGER")
+        if "bit_depth" not in cols:
+            conn.execute("ALTER TABLE flac_file_cache ADD COLUMN bit_depth INTEGER")
         # One-time migration: the old default was HI_RES_LOSSLESS. Anyone still on
         # that value never actively chose it, so move them to the new LOSSLESS
         # default; explicit choices (HIGH/LOW/LOSSLESS) are left alone.
@@ -236,6 +252,80 @@ async def get_stream_resolve(cache_key: str, max_age_s: int = 7 * 86400) -> tupl
 
 async def save_stream_resolve(cache_key: str, provider: str, target_id: str) -> None:
     await _run(lambda: _save_stream_resolve(cache_key, provider, target_id))
+
+
+# --- local FLAC file cache --------------------------------------------------
+
+
+def _get_flac_file(track_key: str) -> tuple[str, int, int | None, int | None] | None:
+    with _open_conn() as conn:
+        row = conn.execute(
+            "SELECT rel_path, size, sample_rate, bit_depth FROM flac_file_cache WHERE track_key = ?",
+            (track_key,),
+        ).fetchone()
+        if not row:
+            return None
+        return (str(row[0]), int(row[1]), row[2], row[3])
+
+
+def _touch_flac_file(track_key: str) -> None:
+    with _open_conn() as conn:
+        conn.execute(
+            "UPDATE flac_file_cache SET last_used = ? WHERE track_key = ?",
+            (int(time.time()), track_key),
+        )
+
+
+def _save_flac_file(
+    track_key: str, rel_path: str, size: int, sample_rate: int | None, bit_depth: int | None
+) -> None:
+    now = int(time.time())
+    with _open_conn() as conn:
+        conn.execute(
+            "INSERT INTO flac_file_cache "
+            "(track_key, rel_path, size, sample_rate, bit_depth, created_at, last_used) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(track_key) DO UPDATE SET "
+            "rel_path = excluded.rel_path, size = excluded.size, sample_rate = excluded.sample_rate, "
+            "bit_depth = excluded.bit_depth, last_used = excluded.last_used",
+            (track_key, rel_path, size, sample_rate, bit_depth, now, now),
+        )
+
+
+def _delete_flac_file(track_key: str) -> None:
+    with _open_conn() as conn:
+        conn.execute("DELETE FROM flac_file_cache WHERE track_key = ?", (track_key,))
+
+
+def _flac_cache_rows() -> list[tuple[str, str, int, int]]:
+    with _open_conn() as conn:
+        return [
+            (str(r[0]), str(r[1]), int(r[2]), int(r[3]))
+            for r in conn.execute(
+                "SELECT track_key, rel_path, size, last_used FROM flac_file_cache"
+            )
+        ]
+
+
+async def get_flac_file(track_key: str) -> tuple[str, int, int | None, int | None] | None:
+    return await _run(lambda: _get_flac_file(track_key))
+
+
+async def touch_flac_file(track_key: str) -> None:
+    await _run(lambda: _touch_flac_file(track_key))
+
+
+async def save_flac_file(
+    track_key: str, rel_path: str, size: int, sample_rate: int | None, bit_depth: int | None
+) -> None:
+    await _run(lambda: _save_flac_file(track_key, rel_path, size, sample_rate, bit_depth))
+
+
+async def delete_flac_file(track_key: str) -> None:
+    await _run(lambda: _delete_flac_file(track_key))
+
+
+async def flac_cache_rows() -> list[tuple[str, str, int, int]]:
+    return await _run(_flac_cache_rows)
 
 
 # --- sessions ---------------------------------------------------------------

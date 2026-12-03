@@ -22,7 +22,7 @@ import db
 from providers import PlaybackRecording
 
 logger = logging.getLogger(__name__)
-VERSION = 1
+VERSION = 2
 _MAX_BYTES = 256 * 1024 * 1024
 _MAX_JOBS = 2
 _TOKEN_TTL = 2 * 60 * 60
@@ -30,7 +30,7 @@ _MAX_TOKENS = 4096
 _CHUNK_BYTES = 128 * 1024
 _RATE = 8000
 _FRAME_SECONDS = 0.25
-_EDGE_SECONDS = 24
+_EDGE_SECONDS = 40
 # Only self-contained audio containers. Never open a playlist, network URL or
 # external track reference supplied by downloaded content.
 _INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist", "flac,mp3,mov,matroska,webm,ogg,aac,wav"]

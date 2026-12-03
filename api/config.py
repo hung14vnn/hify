@@ -69,5 +69,12 @@ class Settings:
     outbound_proxy: str = _env("OUTBOUND_PROXY")
     http_timeout_s: float = _env_float("HTTP_TIMEOUT_S", 20.0)
 
+    # Local FLAC cache served before the add-on/YouTube fallbacks, filled in the
+    # background by a Mornye `--web` instance (REST API) that downloads on demand.
+    flac_cache_dir: Path = Path(_env("FLAC_CACHE_DIR", "/flac-cache"))
+    flac_cache_max_gb: float = _env_float("FLAC_CACHE_MAX_GB", 50.0)
+    mornye_url: str = _env("MORNYE_URL", "")
+    mornye_token: str = _env("MORNYE_WEB_TOKEN", "")
+
 
 settings = Settings()

@@ -20,6 +20,8 @@ from models import song_from_spotify, song_from_yt
 import db
 from providers import PlaybackRecording, start_lookup
 from providers.flac_bridge import FlacBridge
+from providers.flac_cache import FlacCache
+from providers.flac_warmer import FlacWarmer
 from providers.meta import get_library_song, remember
 from providers.spotapi_client import SpotApiClient
 from providers.ytmusic_stream_service import YTMusicStreamService
@@ -166,11 +168,15 @@ class StreamService:
         spotify: SpotApiClient,
         ytmusic: YTMusicStreamService,
         flac: FlacBridge,
+        cache: FlacCache | None = None,
+        warmer: FlacWarmer | None = None,
     ) -> None:
         self._http = http
         self._spotify = spotify
         self._ytmusic = ytmusic
         self._flac = flac
+        self._cache = cache
+        self._warmer = warmer
         self._pending_metadata: dict[str, asyncio.Task[dict | None]] = {}
 
     # --- metadata ----------------------------------------------------------
@@ -460,6 +466,17 @@ class StreamService:
             quality_override
             or (await db.get_quality(user_id) if user_id else settings.eclipse_quality)
         )
+        # Local FLAC cache first (only for Spotify tracks, never for a data-saver
+        # YouTube-only pick). A miss fires the background warmer and falls through
+        # to the add-on / YouTube so playback never waits for the download.
+        if song_id.startswith("st-") and quality != db.YT_ONLY_QUALITY and self._cache is not None:
+            cached = await self._cache.lookup(song_id)
+            if cached is not None:
+                if time_offset and time_offset > 0:
+                    return await self._proxy_ffmpeg(str(cached.path), "audio/flac", time_offset=time_offset)
+                return self._cache.serve(cached, range_header)
+            if self._warmer is not None:
+                self._warmer.request(song_id)
         meta = await self.song_meta(song_id, user_id)
         if meta is None:
             if is_yt:

@@ -22,6 +22,8 @@ from errors import SubsonicError
 from karaoke import KaraokeService
 from lastfm import LastfmService
 from providers.flac_bridge import FlacBridge
+from providers.flac_cache import FlacCache
+from providers.flac_warmer import FlacWarmer
 from providers.spotapi_client import SpotApiClient
 from providers.streaming import StreamService
 from providers.ytmusic_stream_service import YTMusicStreamService
@@ -41,15 +43,28 @@ async def lifespan(app: FastAPI):
         proxy=settings.outbound_proxy or None,
         headers={"User-Agent": "hify/1.0"},
     )
+    # Eclipse add-on calls must not ride the YouTube VPN proxy: the add-on is
+    # reachable directly and a failing /stream answers in ~0.03s direct vs ~8s proxied.
+    flac_http = httpx.AsyncClient(
+        timeout=httpx.Timeout(settings.http_timeout_s, read=None),
+        follow_redirects=False,
+        trust_env=False,
+        headers={"User-Agent": "hify/1.0"},
+    )
     spotify = SpotApiClient()
     ytmusic = YTMusicStreamService(http)
-    flac = FlacBridge(http)
+    flac = FlacBridge(flac_http)
+    flac_cache = FlacCache()
+    warmer = FlacWarmer(flac_http, flac_cache)
     auto_mix = AutoMix()
-    stream_service = StreamService(http, spotify, ytmusic, flac)
+    stream_service = StreamService(http, spotify, ytmusic, flac, flac_cache, warmer)
     karaoke = KaraokeService(stream_service)
     asyncio.create_task(flac.warm_manifests())
+    asyncio.create_task(flac_cache.janitor())
     app.state.services = {
         "http": http,
+        "flac_http": flac_http,
+        "flac_cache": flac_cache,
         "spotify": spotify,
         "ytmusic": ytmusic,
         "flac": flac,
@@ -71,6 +86,7 @@ async def lifespan(app: FastAPI):
     finally:
         await karaoke.close()
         await auto_mix.close()
+        await flac_http.aclose()
         await http.aclose()
 
 
