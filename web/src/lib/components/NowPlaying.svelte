@@ -248,18 +248,32 @@
 	});
 
 	const bitDepthLabel = $derived.by(() => {
-		if (typeof song?.bitDepth === "number" && song.bitDepth > 0) return `${song.bitDepth}-bit`;
 		const s = song?.suffix?.toLowerCase() ?? "";
-		if (LOSSLESS.has(s)) {
-			return song?.bitRate && song.bitRate > 1500 ? "24-bit" : "16-bit";
-		}
-		return "16-bit";
+		if (!LOSSLESS.has(s)) return "—";
+		if (typeof song?.bitDepth === "number" && song.bitDepth > 0) return `${song.bitDepth}-bit`;
+		return song?.bitRate && song.bitRate > 1500 ? "24-bit" : "16-bit";
+	});
+
+	const formatLabel = $derived.by(() => {
+		const s = (song?.suffix ?? "").toLowerCase();
+		if (s === "webm" || s === "opus" || s === "ogg") return "Opus";
+		if (s === "m4a") return "AAC";
+		if (s === "mp3" || s === "mpeg") return "MP3";
+		if (s === "wav") return "WAV";
+		return s ? s.toUpperCase() : "N/A";
 	});
 
 	const transitionLabel = $derived.by(() => {
 		if (!(player.webAudio && audioSettings.crossfade)) return "Off";
-		const kind = audioSettings.autoMix ? "AutoMix" : "Crossfade";
-		const secs = player.transition?.duration ?? player.crossfadeSeconds;
+		const t = player.transition;
+		const secs = t?.duration ?? player.crossfadeSeconds;
+		const kind = t
+			? t.autoMix
+				? "Mixing"
+				: "Fading"
+			: audioSettings.autoMix
+				? "AutoMix"
+				: "Crossfade";
 		return `${kind} · ${Math.round(secs)}s`;
 	});
 
@@ -1082,7 +1096,7 @@
 						<div class="specs-row">
 							<dt>Format</dt>
 							<dd class="highlight">
-								{(song.suffix ?? "N/A").toUpperCase()}
+								{formatLabel}
 							</dd>
 						</div>
 						<div class="specs-row">

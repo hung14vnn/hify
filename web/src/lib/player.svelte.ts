@@ -357,6 +357,8 @@ class Player {
 	private loadToken = 0;
 	/** Set on first playback of this load; aborts its codec request on a track or quality change. */
 	private startedSource: AbortController | null = null;
+	/** Track whose stream headers (codec / sample rate / bit depth) were last read. */
+	private learnedId: string | null = null;
 	/** Invalidates a karaoke start/poll loop that was turned off or followed another track. */
 	private karaokeRun = 0;
 	/** Server session keeping this song's stems in its memory while we play them. */
@@ -1544,8 +1546,10 @@ class Player {
 
 	private onPlaybackStarted() {
 		if (this.switching || !this.playRequested || this.audio.paused || !this.current) return;
-		if (!this.startedSource) {
-			this.startedSource = new AbortController();
+		if (!this.startedSource) this.startedSource = new AbortController();
+		// Learn each track's real codec / sample rate / bit depth, not just the first.
+		if (this.learnedId !== this.current.id) {
+			this.learnedId = this.current.id;
 			if (!this.playingOffline) void this.learnCodec(this.current, this.startedSource.signal);
 		}
 		this.prepareNextStream();
