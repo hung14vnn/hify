@@ -30,3 +30,13 @@ export const APPLE_MUSIC_GENRES: Genre[] = [
 	{ value: 'Punk' },
 	{ value: 'Folk' }
 ];
+
+const GENRE_SEARCH_ALIASES: Record<string, string> = {
+	'V-Pop': 'Nhạc Việt',
+	'Asian Music': 'Asian Pop',
+};
+
+/** Maps display genre names to queries that return accurate catalog results on Spotify. */
+export function genreSearchQuery(genre: string): string {
+	return GENRE_SEARCH_ALIASES[genre] ?? genre;
+}

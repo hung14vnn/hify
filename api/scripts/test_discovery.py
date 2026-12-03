@@ -52,6 +52,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.ytmusic.get_chart_songs.assert_awaited_once_with("US", limit=20)
 
     async def test_hits_failure_does_not_duplicate_trending(self):
+        subsonic._DISCOVERY_CACHE.clear()
         self.spotify.get_playlist.side_effect = RuntimeError("unavailable")
         hits = payload(await subsonic.todays_hits(self.request(), self.user))
         self.assertEqual(hits["todaysHits"]["song"], [])
@@ -103,6 +104,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.spotify.get_playlist.assert_awaited_once_with(subsonic._NEW_MUSIC_FRIDAY)
 
     async def test_releases_failure_is_empty(self):
+        subsonic._DISCOVERY_CACHE.clear()
         self.spotify.get_playlist.side_effect = RuntimeError("unavailable")
         result = payload(await subsonic.yt_new_releases(self.request(), self.user))
         self.assertEqual(result["albumList2"]["album"], [])
@@ -113,6 +115,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.spotify.get_playlist.assert_not_awaited()
 
     async def test_catalog_failure_returns_subsonic_error(self):
+        subsonic._DISCOVERY_CACHE.clear()
         self.spotify.get_playlist.side_effect = RuntimeError("unavailable")
         with self.assertRaisesRegex(SubsonicError, "Spotify playlist is unavailable"):
             await subsonic.get_playlist(self.request(f"id=spotify-playlist-{subsonic._TODAYS_TOP_HITS}"), self.user)
@@ -133,6 +136,41 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             lookup.assert_awaited_once_with("pl-test", "test-user")
             self.assertEqual(result["playlist"]["name"], "Mine")
         self.spotify.get_playlist.assert_not_awaited()
+
+    async def test_random_songs_samples_discovery_playlists_and_falls_back_to_charts(self):
+        async def by_playlist(playlist_id):
+            return {"id": playlist_id, "name": "Playlist", "images": [], "_tracks": [track(f"t-{playlist_id}")]}
+
+        self.spotify.get_playlist.side_effect = by_playlist
+        result = payload(await subsonic.random_songs(self.request("size=5"), self.user))
+        songs = result["randomSongs"]["song"]
+        self.assertEqual(len(songs), 3)
+        self.ytmusic.get_chart_songs.assert_not_awaited()
+
+        subsonic._DISCOVERY_CACHE.clear()
+        self.spotify.get_playlist.side_effect = RuntimeError("unavailable")
+        fallback = payload(await subsonic.random_songs(self.request("size=5"), self.user))
+        self.assertEqual(fallback["randomSongs"]["song"][0]["id"], "yt-video-a")
+
+    async def test_random_radio_mix_returns_spotify_radios(self):
+        subsonic._RADIO_CACHE = None
+        radio_id = "37i9dQZF1E4s2rxfOKtG1a"
+        self.spotify.search_all = AsyncMock(
+            return_value=(
+                [],
+                [],
+                [],
+                [
+                    {"id": radio_id, "name": "Artist Radio", "owner": "Spotify", "images": [{"url": "https://img"}]},
+                    {"id": "bad", "name": "Invalid", "owner": "Spotify", "images": []},
+                ],
+            )
+        )
+        result = payload(await subsonic.random_radio_mix(self.request(), self.user))
+        radios = result["playlists"]["playlist"]
+        self.assertEqual(len(radios), 1)
+        self.assertEqual(radios[0]["id"], f"spotify-playlist-{radio_id}")
+        self.assertEqual(radios[0]["name"], "Artist Radio")
 
 
 if __name__ == "__main__":

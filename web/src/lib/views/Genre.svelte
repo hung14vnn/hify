@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { cachedNow, search } from '../api';
+	import { genreSearchQuery } from '../genres';
 	import AlbumCard from '../components/AlbumCard.svelte';
 	import ArtistCard from '../components/ArtistCard.svelte';
 	import ErrorState from '../components/ErrorState.svelte';
@@ -24,8 +25,8 @@
 	];
 
 	function load(genreName: string) {
-		return cachedNow(`genre:spotapi:${genreName}`, () =>
-			search(genreName, { artist: 20, album: 24, song: 30, playlist: 24 }, 0, false, 'spotify')
+		return cachedNow(`genre:spotapi:v2:${genreName}`, () =>
+			search(genreSearchQuery(genreName), { artist: 20, album: 24, song: 30, playlist: 24 }, 0, false, 'spotify')
 		);
 	}
 

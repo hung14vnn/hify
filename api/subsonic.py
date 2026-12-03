@@ -95,6 +95,7 @@ async def search3(request: Request, user=Depends(current_user)) -> JSONResponse:
     song_count = _int(request.query_params.get("songCount"), 20)
     artist_count = _int(request.query_params.get("artistCount"), 8)
     album_count = _int(request.query_params.get("albumCount"), 10)
+    playlist_count = _int(request.query_params.get("playlistCount"), 0)
     song_offset = _int(request.query_params.get("songOffset"), 0)
     if not query:
         return _ok(searchResult3={})
@@ -117,17 +118,18 @@ async def search3(request: Request, user=Depends(current_user)) -> JSONResponse:
         songs = [song_from_yt(item) for item in tracks]
         return _ok(searchResult3={"song": songs})
     spotify: SpotApiClient = services["spotify"]
-    limit = max(song_count + song_offset, artist_count, album_count, 10)
-    artists, albums, tracks, _ = await spotify.search_all(query, limit=limit)
+    limit = max(song_count + song_offset, artist_count, album_count, playlist_count, 10)
+    artists, albums, tracks, playlists = await spotify.search_all(query, limit=limit)
     if song_offset:
         tracks, _ = await spotify.search_tracks(query, limit=song_count, offset=song_offset)
-    return _ok(
-        searchResult3={
-            "artist": [artist_from_spotify(item) for item in artists[:artist_count]],
-            "album": [album_from_spotify(item) for item in albums[:album_count]],
-            "song": [song_from_spotify(item) for item in tracks[:song_count]],
-        }
-    )
+    result: dict[str, Any] = {
+        "artist": [artist_from_spotify(item) for item in artists[:artist_count]],
+        "album": [album_from_spotify(item) for item in albums[:album_count]],
+        "song": [song_from_spotify(item) for item in tracks[:song_count]],
+    }
+    if playlist_count > 0:
+        result["playlist"] = [_spotify_search_playlist_json(item) for item in playlists[:playlist_count]]
+    return _ok(searchResult3=result)
 
 
 @router.get("/searchSpotifyTracks")
@@ -450,6 +452,20 @@ async def _discovery_playlist(spotify: SpotApiClient, playlist_id: str) -> dict[
         return playlist
 
 
+def _spotify_search_playlist_json(item: dict[str, Any]) -> dict[str, Any]:
+    images = item.get("images") or []
+    return {
+        "id": f"spotify-playlist-{item['id']}",
+        "name": item.get("name") or "Spotify Playlist",
+        "owner": item.get("owner") or "Spotify",
+        "public": True,
+        "comment": item.get("description") or "",
+        "songCount": 0,
+        "duration": 0,
+        "coverArt": images[0].get("url") if images else None,
+    }
+
+
 def _spotify_playlist_json(playlist: dict[str, Any], *, with_songs: bool = False) -> dict[str, Any]:
     tracks = [track for track in playlist.get("_tracks") or [] if track.get("id")]
     images = playlist.get("images") or ((tracks[0].get("album") or {}).get("images") if tracks else []) or []
@@ -501,8 +517,30 @@ async def trending_songs(request: Request, user=Depends(current_user)) -> JSONRe
 
 @router.get("/getRandomSongs")
 async def random_songs(request: Request, user=Depends(current_user)) -> JSONResponse:
-    size = _int(request.query_params.get("size"), 50)
-    songs = await _chart_songs(_services(request), max(size, 20))
+    size = max(1, min(_int(request.query_params.get("size"), 50), 100))
+    services = _services(request)
+    spotify: SpotApiClient = services["spotify"]
+    # Sample across multiple discovery playlists so Top Picks doesn't mirror Trending Songs.
+    pool_ids = [pid for pid in _DISCOVERY_IDS if pid != _TODAYS_TOP_HITS]
+    chosen_ids = random.sample(pool_ids, min(3, len(pool_ids)))
+    playlists = await asyncio.gather(
+        *(_discovery_playlist(spotify, pid) for pid in chosen_ids),
+        return_exceptions=True,
+    )
+    songs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for playlist in playlists:
+        if not isinstance(playlist, dict):
+            continue
+        for track in playlist.get("_tracks") or []:
+            if not track.get("id"):
+                continue
+            song = song_from_spotify(track)
+            if song["id"] not in seen:
+                seen.add(song["id"])
+                songs.append(song)
+    if not songs:
+        songs = await _chart_songs(services, max(size, 20))
     random.shuffle(songs)
     return _ok(randomSongs={"song": songs[:size]})
 
@@ -632,9 +670,31 @@ async def yt_new_releases(request: Request, user=Depends(current_user)) -> JSONR
     return _ok(albumList2={"album": list(albums.values())})
 
 
+_RADIO_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_RADIO_LOCK = asyncio.Lock()
+
+
 @router.get("/getRandomRadioMix")
 async def random_radio_mix(request: Request, user=Depends(current_user)) -> JSONResponse:
-    return _ok(playlists={"playlist": []})
+    global _RADIO_CACHE
+    async with _RADIO_LOCK:
+        if _RADIO_CACHE and time.monotonic() - _RADIO_CACHE[0] < 3600:
+            return _ok(playlists={"playlist": _RADIO_CACHE[1]})
+        spotify: SpotApiClient = _services(request)["spotify"]
+        try:
+            _, _, _, raw_playlists = await spotify.search_all("Radio", limit=20)
+        except Exception as exc:  # noqa: BLE001 - a failed radio lookup never breaks Home
+            logger.warning("Spotify radio mixes failed: %s", exc)
+            return _ok(playlists={"playlist": []})
+        radios = [
+            _spotify_search_playlist_json(item)
+            for item in raw_playlists
+            if re.fullmatch(r"[A-Za-z0-9]{22}", str(item.get("id") or ""))
+            and (str(item.get("owner") or "").lower() == "spotify" or "radio" in str(item.get("name") or "").lower())
+        ][:12]
+        if radios:
+            _RADIO_CACHE = (time.monotonic(), radios)
+        return _ok(playlists={"playlist": radios})
 
 
 # --- playlists --------------------------------------------------------------

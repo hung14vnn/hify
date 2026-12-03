@@ -563,6 +563,11 @@ export async function getTrendingPlaylists() {
 	return (r.playlists?.playlist ?? []) as Playlist[];
 }
 
+export async function getPopularRadios() {
+	const r = await call('getRandomRadioMix');
+	return (r.playlists?.playlist ?? []) as Playlist[];
+}
+
 export async function getTodaysHits(count = 20) {
 	const r = await call('getTodaysHits', { count });
 	return (r.todaysHits?.song ?? []) as Song[];
