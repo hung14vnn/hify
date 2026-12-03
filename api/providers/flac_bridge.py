@@ -347,13 +347,22 @@ class FlacBridge:
                 expires = time.monotonic() + max(remaining - _URL_EXPIRY_BUFFER_S, 0)
             except (TypeError, ValueError):
                 pass
+        bit_depth = int(stream["bitDepth"]) if stream.get("bitDepth") else None
+        sample_rate = int(stream["sampleRate"]) if stream.get("sampleRate") else None
+        if lossless:
+            # Tidal CD lossless is 16-bit / 44.1 kHz; the add-on often omits these
+            # fields, which made the player fall back to the engine rate (48 kHz).
+            if bit_depth is None:
+                bit_depth = 16
+            if sample_rate is None and quality.upper() != "HI_RES_LOSSLESS":
+                sample_rate = 44100
         result = FlacStream(
             url=url,
             content_type=content_type,
             duration_s=float(duration) if duration else None,
             provider=base,
-            bit_depth=int(stream["bitDepth"]) if stream.get("bitDepth") else None,
-            sample_rate=int(stream["sampleRate"]) if stream.get("sampleRate") else None,
+            bit_depth=bit_depth,
+            sample_rate=sample_rate,
             is_dash=is_dash,
             recording_key="flac:" + hashlib.sha256(f"{base}\0{track_id}".encode()).hexdigest(),
         )

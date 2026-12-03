@@ -243,8 +243,8 @@
 	}
 
 	const sampleRateLabel = $derived.by(() => {
-		const sr = song?.sampleRate ?? player.sampleRate ?? 44100;
-		return `${(sr / 1000).toFixed(1)} kHz`;
+		const sr = song?.sampleRate;
+		return sr ? `${(sr / 1000).toFixed(1)} kHz` : "—";
 	});
 
 	const bitDepthLabel = $derived.by(() => {
