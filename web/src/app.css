@@ -111,6 +111,17 @@
   }
 }
 
+/* Detail pages (album/playlist/artist) tint their phone background with the
+   cover's colour. Raw tint samples are loud (up to 70% saturation), so the
+   page colour is the tint pulled towards a near-black neutral: same hue,
+   calmer page. The pages pass the raw sample as `--tint`. */
+.album-page,
+.playlist-page,
+.artist-page {
+  --hero-bg: color-mix(in oklab, var(--tint, #2c2c2e) 62%, #141414);
+}
+
+
 *,
 *::before,
 *::after {

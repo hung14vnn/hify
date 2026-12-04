@@ -68,7 +68,7 @@
 	<div class="spinner"></div>
 {:then { playlist, tint }}
 	{@const songs = playlist.entry ?? []}
-	<div class="page playlist-page" style:--hero-bg={tint}>
+	<div class="page playlist-page" style:--tint={tint}>
 		<DetailHeader
 			coverArt={playlist.coverArt}
 			title={playlist.name}
@@ -117,9 +117,6 @@
 
 <style>
 	/* Same page background and text colours as the album page. */
-	.playlist-page {
-		--hero-bg: var(--bg);
-	}
 	@media (max-width: 899px) {
 		.playlist-page {
 			min-height: calc(100vh + 128px + env(safe-area-inset-bottom));

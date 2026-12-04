@@ -227,7 +227,6 @@
 			width: 100%;
 		}
 		.hero {
-			--hero-bg: var(--tint, #2c2c2e);
 			position: relative;
 			gap: 0;
 			/* The tint fades out inside this bottom padding, below the last line of text. */
@@ -255,8 +254,10 @@
 		.hero .info {
 			position: relative;
 			z-index: 1;
-			margin-top: -100px;
-			padding: 0 var(--gutter);
+			/* Sits below the full-bleed cover, never over it: covers often carry
+			   their own wordmark/text at the bottom. */
+			margin-top: 0;
+			padding: 8px var(--gutter) 0;
 			gap: 2px;
 			color: #fff;
 		}

@@ -124,18 +124,18 @@
 	{@const image =
 		candidates[Math.min(imageErrorCount, candidates.length - 1)]}
 	{@const bio = stripHtml(d.info.biography)}
-	<div class="page artist-page" style:--hero-bg={d.tint}>
+	<div class="page artist-page" style:--tint={d.tint}>
 		<header
 			class="hero"
 			class:has-image={!!image && imageErrorCount < candidates.length}
 		>
-			{#if image && imageErrorCount < candidates.length}<img
-					src={image}
-					alt=""
-					decoding="async"
-					onerror={() => imageErrorCount++}
-					oncontextmenu={(e) => e.preventDefault()}
-				/>{/if}
+			{#if image && imageErrorCount < candidates.length}<div class="hero-media"><img
+						src={image}
+						alt=""
+						decoding="async"
+						onerror={() => imageErrorCount++}
+						oncontextmenu={(e) => e.preventDefault()}
+					/></div>{/if}
 			<div class="topbar">
 				<button class="glass" aria-label="Back" onclick={() => (history.length > 1 ? history.back() : router.go('/'))}>
 					<Icon name="chevronLeft" size={20} />
@@ -259,7 +259,6 @@
 <style>
 	.artist-page {
 		padding-top: 0;
-		--hero-bg: var(--bg);
 	}
 	@media (max-width: 899px) {
 		.artist-page {
@@ -280,6 +279,10 @@
 	.topbar {
 		display: none;
 	}
+	.hero-media {
+		position: absolute;
+		inset: 0;
+	}
 	.hero img {
 		position: absolute;
 		inset: 0;
@@ -299,7 +302,7 @@
 			transform: scale(1);
 		}
 	}
-	.hero.has-image::after {
+	.hero-media::after {
 		content: "";
 		position: absolute;
 		inset: 0;
@@ -492,16 +495,21 @@
 	@media (max-width: 699px) {
 		.hero {
 			position: relative;
-			gap: 0;
+			display: block;
+			height: auto;
 			padding: 0 0 32px;
 			margin-top: calc(-1 * max(16px, env(safe-area-inset-top)));
 			margin-bottom: 8px;
 			background: linear-gradient(to bottom, var(--hero-bg) calc(100% - 32px), transparent);
 		}
+		.hero-media {
+			position: relative;
+			height: clamp(260px, 42vh, 460px);
+		}
 		.hero img {
 			animation: none;
 		}
-		.hero.has-image::after {
+		.hero-media::after {
 			background: linear-gradient(to bottom, transparent 45%, var(--hero-bg));
 		}
 		.topbar {
@@ -540,8 +548,8 @@
 			align-items: center;
 			justify-content: flex-end;
 			gap: 2px;
-			margin-top: -100px;
-			padding: 0 var(--gutter);
+			margin-top: 0;
+			padding: 16px var(--gutter) 0;
 			text-align: center;
 			color: #fff;
 		}

@@ -64,7 +64,7 @@
 			album: s.album || album.name,
 			albumId: s.albumId || album.id
 		}))}
-	<div class="page album-page" style:--hero-bg={tint}>
+	<div class="page album-page" style:--tint={tint}>
 		<DetailHeader
 			coverArt={album.coverArt}
 			title={album.name}
@@ -109,9 +109,6 @@
 {/await}
 
 <style>
-	.album-page {
-		--hero-bg: var(--bg);
-	}
 	@media (max-width: 899px) {
 		.album-page {
 			min-height: calc(100vh + 128px + env(safe-area-inset-bottom));
