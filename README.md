@@ -76,7 +76,8 @@ missing history/starred rows without touching new plays or stars.
 `getPlaylists`, `getPlaylist`, `createPlaylist`, `updatePlaylist`,
 `deletePlaylist`, `getPlayQueue`, `savePlayQueue`, `getRecentlyPlayedSongs`,
 `getTodaysHits`, `getTrendingSongs`, `getRandomSongs`, `getLyrics`, `scrobble`,
-`getRecommendations`, `getForYouRadios`, `getAlbumList2`, `getScanStatus`.
+`getRecommendations`, `getForYouRadios`, `getDiscoverWeekly`, `getDailyMixes`,
+`getDailyMix`, `getAlbumList2`, `getScanStatus`.
 
 Recommendation shelves (Made for You, artists and albums) are built from the
 user's own play history and likes; no external taste service is used.

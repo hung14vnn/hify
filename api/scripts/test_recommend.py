@@ -148,6 +148,45 @@ class DiscoverWeeklyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(radio.await_count, calls * 2)  # same week: cache; next week: rebuild
 
 
+class DailyMixTests(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_mixes_pair_artists_and_cache_their_songs(self):
+        now = int(time.time())
+        plays = [
+            (song(f"Song {name}", name, f"yt-{name}"), now - i)
+            for i, name in enumerate(["Alpha", "Bravo", "Charlie", "Delta"])
+        ]
+        radio = AsyncMock(return_value=[{
+            "videoId": "r1",
+            "title": "Radio Track",
+            "artists": [{"name": "New Band"}],
+            "length": "3:00",
+            "thumbnails": [],
+        }])
+        services = {
+            "ytmusic": SimpleNamespace(get_smart_discover=radio),
+            "stream": SimpleNamespace(song_meta=AsyncMock(return_value=None)),
+        }
+
+        async def list_stars(_kind, _user_id):
+            return []
+
+        recommend._DAILY_CACHE.clear()
+        with (
+            patch.object(recommend.db, "history_plays", AsyncMock(return_value=plays)),
+            patch.object(recommend.db, "list_stars", list_stars),
+        ):
+            mixes = await recommend.daily_mixes("owner")
+            songs = await recommend.daily_mix_songs(services, "owner", 1)
+            calls = radio.await_count
+            await recommend.daily_mix_songs(services, "owner", 1)
+            missing = await recommend.daily_mix_songs(services, "owner", 99)
+
+        self.assertEqual([m["name"] for m in mixes], ["Daily Mix 1", "Daily Mix 2"])
+        self.assertEqual(len(songs), 1)
+        self.assertEqual(radio.await_count, calls)  # same day: cached
+        self.assertEqual(missing, [])
+
+
 class ShelfHelperTests(unittest.TestCase):
     def test_merge_songs_interleaves_seeds_and_drops_duplicates(self):
         a = [song("A1", "One", "yt-a1"), song("A2", "One", "yt-a2")]

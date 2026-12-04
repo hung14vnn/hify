@@ -873,6 +873,21 @@ async def discover_weekly(request: Request, user=Depends(current_user)) -> JSONR
     return _ok(discoverWeekly={"song": songs})
 
 
+@router.get("/getDailyMixes")
+async def daily_mixes(request: Request, user=Depends(current_user)) -> JSONResponse:
+    """Today's Daily Mix card metadata (songs are fetched per mix on first play)."""
+    mixes = await recommend.daily_mixes(user["user_id"])
+    return _ok(dailyMixes={"mix": mixes})
+
+
+@router.get("/getDailyMix")
+async def daily_mix(request: Request, user=Depends(current_user)) -> JSONResponse:
+    """Songs of one Daily Mix; built and cached per user per day."""
+    index = _int(request.query_params.get("index"), 1)
+    songs = await recommend.daily_mix_songs(_services(request), user["user_id"], index)
+    return _ok(dailyMix={"song": songs})
+
+
 # --- library admin (removed in the slim app) --------------------------------
 
 

@@ -787,6 +787,24 @@ export async function getDiscoverWeekly(): Promise<Song[]> {
 	return (r.discoverWeekly?.song ?? []) as Song[];
 }
 
+export interface DailyMix {
+	id: string;
+	index: number;
+	name: string;
+	subtitle?: string;
+}
+
+/** Today's Daily Mix cards; songs load per mix when it is played. */
+export async function getDailyMixes(): Promise<DailyMix[]> {
+	const r = await call('getDailyMixes');
+	return (r.dailyMixes?.mix ?? []) as DailyMix[];
+}
+
+export async function getDailyMixSongs(index: number): Promise<Song[]> {
+	const r = await call('getDailyMix', { index });
+	return (r.dailyMix?.song ?? []) as Song[];
+}
+
 // ---- Playback ---------------------------------------------------------------
 
 /**

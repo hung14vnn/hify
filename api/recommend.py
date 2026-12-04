@@ -33,6 +33,7 @@ CACHE_TTL_S = 30 * 60
 
 _CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _WEEK_CACHE: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+_DAILY_CACHE: dict[tuple[str, int], tuple[str, list[dict[str, Any]]]] = {}
 
 
 def watch_track(track: dict[str, Any]) -> dict[str, Any]:
@@ -358,6 +359,60 @@ async def _build(services: dict[str, Any], user_id: str) -> list[dict[str, Any]]
 
 def _week_key(now: float | None = None) -> str:
     return time.strftime("%G-W%V", time.gmtime(now))
+
+
+def _daily_groups(affinity: Affinity, max_mixes: int = 6) -> list[list[str]]:
+    """Top artists spread round-robin over up to six two-artist Daily Mixes."""
+    names = list(dict.fromkeys(name.strip() for name in affinity.artists if name.strip()))[:12]
+    if not names:
+        return []
+    count = min(max_mixes, max(1, (len(names) + 1) // 2))
+    groups: list[list[str]] = [[] for _ in range(count)]
+    for i, name in enumerate(names):
+        groups[i % count].append(name)
+    return groups
+
+
+async def daily_mixes(user_id: str) -> list[dict[str, Any]]:
+    """Card metadata for Today's Daily Mixes (songs are built on first play)."""
+    groups = _daily_groups(await _affinity(user_id))
+    return [
+        {
+            "id": f"daily-{i + 1}",
+            "index": i + 1,
+            "name": f"Daily Mix {i + 1}",
+            "subtitle": " · ".join(group),
+        }
+        for i, group in enumerate(groups)
+    ]
+
+
+async def daily_mix_songs(
+    services: dict[str, Any], user_id: str, index: int, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Songs for one Daily Mix, rebuilt once per day and cached until tomorrow."""
+    affinity = await _affinity(user_id)
+    groups = _daily_groups(affinity)
+    if not 1 <= index <= len(groups):
+        return []
+    day = time.strftime("%Y-%m-%d")
+    cached = _DAILY_CACHE.get((user_id, index))
+    if cached and cached[0] == day:
+        return cached[1]
+
+    seeds: list[dict[str, Any]] = []
+    for name in groups[index - 1][:3]:
+        key = name.lower()
+        match = next(
+            (p for p in affinity.pool if key in _artist_keys(_artist_of(p))),
+            None,
+        )
+        seeds.append(match or {"artist": name, "title": ""})
+    by_seed = await _radio_for_seeds(services, seeds, affinity.recent)
+    songs = _merge_songs(by_seed)[:limit]
+    if songs:
+        _DAILY_CACHE[(user_id, index)] = (day, songs)
+    return songs
 
 
 async def discover_songs(
