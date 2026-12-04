@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import time
+import unicodedata
 from pathlib import Path
 
 from fastapi.responses import FileResponse
@@ -39,20 +40,28 @@ _INPUT_OPTS = [
     "-rw_timeout", "15000000",
 ]
 _MV_HINTS = ("music video", "m/v", "mv", "official video", "vevo")
-# Things that are not a music video: lyric/visualizer/audio uploads, covers, lives…
+# Things that are not a music video: lyric/audio uploads, covers, live takes…
+# ("visualizer" is NOT here: V-Pop acts release the official video as one.)
 _NOT_MV_RE = re.compile(
-    r"\b(lyrics?|visuali[sz]er|audio|art track|topic|cover|karaoke|live|remix|"
+    r"\b(lyrics?|audio|art track|topic|cover|karaoke|live|remix|reaction|"
     r"sped up|slowed|nightcore|instrumental|8d|reverb)\b"
 )
+_TITLE_STOP = {"the", "a", "an", "and", "of", "feat", "ft", "x", "vs", "prod"}
+
+
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
 def _rank(
     candidates: list[dict], title: str, duration: float | None, artist: str = ""
 ) -> str | None:
     title_low = (title or "").lower()
-    artist_low = (artist or "").split(",")[0].strip().lower()
-    preferred: list[tuple[float, str]] = []
-    fallback: list[tuple[float, str]] = []
+    artist_norm = _norm((artist or "").split(",")[0])
+    want_tokens = {t for t in _norm(title).split() if t not in _TITLE_STOP}
+    items: list[tuple[float, str, bool, bool]] = []
     for item in candidates:
         vid = item.get("id")
         if not vid:
@@ -69,6 +78,8 @@ def _rank(
                 continue
         elif duration:
             continue
+        # Never pick a different song: the video title must name this track.
+        relevant = not want_tokens or want_tokens <= set(_norm(low).split())
         score = 0.0
         if "official" in low:
             score += 2
@@ -78,17 +89,18 @@ def _rank(
             score += 2
         if title_low and title_low in low:
             score += 2
-        if artist_low and artist_low in channel:
+        if artist_norm and artist_norm in _norm(channel):
             score += 2
         if duration and cand is not None:
             score -= abs(cand - float(duration)) / 20.0
         # "Artist - Topic" channels are auto-generated album audio, never MVs.
         is_not_mv = channel.endswith("- topic") or bool(_NOT_MV_RE.search(low))
-        (fallback if is_not_mv else preferred).append((score, vid))
-    pool = preferred or fallback
+        items.append((score, vid, relevant, is_not_mv))
+    titled = [it for it in items if it[2]] or items
+    pool = [it for it in titled if not it[3]] or titled
     if not pool:
         return None
-    return max(pool)[1]
+    return max(pool, key=lambda it: it[0])[1]
 
 
 def _safe_key(song_id: str) -> str:

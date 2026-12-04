@@ -76,6 +76,7 @@
 	let mvVolume = $state(1);
 	let mvMuted = $state(false);
 	let mvPrepTimer: ReturnType<typeof setTimeout> | undefined;
+	let mvPrePlay = false;
 	function toggleMvPlay() {
 		if (!mvVideoEl) return;
 		if (mvVideoEl.paused) void mvVideoEl.play().catch(() => {});
@@ -83,12 +84,21 @@
 	}
 	// Load the stream behind the artwork first; only swap to the video once it
 	// can actually play, so switching never lands on a frozen/black frame.
+	// The muted play() starts inside the click: mobile browsers reject a play()
+	// issued seconds later from canplay, which left the video paused on a
+	// black frame until the user tapped play again.
 	function startMv() {
 		if (videoMode || mvPreparing) return;
 		mvResume = player.currentTime;
 		mvPreparing = true;
 		clearTimeout(mvPrepTimer);
 		mvPrepTimer = setTimeout(() => (mvPreparing = false), 20_000);
+		mvPrePlay = true;
+		void tick().then(() => {
+			if (!mvVideoEl) return;
+			mvVideoEl.muted = true;
+			void mvVideoEl.play().catch(() => {});
+		});
 	}
 	function cancelMvPrep() {
 		clearTimeout(mvPrepTimer);
@@ -97,50 +107,56 @@
 			mvResumeTimer = undefined;
 		}
 		mvResume = null;
+		mvPrePlay = false;
 		mvPreparing = false;
 	}
 	// Keep the song position on Song → Video. hls.js can only seek inside the
-	// produced window (ffmpeg may still be filling the EVENT playlist), so wait
-	// for it to catch up — capped — then fall back to the buffer edge.
+	// produced window (ffmpeg may still be filling the EVENT playlist), so when
+	// the target is not there yet start from the buffer edge at once and seek
+	// forward as soon as ffmpeg catches up — never a silent wait.
 	function resumeMv() {
 		const el = mvVideoEl;
-		const want = mvResume;
-		if (!el || want == null) return;
+		if (!el) return;
 		const edge = () => (el.seekable.length ? el.seekable.end(el.seekable.length - 1) : 0);
-		const apply = (target0: number) => {
-			mvResume = null;
-			if (mvResumeTimer) {
-				clearInterval(mvResumeTimer);
-				mvResumeTimer = undefined;
-			}
+		const startAt = (t: number) => {
 			const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : edge();
-			const target = Math.max(0, Math.min(target0, dur - 0.2));
-			el.currentTime = target;
+			const target = Math.max(0, Math.min(t, Math.max(0, dur - 0.2)));
+			if (Math.abs(el.currentTime - target) > 0.5) el.currentTime = target;
 			mvCur = target;
 			mvBuffering = false;
+			mvPrePlay = false;
+			el.muted = mvMuted;
 			void el.play().catch(() => {});
 		};
-		if (edge() >= want - 0.5) {
-			apply(want);
+		const want = mvResume;
+		mvResume = null;
+		if (mvResumeTimer) {
+			clearInterval(mvResumeTimer);
+			mvResumeTimer = undefined;
+		}
+		if (want == null) {
+			startAt(el.currentTime);
 			return;
 		}
-		if (mvResumeTimer) return;
-		mvBuffering = true;
-		const deadline = Date.now() + 12_000;
+		if (edge() >= want - 0.5) {
+			startAt(want);
+			return;
+		}
+		startAt(Math.max(0, edge() - 0.5));
 		mvResumeTimer = setInterval(() => {
 			const cur = mvVideoEl;
-			const target = mvResume;
-			if (!cur || target == null) {
-				if (mvResumeTimer) {
-					clearInterval(mvResumeTimer);
-					mvResumeTimer = undefined;
-				}
+			if (!cur) {
+				clearInterval(mvResumeTimer);
+				mvResumeTimer = undefined;
 				return;
 			}
-			const se = cur.seekable;
-			const end = se.length ? se.end(se.length - 1) : 0;
-			if (end >= target - 0.5 || Date.now() >= deadline) apply(target);
-		}, 300);
+			const end = cur.seekable.length ? cur.seekable.end(cur.seekable.length - 1) : 0;
+			if (end >= want - 0.5) {
+				clearInterval(mvResumeTimer);
+				mvResumeTimer = undefined;
+				if (Math.abs(cur.currentTime - want) > 2) cur.currentTime = want;
+			}
+		}, 500);
 	}
 	function backToSong() {
 		const wasPlaying = !!mvVideoEl && !mvVideoEl.paused;
@@ -156,6 +172,7 @@
 			clearTimeout(mvPrepTimer);
 			mvPreparing = false;
 			videoMode = true;
+			player.pause();
 		}
 		if (!videoMode) return;
 		if (mvResume != null) {
@@ -1387,14 +1404,14 @@
 						{#if (videoMode || mvPreparing) && mvSrc && song}
 							<video bind:this={mvVideoEl} class="mv-video" class:prep={mvPreparing && !videoMode} playsinline preload="metadata"
 							onclick={toggleMvPlay}
-							onplay={() => { mvPlaying = true; mvBuffering = false; player.pause(); }}
+							onplay={() => { mvPlaying = true; mvBuffering = false; if (videoMode) player.pause(); }}
 							onplaying={() => (mvBuffering = false)}
 							onpause={() => (mvPlaying = false)}
 							onwaiting={() => (mvBuffering = true)}
 							ontimeupdate={() => (mvCur = mvVideoEl?.currentTime ?? 0)}
 							onloadedmetadata={() => (mvDur = mvVideoEl?.duration ?? 0)}
 							ondurationchange={() => (mvDur = mvVideoEl?.duration ?? 0)}
-							onvolumechange={() => { if (mvVideoEl) { mvVolume = mvVideoEl.volume; mvMuted = mvVideoEl.muted; } }}
+							onvolumechange={() => { if (!mvPrePlay && mvVideoEl) { mvVolume = mvVideoEl.volume; mvMuted = mvVideoEl.muted; } }}
 							oncanplay={onMvCanPlay}></video>
 						{#if videoMode}
 							{#if !mvPlaying}
