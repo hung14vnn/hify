@@ -40,6 +40,10 @@
 	let mvQuality = $state(720);
 	const mvAvailable = $derived(!!song && (song.id.startsWith("st-") || song.id.startsWith("yt-")));
 	let mvPreparing = $state(false);
+	let mvResume = $state<number | null>(null);
+	let mvResumeTimer: ReturnType<typeof setInterval> | undefined;
+	let mvWasPlaying = false;
+	let mvStart = $state(0);
 	const mvSrc = $derived(
 		(videoMode || mvPreparing) && song ? streamHlsUrl(song.id, mvQuality) : "",
 	);
@@ -49,6 +53,11 @@
 		videoMode = false;
 		mvFull = false;
 		mvPreparing = false;
+		mvResume = null;
+		if (mvResumeTimer) {
+			clearInterval(mvResumeTimer);
+			mvResumeTimer = undefined;
+		}
 	});
 	$effect(() => {
 		if (videoMode && player.playing) player.pause();
@@ -74,13 +83,70 @@
 	// can actually play, so switching never lands on a frozen/black frame.
 	function startMv() {
 		if (videoMode || mvPreparing) return;
+		mvResume = player.currentTime;
 		mvPreparing = true;
 		clearTimeout(mvPrepTimer);
 		mvPrepTimer = setTimeout(() => (mvPreparing = false), 20_000);
 	}
 	function cancelMvPrep() {
 		clearTimeout(mvPrepTimer);
+		if (mvResumeTimer) {
+			clearInterval(mvResumeTimer);
+			mvResumeTimer = undefined;
+		}
+		mvResume = null;
 		mvPreparing = false;
+	}
+	// Keep the song position on Song → Video. hls.js can only seek inside the
+	// produced window (ffmpeg may still be filling the EVENT playlist), so wait
+	// for it to catch up — capped — then fall back to the buffer edge.
+	function resumeMv() {
+		const el = mvVideoEl;
+		const want = mvResume;
+		if (!el || want == null) return;
+		const edge = () => (el.seekable.length ? el.seekable.end(el.seekable.length - 1) : 0);
+		const apply = (target0: number) => {
+			mvResume = null;
+			if (mvResumeTimer) {
+				clearInterval(mvResumeTimer);
+				mvResumeTimer = undefined;
+			}
+			const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : edge();
+			const target = Math.max(0, Math.min(target0, dur - 0.2));
+			el.currentTime = target;
+			mvCur = target;
+			mvBuffering = false;
+			void el.play().catch(() => {});
+		};
+		if (edge() >= want - 0.5) {
+			apply(want);
+			return;
+		}
+		if (mvResumeTimer) return;
+		mvBuffering = true;
+		const deadline = Date.now() + 12_000;
+		mvResumeTimer = setInterval(() => {
+			const cur = mvVideoEl;
+			const target = mvResume;
+			if (!cur || target == null) {
+				if (mvResumeTimer) {
+					clearInterval(mvResumeTimer);
+					mvResumeTimer = undefined;
+				}
+				return;
+			}
+			const se = cur.seekable;
+			const end = se.length ? se.end(se.length - 1) : 0;
+			if (end >= target - 0.5 || Date.now() >= deadline) apply(target);
+		}, 300);
+	}
+	function backToSong() {
+		const wasPlaying = !!mvVideoEl && !mvVideoEl.paused;
+		const t = mvVideoEl?.currentTime ?? mvCur;
+		cancelMvPrep();
+		videoMode = false;
+		player.seek(t);
+		if (wasPlaying) player.resume();
 	}
 	function onMvCanPlay() {
 		if (mvPreparing && !videoMode) {
@@ -88,7 +154,26 @@
 			mvPreparing = false;
 			videoMode = true;
 		}
-		if (videoMode) void mvVideoEl?.play().catch(() => {});
+		if (!videoMode) return;
+		if (mvResume != null) {
+			resumeMv();
+			return;
+		}
+		mvBuffering = false;
+		void mvVideoEl?.play().catch(() => {});
+	}
+	function openFullscreen() {
+		mvStart = mvCur;
+		mvWasPlaying = !!mvVideoEl && !mvVideoEl.paused;
+		mvVideoEl?.pause();
+		mvFull = true;
+	}
+	function closeFullscreen(t: number) {
+		mvFull = false;
+		if (!mvVideoEl) return;
+		mvVideoEl.currentTime = t;
+		mvCur = t;
+		if (mvWasPlaying) void mvVideoEl.play().catch(() => {});
 	}
 	function onSeekCommit(v: number | null) {
 		if (v === null) return;
@@ -1300,6 +1385,7 @@
 							<video bind:this={mvVideoEl} class="mv-video" class:prep={mvPreparing && !videoMode} playsinline preload="metadata"
 							onclick={toggleMvPlay}
 							onplay={() => { mvPlaying = true; mvBuffering = false; player.pause(); }}
+							onplaying={() => (mvBuffering = false)}
 							onpause={() => (mvPlaying = false)}
 							onwaiting={() => (mvBuffering = true)}
 							ontimeupdate={() => (mvCur = mvVideoEl?.currentTime ?? 0)}
@@ -1313,17 +1399,17 @@
 									<svg viewBox="0 0 24 24" width="40" height="40" fill="#fff"><path d="M8 5v14l11-7z"/></svg>
 								</button>
 							{/if}
-							<button class="mv-fs" aria-label="Fullscreen" onclick={() => (mvFull = true)}>
+							<button class="mv-fs" aria-label="Fullscreen" onclick={openFullscreen}>
 								<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
 							</button>
-							<VideoPlayer bind:open={mvFull} title={song.title} artist={song.artist ?? ""} poster={song.coverArt ?? ""} src={mvSrc} quality={mvQuality} qualities={[360, 720, 1080]} onquality={(q) => (mvQuality = q)} onclose={() => (mvFull = false)} />
+							<VideoPlayer bind:open={mvFull} title={song.title} artist={song.artist ?? ""} poster={song.coverArt ?? ""} src={mvSrc} startAt={mvStart} quality={mvQuality} qualities={[360, 720, 1080]} onquality={(q) => (mvQuality = q)} onclose={closeFullscreen} />
 						{/if}
 						{/if}
 						{#if mvAvailable && !mobileOpen}
 							<div class="art-chrome" class:paused={!videoMode && !player.playing}>
 								<div class="mv-toggle">
 									<span class="mv-thumb" class:right={videoMode}></span>
-									<button class:on={!videoMode} aria-label="Song" onclick={() => { cancelMvPrep(); videoMode = false; }}>
+									<button class:on={!videoMode} aria-label="Song" onclick={backToSong}>
 										<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l10-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="16" r="3"/></svg>
 									</button>
 									<button class:on={videoMode} class:busy={mvPreparing} aria-busy={mvPreparing} aria-label="Video" onclick={startMv}>

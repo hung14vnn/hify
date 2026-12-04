@@ -25,7 +25,17 @@ from errors import SubsonicError
 logger = logging.getLogger("music")
 
 _HLS_TTL = 900.0          # drop a session dir 15 min after its last access
-_HLS_JANITOR_S = 120.0
+_HLS_JANITOR_S = 20.0
+_HLS_STALL_S = 60.0       # playlist not growing this long means ffmpeg is stuck
+# YouTube googlevideo drops connections mid-stream; without these ffmpeg either
+# stops early (clean EOF at ~40 s) or hangs forever holding the session.
+_INPUT_OPTS = [
+    "-reconnect", "1",
+    "-reconnect_streamed", "1",
+    "-reconnect_at_eof", "1",
+    "-reconnect_delay_max", "5",
+    "-rw_timeout", "15000000",
+]
 _MV_HINTS = ("official", "music video", "m/v", "mv", "video", "vevo")
 _BAD_HINTS = ("live", "cover", "karaoke", "lyrics", "remix", "sped up", "nightcore", "instrumental")
 
@@ -144,7 +154,7 @@ class MusicVideoService:
             streams = await asyncio.to_thread(self._resolve_streams, video_id, height)
             if streams is None:
                 raise SubsonicError(70, "Music video unavailable")
-            vurl, aurl = streams
+            vurl, aurl, mv_duration = streams
             folder = self.hls_dir / key
             folder.mkdir(parents=True, exist_ok=True)
             for stale in folder.glob("*"):
@@ -157,21 +167,57 @@ class MusicVideoService:
                 for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
                     env[name] = settings.outbound_proxy
             cmd = [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-i", vurl, "-i", aurl,
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "warning",
+                *_INPUT_OPTS, "-i", vurl,
+                *_INPUT_OPTS, "-i", aurl,
                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
                 "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "event",
                 "-hls_segment_filename", str(folder / "seg_%05d.ts"),
                 str(folder / "index.m3u8"),
             ]
+            try:
+                log_fh = open(folder / "ffmpeg.log", "w")
+            except OSError:
+                log_fh = None
             proc = await asyncio.create_subprocess_exec(
                 *cmd, env=env,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=log_fh if log_fh is not None else asyncio.subprocess.DEVNULL,
             )
-            self._hls[key] = {"proc": proc, "dir": str(folder), "touched": time.monotonic()}
+            expected = mv_duration if isinstance(mv_duration, (int, float)) else duration
+            expected = float(expected) if isinstance(expected, (int, float)) else None
+            self._hls[key] = {
+                "proc": proc, "dir": str(folder), "touched": time.monotonic(),
+                "watch": asyncio.create_task(self._watch(key, proc, log_fh, folder, expected)),
+            }
             return folder
 
-    def _resolve_streams(self, video_id: str, height: int) -> tuple[str, str] | None:
+    async def _watch(self, key: str, proc, log_fh, folder: Path, expected: float | None) -> None:
+        """Report how a session ended: rc plus produced vs expected duration."""
+        try:
+            rc = await proc.wait()
+        finally:
+            if log_fh is not None:
+                log_fh.close()
+        produced = self._playlist_seconds(folder / "index.m3u8")
+        if rc != 0:
+            logger.warning("music video: hls session %s ffmpeg rc=%s after %.0fs", key, rc, produced)
+        elif expected and produced < expected - 5:
+            logger.warning(
+                "music video: hls session %s truncated at %.0fs of %.0fs", key, produced, expected
+            )
+        else:
+            logger.info("music video: hls session %s done (%.0fs)", key, produced)
+
+    @staticmethod
+    def _playlist_seconds(index: Path) -> float:
+        try:
+            text = index.read_text()
+        except OSError:
+            return 0.0
+        return sum(float(m) for m in re.findall(r"#EXTINF:([\d.]+)", text))
+
+    def _resolve_streams(self, video_id: str, height: int) -> tuple[str, str, float | None] | None:
         base: dict[str, object] = {
             "quiet": True, "no_warnings": True, "noplaylist": True,
             "skip_download": True, "js_runtimes": {"node": {}},
@@ -199,7 +245,9 @@ class MusicVideoService:
                 aurl = str(part["url"])
         if not vurl or not aurl:
             return None
-        return vurl, aurl
+        raw_dur = info.get("duration") if isinstance(info, dict) else None
+        mv_duration = float(raw_dur) if isinstance(raw_dur, (int, float)) else None
+        return vurl, aurl, mv_duration
 
     async def janitor(self) -> None:
         while True:
@@ -213,10 +261,22 @@ class MusicVideoService:
 
     def _sweep_hls(self) -> None:
         now = time.monotonic()
+        wall = time.time()
         for key, info in list(self._hls.items()):
+            proc = info.get("proc")
+            if proc is not None and proc.returncode is None:
+                try:
+                    idle = wall - (Path(info["dir"]) / "index.m3u8").stat().st_mtime
+                except OSError:
+                    idle = 0.0
+                if idle > _HLS_STALL_S:
+                    logger.warning("music video: hls session %s stalled %.0fs, killing", key, idle)
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
             if now - info.get("touched", now) <= _HLS_TTL:
                 continue
-            proc = info.get("proc")
             if proc is not None and proc.returncode is None:
                 try:
                     proc.terminate()
@@ -224,7 +284,6 @@ class MusicVideoService:
                     pass
             shutil.rmtree(info["dir"], ignore_errors=True)
             self._hls.pop(key, None)
-        wall = time.time()
         try:
             for entry in os.scandir(self.hls_dir):
                 if not entry.is_dir() or entry.name in self._hls:

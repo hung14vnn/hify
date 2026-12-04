@@ -9,6 +9,7 @@
 		artist = "",
 		poster = "",
 		src = "",
+		startAt = 0,
 		quality = $bindable(1080),
 		qualities = [720, 1080],
 		onclose = () => {},
@@ -19,9 +20,10 @@
 		artist?: string;
 		poster?: string;
 		src?: string;
+		startAt?: number;
 		quality?: number;
 		qualities?: number[];
-		onclose?: () => void;
+		onclose?: (time: number) => void;
 		onquality?: (q: number) => void;
 	} = $props();
 
@@ -33,6 +35,9 @@
 	let chrome = $state(true);
 	let qualityOpen = $state(false);
 	let hideTimer: ReturnType<typeof setTimeout> | undefined;
+	// Song position to open at; captured once per open so parent's timeupdates
+	// (startAt changes) don't re-run the open effect.
+	let pendingStart = 0;
 
 	// Move the overlay to <body> so the app shell's transformed page wrapper
 	// (and its fixed mini-player / tab bar) cannot paint above it.
@@ -67,9 +72,10 @@
 	}
 
 	function close() {
+		const t = videoEl?.currentTime ?? current;
 		videoEl?.pause();
 		open = false;
-		onclose();
+		onclose(t);
 	}
 
 	function pickQuality(q: number) {
@@ -105,6 +111,7 @@
 		if (open) {
 			chrome = true;
 			started = false;
+			pendingStart = startAt;
 			bump();
 			void videoEl?.play().catch(() => {});
 		} else {
@@ -145,7 +152,19 @@
 			playsinline
 			preload="metadata"
 			oncanplay={() => {
-				if (open) void videoEl?.play().catch(() => {});
+				if (!open) return;
+				if (pendingStart > 0 && videoEl) {
+					const se = videoEl.seekable;
+					const end = se.length ? se.end(se.length - 1) : 0;
+					const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : end;
+					const t = Math.max(0, Math.min(pendingStart, dur - 0.2));
+					pendingStart = 0;
+					if (t > 0) {
+						videoEl.currentTime = t;
+						current = t;
+					}
+				}
+				void videoEl?.play().catch(() => {});
 			}}
 			onclick={toggle}
 			onplay={() => {
