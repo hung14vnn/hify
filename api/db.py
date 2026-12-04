@@ -92,14 +92,6 @@ CREATE TABLE IF NOT EXISTS play_queue (
     updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS lastfm_connections (
-    user_id     TEXT PRIMARY KEY,
-    session_key TEXT NOT NULL,
-    username    TEXT NOT NULL DEFAULT '',
-    scrobbling  INTEGER NOT NULL DEFAULT 1,
-    connected_at INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS user_prefs (
     user_id TEXT PRIMARY KEY,
     quality TEXT NOT NULL DEFAULT 'LOSSLESS'
@@ -168,6 +160,8 @@ def init_db() -> None:
     settings.music_db_path.parent.mkdir(parents=True, exist_ok=True)
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        # Last.fm linking was removed; drop the leftover table holding session keys.
+        conn.execute("DROP TABLE IF EXISTS lastfm_connections")
         # Older databases predate the sample_rate / bit_depth columns.
         cols = {row[1] for row in conn.execute("PRAGMA table_info(flac_file_cache)")}
         if "sample_rate" not in cols:
@@ -642,6 +636,24 @@ async def history_list(user_id: str, limit: int, offset: int) -> list[dict[str, 
     return await _run(lambda: _history_list(user_id, limit, offset))
 
 
+def _history_plays(user_id: str, since: int, limit: int) -> list[tuple[dict[str, Any], int]]:
+    """Raw plays (duplicates kept) for building a taste profile, newest first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT payload, played_at FROM play_history"
+            " WHERE user_id = ? AND played_at >= ?"
+            " ORDER BY played_at DESC, id DESC LIMIT ?",
+            (user_id, since, limit),
+        ).fetchall()
+    return [(json.loads(row["payload"]), int(row["played_at"])) for row in rows]
+
+
+async def history_plays(
+    user_id: str, since: int, limit: int = 5000
+) -> list[tuple[dict[str, Any], int]]:
+    return await _run(lambda: _history_plays(user_id, since, limit))
+
+
 def _save_queue(user_id: str, song_ids: list[str], current: str | None, position: float) -> None:
     from providers.meta import get_library_song, library_song
 
@@ -713,69 +725,6 @@ def _get_queue(user_id: str) -> dict[str, Any] | None:
 
 async def get_queue(user_id: str) -> dict[str, Any] | None:
     return await _run(lambda: _get_queue(user_id))
-
-
-# --- Last.fm ----------------------------------------------------------------
-
-
-def _lastfm_get(user_id: str) -> dict[str, Any] | None:
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM lastfm_connections WHERE user_id = ?", (user_id,)
-        ).fetchone()
-    return dict(row) if row else None
-
-
-async def lastfm_get(user_id: str) -> dict[str, Any] | None:
-    return await _run(lambda: _lastfm_get(user_id))
-
-
-def _lastfm_save(user_id: str, session_key: str, username: str) -> None:
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO lastfm_connections"
-            " (user_id, session_key, username, scrobbling, connected_at)"
-            " VALUES (?, ?, ?, 1, ?)",
-            (user_id, session_key, username, int(time.time())),
-        )
-        conn.commit()
-
-
-async def lastfm_save(user_id: str, session_key: str, username: str) -> None:
-    await _run(lambda: _lastfm_save(user_id, session_key, username))
-
-
-def _lastfm_toggle(user_id: str, enabled: bool) -> None:
-    with _connect() as conn:
-        conn.execute(
-            "UPDATE lastfm_connections SET scrobbling = ? WHERE user_id = ?",
-            (1 if enabled else 0, user_id),
-        )
-        conn.commit()
-
-
-async def lastfm_toggle(user_id: str, enabled: bool) -> None:
-    await _run(lambda: _lastfm_toggle(user_id, enabled))
-
-
-def _lastfm_delete(user_id: str) -> None:
-    with _connect() as conn:
-        conn.execute("DELETE FROM lastfm_connections WHERE user_id = ?", (user_id,))
-        conn.commit()
-
-
-async def lastfm_delete(user_id: str) -> None:
-    await _run(lambda: _lastfm_delete(user_id))
-
-
-def _lastfm_usernames() -> set[str]:
-    with _connect() as conn:
-        rows = conn.execute("SELECT username FROM lastfm_connections").fetchall()
-    return {row["username"] for row in rows if row["username"]}
-
-
-async def lastfm_usernames() -> set[str]:
-    return await _run(_lastfm_usernames)
 
 
 # --- playback quality -------------------------------------------------------

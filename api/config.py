@@ -54,13 +54,6 @@ class Settings:
     # Local add-ons (or a LAN server) are loopback/private; only enable in dev.
     allow_private_stream_hosts: bool = _env_bool("ALLOW_PRIVATE_STREAM_HOSTS", False)
 
-    lastfm_api_key: str = _env("LASTFM_API_KEY")
-    lastfm_api_secret: str = _env("LASTFM_API_SECRET")
-    lastfm_callback_url: str = _env(
-        "LASTFM_CALLBACK_URL", "http://127.0.0.1:8089/api/v1/lastfm/callback"
-    )
-    lastfm_return_url: str = _env("LASTFM_RETURN_URL", "http://127.0.0.1:5180/profile")
-
     cors_origins: tuple[str, ...] = _csv("CORS_ORIGINS") or ("*",)
     yt_country: str = _env("YT_COUNTRY", "VN")
     yt_format: str = _env("YT_FORMAT", "opus")

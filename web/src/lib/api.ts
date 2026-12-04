@@ -1,4 +1,4 @@
-import { clear as idbClear, createStore, del as idbDel, entries as idbEntries, get as idbGet, set as idbSet } from 'idb-keyval';
+import { clear as idbClear, createStore, entries as idbEntries, get as idbGet, set as idbSet } from 'idb-keyval';
 import { md5 } from './md5';
 import type { Album, AlbumListType, Artist, ArtistInfo, Genre, Lyrics, Playlist, Song } from './types';
 import { APPLE_MUSIC_GENRES } from './genres';
@@ -85,45 +85,6 @@ const memo = new Map<string, CacheEntry>();
 // blow past the ~5 MB localStorage quota. Missing in jsdom/private mode → memory only.
 const store =
 	typeof indexedDB !== 'undefined' ? createStore('music-api-cache-v1', 'entries') : null;
-
-/**
- * Invalidates cached responses matching a predicate or key substring.
- * Removes matching entries from memory and IndexedDB.
- */
-export async function invalidateCache(match?: string | RegExp | ((key: string) => boolean)) {
-	const predicate = !match
-		? () => true
-		: typeof match === 'string'
-			? (k: string) => k.includes(match)
-			: match instanceof RegExp
-				? (k: string) => match.test(k)
-				: match;
-
-	for (const k of memo.keys()) {
-		if (predicate(k)) memo.delete(k);
-	}
-	if (store) {
-		try {
-			const entries = await idbEntries<string, CacheEntry>(store);
-			for (const [k] of entries) {
-				if (predicate(k)) await idbDel(k, store);
-			}
-		} catch {
-			/* storage unavailable */
-		}
-	}
-}
-
-/** Invalidate songs and library lists so freshly scanned/added songs appear. */
-export function invalidateLibraryCaches() {
-	return invalidateCache((k) =>
-		k.includes('|songs:') ||
-		k.includes('|albums:') ||
-		k.includes('|library:artists') ||
-		k.includes('|home:') ||
-		k.includes('|genres')
-	);
-}
 
 function clearCache() {
 	memo.clear();
@@ -426,11 +387,6 @@ export function streamUrl(id: string, bust?: number, timeOffset?: number, format
 	return buildUrl(session, 'stream', params);
 }
 
-export function streamVideoUrl(id: string, height = 1080): string {
-	if (!session) return '';
-	return buildUrl(session, 'streamVideo', { id, h: height });
-}
-
 export function streamHlsUrl(id: string, height = 720): string {
 	if (!session) return '';
 	return buildUrl(session, `mv/hls/${id}/${height}/index.m3u8`);
@@ -578,6 +534,12 @@ export async function getPopularRadios() {
 	return (r.playlists?.playlist ?? []) as Playlist[];
 }
 
+/** Radio mixes for the artists this user plays most (empty before any history). */
+export async function getForYouRadios() {
+	const r = await call('getForYouRadios');
+	return (r.playlists?.playlist ?? []) as Playlist[];
+}
+
 export async function getTodaysHits(count = 20) {
 	const r = await call('getTodaysHits', { count });
 	return (r.todaysHits?.song ?? []) as Song[];
@@ -593,18 +555,8 @@ export async function getRecentlyPlayedSongs(count = 30, offset = 0) {
 	return (r.recentlyPlayedSongs?.song ?? []) as Song[];
 }
 
-export async function getSongsByGenre(genre: string, count = 100, offset = 0) {
-	const r = await call('getSongsByGenre', { genre, count, offset });
-	return (r.songsByGenre?.song ?? []) as Song[];
-}
-
 export async function getGenres(): Promise<Genre[]> {
 	return APPLE_MUSIC_GENRES;
-}
-
-export async function getSubsonicGenres() {
-	const r = await call('getGenres');
-	return ((r.genres?.genre ?? []) as Genre[]).sort((a, b) => (b.songCount ?? 0) - (a.songCount ?? 0));
 }
 
 /** Online catalog the server blends into search results. */
@@ -634,11 +586,6 @@ export async function search(
 		songs: (res.song ?? []) as Song[],
 		playlists: (res.playlist ?? []) as Playlist[]
 	};
-}
-
-/** OpenSubsonic allows an empty search3 query to page through every song. */
-export async function getAllSongs(offset = 0, count = 100) {
-	return (await search('', { artist: 0, album: 0, song: count, playlist: 0 }, offset)).songs;
 }
 
 export async function getStarred() {
@@ -793,47 +740,6 @@ export async function removeLibraryAlbum(id: string, stopWanted = true): Promise
 	return removed;
 }
 
-// ---- Last.fm (Hify extension) -----------------------------------------------
-
-export interface LastfmStatus {
-	/** The server has a Last.fm app registered; without it nobody can link. */
-	available: boolean;
-	linked: boolean;
-	username?: string;
-	/** Plays are sent to Last.fm. */
-	scrobbling: boolean;
-}
-
-export async function getLastfmStatus(): Promise<LastfmStatus> {
-	const r = await call('getLastfmStatus');
-	return r.lastfm as LastfmStatus;
-}
-
-export async function setLastfmScrobbling(enabled: boolean): Promise<LastfmStatus> {
-	const r = await call('setLastfmScrobbling', { enabled });
-	return r.lastfm as LastfmStatus;
-}
-
-/** Starts the Last.fm web-auth flow for this user; returns the page to open. */
-export async function connectLastfm(): Promise<string> {
-	if (!session) throw new SubsonicError(10, 'Not signed in');
-	const root = session.base.replace(/\/subsonic$/, '');
-	const headers: Record<string, string> = {};
-	if (session.apiKey) headers.Authorization = `Bearer ${session.apiKey}`;
-	const res = await fetch(`${root}/api/v1/lastfm/connect`, { headers, cache: 'no-store', credentials: 'include' });
-	if (!res.ok) {
-		const error = await res.json().catch(() => null);
-		throw new Error(
-			typeof error?.detail === 'string'
-				? error.detail
-				: `Couldn’t connect to Last.fm (HTTP ${res.status})`
-		);
-	}
-	const data = (await res.json()) as { url?: string };
-	if (!data.url) throw new Error('Last.fm did not return a sign-in page');
-	return data.url;
-}
-
 /** HIGH is the lossless source's own lossy tier (AAC); LOW streams YouTube via yt-dlp. */
 export type PlaybackQuality = 'HI_RES_LOSSLESS' | 'LOSSLESS' | 'HIGH' | 'LOW';
 
@@ -861,18 +767,24 @@ export async function setPlaybackQuality(value: PlaybackQuality): Promise<Playba
 	return data.quality ?? value;
 }
 
-/** Why an item is recommended, e.g. "Similar to Radiohead". */
+/** Why an item is recommended, e.g. "Because you listened to Radiohead". */
 type Reasoned<T> = T & { reason?: string };
 
-export type LastfmShelf = { key: string; title: string; subtitle?: string } & (
+export type RecommendationShelf = { key: string; title: string; subtitle?: string } & (
 	| { kind: 'artist'; artist: Reasoned<Artist>[] }
 	| { kind: 'album'; album: Reasoned<Album>[] }
 	| { kind: 'song'; song: Reasoned<Song>[] }
 );
 
-export async function getLastfmRecommendations(refresh = false): Promise<LastfmShelf[]> {
-	const r = await call('getLastfmRecommendations', refresh ? { refresh } : {});
-	return (r.lastfmRecommendations?.shelf ?? []) as LastfmShelf[];
+export async function getRecommendations(refresh = false): Promise<RecommendationShelf[]> {
+	const r = await call('getRecommendations', refresh ? { refresh } : {});
+	return (r.recommendations?.shelf ?? []) as RecommendationShelf[];
+}
+
+/** This week's mixtape (seeds reshuffle every ISO week). */
+export async function getDiscoverWeekly(): Promise<Song[]> {
+	const r = await call('getDiscoverWeekly');
+	return (r.discoverWeekly?.song ?? []) as Song[];
 }
 
 // ---- Playback ---------------------------------------------------------------
@@ -887,9 +799,9 @@ function isRemoteTrack(id: string | undefined): boolean {
 	return !!id && (id.startsWith('yt-') || id.startsWith('ytv-') || id.startsWith('st-') || id.startsWith('kr-'));
 }
 
-export async function scrobble(id: string, submission: boolean, coverArt?: string) {
+export async function scrobble(id: string, coverArt?: string) {
 	try {
-		await call('scrobble', { id, submission, time: Date.now(), ...(coverArt ? { coverArt } : {}) });
+		await call('scrobble', { id, submission: true, time: Date.now(), ...(coverArt ? { coverArt } : {}) });
 	} catch {
 		/* scrobbling is best-effort */
 	}

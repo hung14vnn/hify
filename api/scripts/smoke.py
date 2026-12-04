@@ -20,7 +20,7 @@ def main() -> int:
             return 1
         token = login.json()["token"]
         params = {"apiKey": token, "v": "1.16.1", "c": "smoke", "f": "json"}
-        for path in ("ping", "getUser", "getStarred2", "getPlaylists", "getLastfmStatus"):
+        for path in ("ping", "getUser", "getStarred2", "getPlaylists", "getRecommendations"):
             response = client.get(f"/rest/{path}", params=params)
             print(path, response.status_code, response.text[:220])
         search = client.get(

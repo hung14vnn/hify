@@ -1,15 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
-  import {
-    connectLastfm,
-    getLastfmStatus,
-    getServerInfo,
-    getSession,
-    invalidateCache,
-    setLastfmScrobbling,
-    type LastfmStatus,
-    type ServerInfo,
-  } from "../api";
+  import { getServerInfo, getSession, type ServerInfo } from "../api";
   import { build, buildLabel } from "../build";
   import Avatar from "../components/Avatar.svelte";
   import Icon from "../components/Icon.svelte";
@@ -60,73 +50,6 @@
     else {
       audioSettings.setAutoMix(false);
       audioSettings.setCrossfade(mode === "Crossfade");
-    }
-  }
-
-  let lastfm = $state<LastfmStatus | null>(null);
-  let lastfmError = $state("");
-  let lastfmBusy = $state(false);
-  let disposed = false;
-  onDestroy(() => { disposed = true; });
-
-  getLastfmStatus()
-    .then((s) => (lastfm = s))
-    .catch(() => (lastfmError = "Couldn’t check Last.fm"));
-
-  async function toggleScrobbling() {
-    if (!lastfm) return;
-    lastfmBusy = true;
-    try {
-      lastfm = await setLastfmScrobbling(!lastfm.scrobbling);
-    } catch {
-      ui.showToast("Couldn’t change scrobbling");
-    } finally {
-      lastfmBusy = false;
-    }
-  }
-
-  async function connectAccount() {
-    if (lastfmBusy) return;
-    // Open during the click gesture so browsers don't block it after the API call.
-    const popup = window.open("about:blank", "_blank");
-    if (!popup) {
-      ui.showToast("Allow pop-ups for this site, then try connecting Last.fm again.");
-      return;
-    }
-    popup.opener = null;
-    lastfmBusy = true;
-    let opened = false;
-    try {
-      const url = await connectLastfm();
-      if (disposed) {
-        popup.close();
-        return;
-      }
-      if (popup.closed) return;
-      popup.location.replace(url);
-      opened = true;
-      const deadline = Date.now() + 600_000;
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 3000));
-        if (disposed) return;
-        const status = await getLastfmStatus();
-        if (disposed) return;
-        lastfm = status;
-        if (lastfm.linked) {
-          // Home's "For You" shelves were cached empty while unlinked.
-          void invalidateCache("|home:lastfm");
-          break;
-        }
-        if (popup.closed) break;
-      }
-      if (!lastfm?.linked && !popup.closed) {
-        ui.showToast("Last.fm connection timed out. Please try again.");
-      }
-    } catch (err) {
-      if (!opened) popup.close();
-      if (!disposed) ui.showToast(err instanceof Error ? err.message : "Couldn’t open Last.fm");
-    } finally {
-      lastfmBusy = false;
     }
   }
 
@@ -705,74 +628,6 @@
     </div>
   </div>
 
-  <h3 class="group-title">Last.fm</h3>
-  <div class="group">
-    {#if !lastfm}
-      <div class="row">
-        <span class="icon-box lastfm">fm</span>
-        <div class="text">
-          <span class="label">Last.fm</span>
-          <span class="detail">
-            {#if lastfmError}<span class="err">{lastfmError}</span
-              >{:else}Checking…{/if}
-          </span>
-        </div>
-      </div>
-    {:else if lastfm.linked}
-      <div class="row">
-        <span class="icon-box lastfm">fm</span>
-        <div class="text">
-          <span class="label">Connected as {lastfm.username}</span>
-          <span class="detail"
-            >Recommendations on Home are based on your Last.fm listening.</span
-          >
-        </div>
-      </div>
-      <div class="row" style="border-top: 0.5px solid var(--hairline);">
-        <span class="icon-box" style="background: var(--accent);"
-          ><Icon name="radio" size={18} /></span
-        >
-        <div class="text">
-          <span class="label">Scrobble Plays</span>
-          <span class="detail">
-            {lastfm.scrobbling
-              ? "Songs you play here are added to Last.fm."
-              : "Off — plays here aren’t added to Last.fm."}
-          </span>
-        </div>
-        <button
-          class="btn small"
-          class:secondary={lastfm.scrobbling}
-          class:accent={!lastfm.scrobbling}
-          disabled={lastfmBusy}
-          onclick={toggleScrobbling}
-        >
-          {lastfm.scrobbling ? "Turn Off" : "Turn On"}
-        </button>
-      </div>
-    {:else}
-      <div class="warning" role="alert">
-        <span class="warning-mark" aria-hidden="true">!</span>
-        <div class="text">
-          <span class="label">Last.fm isn’t connected</span>
-          <span class="detail">
-            {#if lastfm.available}
-              Connect your own Last.fm account to scrobble what you play here.
-            {:else}
-              Last.fm hasn’t been set up on this server yet. Ask your
-              administrator to add a Last.fm API key.
-            {/if}
-          </span>
-        </div>
-        {#if lastfm.available}
-          <button class="btn small accent" disabled={lastfmBusy} onclick={connectAccount}>
-            {lastfmBusy ? "Waiting…" : "Connect"}
-          </button>
-        {/if}
-      </div>
-    {/if}
-  </div>
-
   <h3 class="group-title">Server</h3>
   <div class="group">
     <div class="row">
@@ -1254,32 +1109,6 @@
       flex: 1;
     }
   }
-  .icon-box.lastfm {
-    background: #d51007;
-    font-size: 13px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-  .warning {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px 14px;
-    background: color-mix(in srgb, #ff9500 14%, transparent);
-  }
-  .warning-mark {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-    background: #ff9500;
-    color: #fff;
-    font-weight: 800;
-    font-size: 17px;
-  }
-
   .text {
     flex: 1;
     min-width: 0;
@@ -1294,9 +1123,6 @@
   .detail {
     font-size: 13px;
     color: var(--text-2);
-  }
-  .err {
-    color: #ff3b30;
   }
   .btn.small {
     min-width: 0;

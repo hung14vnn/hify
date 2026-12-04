@@ -1,17 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import secrets
 from contextlib import asynccontextmanager
-from html import escape
-from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 import auth
@@ -20,7 +16,6 @@ from auto_mix import AutoMix
 from config import BASE_DIR, settings
 from errors import SubsonicError
 from karaoke import KaraokeService
-from lastfm import LastfmService
 from providers.flac_bridge import FlacBridge
 from providers.flac_cache import FlacCache
 from providers.flac_warmer import FlacWarmer
@@ -75,14 +70,12 @@ async def lifespan(app: FastAPI):
         "video": video,
         "karaoke": karaoke,
         "auto_mix": auto_mix,
-        "lastfm": LastfmService(http),
     }
     logger.info(
-        "ready: db=%s netflix_db=%s flac_addons=%d lastfm=%s proxy=%s",
+        "ready: db=%s netflix_db=%s flac_addons=%d proxy=%s",
         settings.music_db_path,
         settings.netflix_db_path,
         len(settings.eclipse_addons),
-        "on" if settings.lastfm_api_key else "off",
         "on" if settings.outbound_proxy else "off",
     )
     try:
@@ -125,7 +118,6 @@ async def health() -> dict[str, object]:
     return {
         "status": "ok",
         "flac": bool(settings.eclipse_addons),
-        "lastfm": bool(settings.lastfm_api_key and settings.lastfm_api_secret),
     }
 
 
@@ -155,79 +147,6 @@ async def logout(request: Request) -> JSONResponse:
     if token:
         await db.delete_session(auth.hash_token(token))
     return JSONResponse({"status": "ok"})
-
-
-# --- Last.fm ----------------------------------------------------------------
-
-
-@app.get("/api/v1/lastfm/status")
-async def lastfm_status(request: Request, user=Depends(auth.current_user_http)) -> JSONResponse:
-    return JSONResponse(await request.app.state.services["lastfm"].status(user["user_id"]))
-
-
-@app.get("/api/v1/lastfm/connect")
-async def lastfm_connect(request: Request, user=Depends(auth.current_user_http)) -> JSONResponse:
-    service: LastfmService = request.app.state.services["lastfm"]
-    if not service.available:
-        raise HTTPException(status_code=503, detail="Last.fm API key is not configured")
-    url, state = await service.connect_url(user["user_id"])
-    response = JSONResponse({"url": url}, headers={"Cache-Control": "no-store"})
-    callback = urlsplit(settings.lastfm_callback_url)
-    response.set_cookie(
-        "lastfm_state", state, max_age=600, httponly=True, samesite="lax",
-        secure=callback.scheme == "https", path=callback.path,
-    )
-    return response
-
-
-@app.get("/api/v1/lastfm/callback")
-async def lastfm_callback(request: Request, token: str = "", state: str = "") -> HTMLResponse:
-    service: LastfmService = request.app.state.services["lastfm"]
-    browser_state = request.cookies.get("lastfm_state", "")
-    valid_state = bool(state and browser_state) and secrets.compare_digest(
-        state.encode(), browser_state.encode(),
-    )
-    user_id = await service.finish(token, state) if token and valid_state else None
-    ok = user_id is not None
-    return_url = settings.lastfm_return_url
-    title = "Last.fm connected" if ok else "Last.fm connection failed"
-    message = (
-        "Your Last.fm account is linked. You can return to the player."
-        if ok
-        else "The link could not be completed. Start again from the player."
-    )
-    redirect = ""
-    if ok:
-        target = json.dumps(return_url).replace("<", "\\u003c")
-        redirect = f"<script>setTimeout(function(){{location.href={target}}},1200)</script>"
-    html = f"""<!doctype html><meta charset="utf-8"><title>{title}</title>
-<body style="font-family:system-ui;background:#111;color:#eee;display:grid;place-items:center;height:100vh;margin:0">
-<div style="text-align:center;max-width:420px">
-<h1 style="font-size:20px">{title}</h1><p style="color:#aaa">{message}</p>
-<p><a style="color:#fb5c74" href="{escape(return_url, quote=True)}">Back to the player</a></p>
-</div>
-{redirect}
-</body>"""
-    response = HTMLResponse(
-        html, status_code=200 if ok else 400,
-        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
-    )
-    if valid_state:
-        response.delete_cookie("lastfm_state", path=urlsplit(settings.lastfm_callback_url).path)
-    return response
-
-
-@app.post("/api/v1/lastfm/disconnect")
-async def lastfm_disconnect(request: Request, user=Depends(auth.current_user_http)) -> JSONResponse:
-    service: LastfmService = request.app.state.services["lastfm"]
-    return JSONResponse(await service.disconnect(user["user_id"]))
-
-
-@app.post("/api/v1/lastfm/scrobbling")
-async def lastfm_scrobbling(request: Request, user=Depends(auth.current_user_http)) -> JSONResponse:
-    enabled = str(request.query_params.get("enabled", "true")).lower() in {"1", "true", "yes"}
-    service: LastfmService = request.app.state.services["lastfm"]
-    return JSONResponse(await service.set_scrobbling(user["user_id"], enabled))
 
 
 # --- playback quality -------------------------------------------------------

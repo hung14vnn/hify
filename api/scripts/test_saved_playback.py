@@ -139,7 +139,6 @@ class SavedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await db.get_queue("owner"))["entry"], [expected])
         playlist_id = await db.create_playlist(self.owner, "Playlist", [song_id])
         self.assertEqual((await db.playlist(playlist_id, "owner"))["entry"], [expected])
-        self.app.state.services["lastfm"] = AsyncMock()
         await subsonic.scrobble(self.request("submission=true&id=" + song_id), self.owner)
         self.assertEqual(self.spotify.get_track.await_count, 0)
         with closing(sqlite3.connect(self.path)) as conn:
@@ -264,8 +263,7 @@ class SavedPlaybackTests(unittest.IsolatedAsyncioTestCase):
             self.spotify.get_track.assert_awaited_with(song["id"][3:])
         self.assertEqual(self.spotify.get_track.await_count, 3)
 
-    async def test_stream_joins_cold_now_playing_lookup_and_survives_its_cancellation(self):
-        self.app.state.services["lastfm"] = AsyncMock()
+    async def test_stream_joins_cold_scrobble_lookup_and_survives_its_cancellation(self):
         entered, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         song_id = self.song["id"]
 
@@ -283,7 +281,9 @@ class SavedPlaybackTests(unittest.IsolatedAsyncioTestCase):
 
         self.spotify.get_track.side_effect = get_track
         self.service.song_meta = song_meta
-        scrobble = asyncio.create_task(subsonic.scrobble(self.request("id=" + song_id), self.owner))
+        scrobble = asyncio.create_task(
+            subsonic.scrobble(self.request("submission=true&id=" + song_id), self.owner)
+        )
         await asyncio.wait_for(entered.wait(), 5)
         play = asyncio.create_task(self.first_audio())
         await asyncio.wait_for(joined.wait(), 5)

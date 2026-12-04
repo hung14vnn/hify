@@ -1213,7 +1213,6 @@ class Player {
 			// YouTube track takes seconds to arrive, and Android/iOS refuse to start audio
 			// from a background page that has been silent that long. `canplay` still retries.
 			this.play();
-			if (!song.karaokeOf) scrobble(song.id, false, song.coverArt);
 		}
 		this.persist();
 		this.prepareNext();
@@ -1852,11 +1851,11 @@ class Player {
 		if (!document.hidden) this.currentTime = this.time;
 		const song = this.current;
 		const dur = this.duration || song?.duration || 0;
-		// Last.fm rule: scrobble after half the track or 4 minutes, whichever first.
+		// Count a play after half the track or 4 minutes, whichever comes first.
 		if (song && !this.scrobbled && dur > 30 && (this.time >= dur / 2 || this.time >= 240)) {
 			this.scrobbled = true;
 			// Singing along isn't listening to the song: karaoke versions aren't scrobbled.
-			if (!song.karaokeOf) scrobble(song.id, true, song.coverArt);
+			if (!song.karaokeOf) scrobble(song.id, song.coverArt);
 		}
 		if (a.currentTime !== this.lastProgressTime) {
 			this.lastProgressTime = a.currentTime;

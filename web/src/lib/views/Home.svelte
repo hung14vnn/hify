@@ -5,12 +5,13 @@
 		APPLE_MUSIC_GENRES,
 		cachedNow,
 		getAlbumList,
-		getLastfmRecommendations,
+		getDiscoverWeekly,
+		getForYouRadios,
 		getPlaylists,
 		getPopularRadios,
 		getRandomSongs,
 		getRecentlyPlayedSongs,
-		getSmartDiscover,
+		getRecommendations,
 		getStarred,
 		getTodaysHits,
 		getTrendingSongs,
@@ -21,6 +22,7 @@
 	} from "../api";
 	import AlbumCard from "../components/AlbumCard.svelte";
 	import ArtistCard from "../components/ArtistCard.svelte";
+	import Card from "../components/Card.svelte";
 	import ErrorState from "../components/ErrorState.svelte";
 	import Icon from "../components/Icon.svelte";
 	import ProfileButton from "../components/ProfileButton.svelte";
@@ -33,7 +35,7 @@
 	import { getPlayer } from "../player.svelte";
 	import { href } from "../router.svelte";
 	import type { Album, Artist, Genre, Playlist, Song } from "../types";
-	import type { LastfmShelf, Maybe } from "../api";
+	import type { Maybe, RecommendationShelf } from "../api";
 
 	const player = getPlayer();
 
@@ -151,14 +153,24 @@
 			refresh: (list) => (radios = list),
 		})),
 	);
+	let mixes = $state(
+		optional(cachedNow("home:mixes:v1", () => getForYouRadios(), {
+			fresh: 60 * 60_000,
+			refresh: (list) => (mixes = list),
+		})),
+	);
+	let weekly = $state(
+		optional(cachedNow("home:discover-weekly:v1", () => getDiscoverWeekly(), {
+			fresh: 60 * 60_000,
+			refresh: (list) => (weekly = list),
+		})),
+	);
 
-	// Personal picks from the user's Last.fm history (empty when not linked). A cold
-	// build takes the server a while, so the last copy paints first and swaps when ready.
-	let forYou = $state<Maybe<LastfmShelf[]>>(
+	// Personal picks built from the user's own play history and likes. A cold build
+	// takes the server a while, so the last copy paints first and swaps when ready.
+	let forYou = $state<Maybe<RecommendationShelf[]>>(
 		optional(
-			// "home:lastfm:v2": copies cached as "home:lastfm" are the empty answers of the
-			// old server stub, and would stay "fresh" for half an hour.
-			cachedNow("home:lastfm:v2", () => getLastfmRecommendations(), {
+			cachedNow("home:for-you:v1", () => getRecommendations(), {
 				fresh: 30 * 60_000,
 				refresh: (list) => (forYou = list),
 			}),
@@ -167,8 +179,8 @@
 
 	// ---- section plan ------------------------------------------------------------
 	// Every source resolves on its own; the page is laid out from whatever has arrived,
-	// so a missing shelf (Last.fm not linked, an empty chart) never leaves two of the
-	// same layout back to back.
+	// so a missing shelf (no listening history yet, an empty chart) never leaves two of
+	// the same layout back to back.
 	type Reasoned<T> = T & { reason?: string };
 	type Section = { key: string; title: string; subtitle?: string } & (
 		| { kind: "list"; songs: Song[]; seeAll?: string }
@@ -176,6 +188,7 @@
 		| { kind: "artists"; artists: Reasoned<Artist>[]; seeAll?: string }
 		| { kind: "albums"; albums: Reasoned<Album>[]; seeAll?: string }
 		| { kind: "playlists"; playlists: Playlist[]; seeAll?: string }
+		| { kind: "weekly"; songs: Song[] }
 		| { kind: "genres"; genres: Genre[]; seeAll?: string }
 	);
 
@@ -191,8 +204,9 @@
 		popularPlaylists?: Playlist[];
 		radios?: Playlist[];
 		spotlight?: Playlist[];
-		forYou?: LastfmShelf[];
-		similar?: { seedTitle: string; songs: Song[] };
+		mixes?: Playlist[];
+		weekly?: Song[];
+		forYou?: RecommendationShelf[];
 	}>({});
 
 	/** Mirror a cached-or-pending source into `ready` (latest assignment wins). */
@@ -223,45 +237,9 @@
 	follow("popularPlaylists", () => popularPlaylists);
 	follow("radios", () => radios);
 	follow("spotlight", () => spotlight);
+	follow("mixes", () => mixes);
+	follow("weekly", () => weekly);
 	follow("forYou", () => forYou);
-
-	// Seed a personalized "Because You Listened to..." mix from recent plays when Last.fm
-	// recommendations aren't available.
-	let lastSimilarKey = "";
-	$effect(() => {
-		const recents = ready.recent;
-		if (!recents?.length) return;
-		const seeds: { artist: string; title: string }[] = [];
-		const seen = new Set<string>();
-		for (const song of recents) {
-			if (!song.title) continue;
-			const key = `${song.artist ?? ""}\0${song.title}`.toLowerCase();
-			if (seen.has(key)) continue;
-			seen.add(key);
-			seeds.push({ artist: song.artist || "", title: song.title });
-			if (seeds.length >= 3) break;
-		}
-		if (!seeds.length) return;
-		const cacheKey = `home:similar:${seeds.map((s) => `${s.artist}:${s.title}`).join("|")}`;
-		if (cacheKey === lastSimilarKey) return;
-		lastSimilarKey = cacheKey;
-		const seedTitle = recents[0].title;
-		const res = optional(
-			cachedNow(cacheKey, () => getSmartDiscover(seeds, 12), {
-				fresh: 30 * 60_000,
-				refresh: (songs) => {
-					if (songs.length) ready.similar = { seedTitle, songs };
-				},
-			}),
-		);
-		if (res instanceof Promise) {
-			void res.then((songs) => {
-				if (lastSimilarKey === cacheKey && songs.length) ready.similar = { seedTitle, songs };
-			});
-		} else if (res.length) {
-			ready.similar = { seedTitle, songs: res };
-		}
-	});
 
 	const firstData = untrack(() => data);
 	let shelves = $state<Shelves | null>(firstData instanceof Promise ? null : firstData);
@@ -281,29 +259,7 @@
 		} else shelves = source;
 	});
 
-	/** Track lists vs. card shelves: the two layouts that shouldn't repeat. */
-	const isList = (s: Section) => s.kind === "list";
-
-	/**
-	 * Highest priority first, avoiding consecutive track lists and preferring a different
-	 * section kind from the previous one so the page stays visually varied.
-	 */
-	function interleave(sections: Section[]): Section[] {
-		const rest = sections.filter(Boolean);
-		const out: Section[] = [];
-		while (rest.length) {
-			const last = out.at(-1);
-			let i = last
-				? rest.findIndex((s) => isList(s) !== isList(last) && s.kind !== last.kind)
-				: 0;
-			if (i < 0 && last) i = rest.findIndex((s) => isList(s) !== isList(last));
-			if (i < 0) i = 0;
-			out.push(...rest.splice(i, 1));
-		}
-		return out;
-	}
-
-	function forYouSection(kind: LastfmShelf["kind"]): Section | null {
+	function forYouSection(kind: RecommendationShelf["kind"]): Section | null {
 		const shelf = ready.forYou?.find((s) => s.kind === kind);
 		if (!shelf) return null;
 		const base = { key: shelf.key, title: shelf.title, subtitle: shelf.subtitle };
@@ -326,21 +282,34 @@
 		// Only show local-library shelves (newest/frequent/random) when they actually
 		// differ from starred albums (on hify without a local library they mirror starred).
 		const hasDistinctLibrary = !!d?.newest.length && !sameAlbumSet(d.newest, ready.starred);
-		const lastfmSongs = forYouSection("song");
-		const lastfmArtists = forYouSection("artist");
-		const lastfmAlbums = forYouSection("album");
-		const similarSection =
-			!lastfmSongs && ready.similar?.songs.length
-				? list(
-						"similar-recent",
-						`Because You Listened to ${ready.similar.seedTitle}`,
-						ready.similar.songs,
-						"Recommended from your recent plays",
-					)
-				: null;
+		const forYouSongs = forYouSection("song");
+		const forYouArtists = forYouSection("artist");
+		const forYouAlbums = forYouSection("album");
+		// Fixed, Spotify-like order: a track row, then cards, alternating so the page
+		// reads as a varied feed instead of one long list.
 		const candidates: (Section | null)[] = [
 			ready.recent?.length ? { key: "recent", title: "Recently Played", kind: "recent", songs: ready.recent } : null,
-			lastfmSongs ?? similarSection,
+			ready.mixes?.length
+				? {
+						key: "mixes",
+						title: "Your Mixes",
+						subtitle: "Radios from the artists you play most",
+						kind: "playlists",
+						playlists: ready.mixes,
+					}
+				: null,
+			forYouSongs,
+			ready.weekly?.length ? { key: "today", title: "Today", kind: "weekly", songs: ready.weekly } : null,
+			forYouArtists ??
+				(ready.starredAll?.artists.length
+					? {
+							key: "starred-artists",
+							title: "Favorite Artists",
+							kind: "artists",
+							artists: ready.starredAll.artists.slice(0, 15),
+							seeAll: "#/artists",
+						}
+					: null),
 			ready.spotlight?.length
 				? {
 						key: "spotlight",
@@ -351,21 +320,10 @@
 						seeAll: href.genre(spotlightGenre),
 					}
 				: null,
-			list("hits", "Today's Hits", ready.hits),
-			lastfmArtists ??
-				(ready.starredAll?.artists.length
-					? {
-							key: "starred-artists",
-							title: "Favorite Artists",
-							kind: "artists",
-							artists: ready.starredAll.artists.slice(0, 15),
-							seeAll: "#/artists",
-						}
-					: null),
 			list("trending", "Trending Songs", ready.trending),
 			{ key: "genres", title: "Browse by Genre", kind: "genres", genres: homeGenres, seeAll: "#/browse" },
-			list("picks", "Top Picks for You", ready.picks),
-			lastfmAlbums,
+			list("hits", "Today's Hits", ready.hits),
+			forYouAlbums,
 			ready.myPlaylists?.length
 				? {
 						key: "my-playlists",
@@ -375,6 +333,7 @@
 						seeAll: "#/playlists",
 					}
 				: null,
+			list("picks", "Top Picks for You", ready.picks),
 			list("starred-songs", "Favorite Songs", ready.starredAll?.songs.slice(0, 12), undefined, "#/songs"),
 			albums("starred", "Favorite Albums", ready.starred, "#/albums"),
 			...(hasDistinctLibrary
@@ -384,9 +343,6 @@
 						albums("random", "Rediscover", d!.random, "#/albums"),
 					]
 				: []),
-			ready.popularPlaylists?.length
-				? { key: "playlists", title: "Popular Playlists", kind: "playlists", playlists: ready.popularPlaylists }
-				: null,
 			ready.radios?.length
 				? {
 						key: "radios",
@@ -396,9 +352,12 @@
 						playlists: ready.radios,
 					}
 				: null,
+			ready.popularPlaylists?.length
+				? { key: "playlists", title: "Popular Playlists", kind: "playlists", playlists: ready.popularPlaylists }
+				: null,
 			albums("new-releases", "New Releases", ready.newReleases),
 		];
-		return interleave(candidates.filter((s): s is Section => !!s));
+		return candidates.filter((s): s is Section => !!s);
 	}
 
 	function mobilePages(list: Song[]): Song[][] {
@@ -474,6 +433,16 @@
 					<AlbumCard {album} />
 				{/if}
 			{/each}
+		</Shelf>
+	{:else if s.kind === "weekly"}
+		<Shelf title={s.title} size="sm">
+			<Card
+				title="Discover Weekly"
+				subtitle="Your weekly mixtape"
+				icon="radio"
+				onclick={() => player.playList(s.songs)}
+				onplay={() => player.playList(s.songs)}
+			/>
 		</Shelf>
 	{:else if s.kind === "genres"}
 		<Shelf title={s.title} subtitle={s.subtitle} seeAll={s.seeAll} size="sm">

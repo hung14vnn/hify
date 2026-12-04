@@ -5,7 +5,7 @@
 ```
 api/   FastAPI: Subsonic-compatible /rest, auth, SQLite, providers
 web/   SvelteKit player (copied from the hify player, slimmed)
-data/  music.db (sessions, likes, playlists, history, Last.fm links)
+data/  music.db (sessions, likes, playlists, history)
 ```
 
 ## Run
@@ -37,10 +37,6 @@ Copy `.env.example` to `.env` in the repo root.
 - `ECLIPSE_ADDON_URLS` — comma-separated personal Eclipse Music add-on URLs
   (with or without `/manifest.json`). Several are tried in order; only direct FLAC
   URLs are used (HLS/DASH is rejected because the player is a plain `<audio>`).
-- `LASTFM_API_KEY` / `LASTFM_API_SECRET` — Last.fm application credentials from
-  <https://www.last.fm/api/account/create>. The callback URL registered there must
-  match `LASTFM_CALLBACK_URL` (default `http://127.0.0.1:8089/api/v1/lastfm/callback`).
-  Each user links their own account from Profile → Last.fm → Connect.
 - `OUTBOUND_PROXY` — optional HTTP CONNECT proxy for YouTube. On a datacenter IP the
   API can point this at a proxy running inside a VPN namespace so yt-dlp and the
   audio proxy both leave from the VPN address.
@@ -80,9 +76,12 @@ missing history/starred rows without touching new plays or stars.
 `getPlaylists`, `getPlaylist`, `createPlaylist`, `updatePlaylist`,
 `deletePlaylist`, `getPlayQueue`, `savePlayQueue`, `getRecentlyPlayedSongs`,
 `getTodaysHits`, `getTrendingSongs`, `getRandomSongs`, `getLyrics`, `scrobble`,
-`getLastfmStatus`, `setLastfmScrobbling`, `getAlbumList2`, `getScanStatus`.
+`getRecommendations`, `getForYouRadios`, `getAlbumList2`, `getScanStatus`.
 
-Custom: `/api/v1/auth/{login,me,logout}`, `/api/v1/lastfm/{status,connect,callback,disconnect,scrobbling}`.
+Recommendation shelves (Made for You, artists and albums) are built from the
+user's own play history and likes; no external taste service is used.
+
+Custom: `/api/v1/auth/{login,me,logout}`.
 
 ## Diagnostics
 
