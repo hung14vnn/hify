@@ -6,6 +6,7 @@ import logging
 import random
 import re
 import time
+from html import unescape
 from typing import Any
 
 import httpx
@@ -459,6 +460,25 @@ async def _discovery_playlist(spotify: SpotApiClient, playlist_id: str) -> dict[
         return playlist
 
 
+_TAG_RE = re.compile(r"<[^>]*>")
+
+
+def _tag_space(match: re.Match[str]) -> str:
+    """Keep words apart across line/paragraph breaks; other tags vanish in place."""
+    tag = match.group(0).lower()
+    return " " if tag.startswith("<br") or tag.startswith("</p") or tag.startswith("</div") else ""
+
+
+def _plain_text(value: Any) -> str:
+    """Spotify descriptions are HTML (links, <br>); cards and headers show plain text."""
+    text = str(value or "")
+    if "<" in text:
+        text = _TAG_RE.sub(_tag_space, text)
+    if "&" in text:
+        text = unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _spotify_search_playlist_json(item: dict[str, Any]) -> dict[str, Any]:
     images = item.get("images") or []
     return {
@@ -466,7 +486,7 @@ def _spotify_search_playlist_json(item: dict[str, Any]) -> dict[str, Any]:
         "name": item.get("name") or "Spotify Playlist",
         "owner": item.get("owner") or "Spotify",
         "public": True,
-        "comment": item.get("description") or "",
+        "comment": _plain_text(item.get("description")),
         "songCount": 0,
         "duration": 0,
         "coverArt": images[0].get("url") if images else None,
@@ -481,7 +501,7 @@ def _spotify_playlist_json(playlist: dict[str, Any], *, with_songs: bool = False
         "name": playlist.get("name") or "Spotify Playlist",
         "owner": "Spotify",
         "public": True,
-        "comment": playlist.get("description") or "",
+        "comment": _plain_text(playlist.get("description")),
         "songCount": len(tracks),
         "duration": sum(round((track.get("duration_ms") or 0) / 1000) for track in tracks),
         "coverArt": images[0].get("url") if images else None,

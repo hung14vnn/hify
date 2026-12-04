@@ -120,6 +120,21 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(SubsonicError, "Spotify playlist is unavailable"):
             await subsonic.get_playlist(self.request(f"id=spotify-playlist-{subsonic._TODAYS_TOP_HITS}"), self.user)
 
+    def test_spotify_description_is_plain_text(self):
+        item = {
+            "id": "a" * 22,
+            "name": "Pop",
+            "description": 'Feel Good Pop. Also try <a href="spotify:playlist:x">pop</a>, '
+            '<a href="spotify:playlist:y">children\'s</a>',
+            "images": [],
+        }
+        self.assertEqual(
+            subsonic._spotify_search_playlist_json(item)["comment"],
+            "Feel Good Pop. Also try pop, children's",
+        )
+        playlist = {"id": "b" * 22, "name": "Mix", "description": "A &amp; B<br>next", "images": []}
+        self.assertEqual(subsonic._spotify_playlist_json(playlist)["comment"], "A & B next")
+
     async def test_playlist_summary_does_not_convert_songs(self):
         playlist = await self.playlist(subsonic._TODAYS_TOP_HITS)
         with patch.object(subsonic, "song_from_spotify") as convert:

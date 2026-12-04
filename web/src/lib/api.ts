@@ -78,7 +78,7 @@ export function clearSession() {
 
 const CACHE_PREFIX = 'music.cache:';
 // Bump when cached API shapes/content change so old empty or stale entries are ignored.
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 type CacheEntry = { at: number; data: unknown };
 const memo = new Map<string, CacheEntry>();
 // IndexedDB rather than localStorage: async, and big libraries (getArtists, getStarred2)
