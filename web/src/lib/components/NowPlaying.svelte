@@ -1708,6 +1708,13 @@
 											{mix.autoMix ? "Mixing" : "Fading"}
 										</span>
 									</span>
+								{:else if videoMode}
+									<span
+										class="quality-badge mv-quality"
+										title="Music video · {mvQuality}p"
+									>
+										<span class="badge-text">{mvQuality}p</span>
+									</span>
 								{:else if qualityBadgeLabel}
 									<button
 										class="quality-badge"
@@ -2375,6 +2382,13 @@
 	}
 	.quality-badge:active {
 		opacity: 0.6;
+	}
+	.mv-quality {
+		cursor: default;
+	}
+	.mv-quality:hover,
+	.mv-quality:active {
+		opacity: 1;
 	}
 	.badge-text {
 		white-space: nowrap;
