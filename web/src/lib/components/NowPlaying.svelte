@@ -92,7 +92,7 @@
 		mvResume = player.currentTime;
 		mvPreparing = true;
 		clearTimeout(mvPrepTimer);
-		mvPrepTimer = setTimeout(() => (mvPreparing = false), 20_000);
+		mvPrepTimer = setTimeout(() => (mvPreparing = false), 60_000);
 		mvPrePlay = true;
 		void tick().then(() => {
 			if (!mvVideoEl) return;
@@ -217,7 +217,11 @@
 	}
 	$effect(() => {
 		if (!mvSrc || !mvVideoEl) return;
-		const cleanup = attachHls(mvVideoEl, mvSrc);
+		const cleanup = attachHls(mvVideoEl, mvSrc, {
+			onFatal: () => {
+				if (!videoMode) cancelMvPrep();
+			},
+		});
 		return () => cleanup();
 	});
 	let scrub = $state<number | null>(null);
@@ -1412,6 +1416,7 @@
 							onloadedmetadata={() => (mvDur = mvVideoEl?.duration ?? 0)}
 							ondurationchange={() => (mvDur = mvVideoEl?.duration ?? 0)}
 							onvolumechange={() => { if (!mvPrePlay && mvVideoEl) { mvVolume = mvVideoEl.volume; mvMuted = mvVideoEl.muted; } }}
+							onloadeddata={onMvCanPlay}
 							oncanplay={onMvCanPlay}></video>
 						{#if videoMode}
 							{#if !mvPlaying}
