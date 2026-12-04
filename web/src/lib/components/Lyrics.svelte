@@ -6,12 +6,15 @@
 	import WordSyncedLyrics from "./WordSyncedLyrics.svelte";
 
 	const player = getPlayer();
+	let { onavailability = () => {} }: { onavailability?: (has: boolean) => void } = $props();
 	let lyrics = $state<Lyrics | null>(null);
 	let loading = $state(false);
 	let container: HTMLDivElement | undefined = $state();
 	let userScrolledAt = 0;
 	/** null = still trying am-lyrics, true = showing it, false = use the server's lyrics. */
 	let wordSynced = $state<boolean | null>(null);
+	/** True while actual lyric content is on screen (drives the player's auto-hide). */
+	let available = $state(false);
 	// While a karaoke version plays, the lyrics are still the original's (and don't
 	// reload when it swaps in).
 	const song = $derived(player.lyricsSong);
@@ -21,6 +24,11 @@
 		void song?.id;
 		lyrics = null;
 		wordSynced = null;
+		available = false;
+	});
+
+	$effect(() => {
+		onavailability(available);
 	});
 
 	// Only ask the server once am-lyrics has reported it has nothing for this track.
@@ -31,6 +39,7 @@
 		getLyrics(song).then((l) => {
 			if (cancelled) return;
 			lyrics = l;
+			available = !!l?.lines.length;
 			loading = false;
 		});
 		return () => (cancelled = true);
@@ -77,6 +86,7 @@
 					isrc={song.isrc?.[0] ?? ""}
 					onseek={(s) => player.seek(s)}
 					onunavailable={() => (wordSynced = false)}
+					onavailable={() => (available = true)}
 					maxFps={15}
 				/>
 			</div>
@@ -200,16 +210,16 @@
 	}
 	@media (max-width: 899px) {
 		.status {
-			font-size: 16px;
+			font-size: 18px;
 			font-weight: 500;
 		}
 		.line {
-			font-size: 24px;
+			font-size: 26px;
 			font-weight: 600;
 			padding: 8px 10px;
 		}
 		.plain {
-			font-size: 22px;
+			font-size: 24px;
 			font-weight: 500;
 		}
 	}

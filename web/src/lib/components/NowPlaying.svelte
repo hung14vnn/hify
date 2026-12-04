@@ -39,26 +39,79 @@
 	let mvFull = $state(false);
 	let mvQuality = $state(720);
 	const mvAvailable = $derived(!!song && (song.id.startsWith("st-") || song.id.startsWith("yt-")));
-	const mvSrc = $derived(videoMode && song ? streamHlsUrl(song.id, mvQuality) : "");
+	let mvPreparing = $state(false);
+	const mvSrc = $derived(
+		(videoMode || mvPreparing) && song ? streamHlsUrl(song.id, mvQuality) : "",
+	);
 
 	$effect(() => {
 		void song?.id;
 		videoMode = false;
 		mvFull = false;
+		mvPreparing = false;
 	});
 	$effect(() => {
 		if (videoMode && player.playing) player.pause();
 	});
+	$effect(() => {
+		if (mobileOpen) mvPreparing = false;
+	});
 
 	let mvVideoEl: HTMLVideoElement | undefined = $state();
 	let mvPlaying = $state(false);
+	let mvCur = $state(0);
+	let mvDur = $state(0);
+	let mvBuffering = $state(false);
+	let mvVolume = $state(1);
+	let mvMuted = $state(false);
+	let mvPrepTimer: ReturnType<typeof setTimeout> | undefined;
 	function toggleMvPlay() {
 		if (!mvVideoEl) return;
 		if (mvVideoEl.paused) void mvVideoEl.play().catch(() => {});
 		else mvVideoEl.pause();
 	}
+	// Load the stream behind the artwork first; only swap to the video once it
+	// can actually play, so switching never lands on a frozen/black frame.
+	function startMv() {
+		if (videoMode || mvPreparing) return;
+		mvPreparing = true;
+		clearTimeout(mvPrepTimer);
+		mvPrepTimer = setTimeout(() => (mvPreparing = false), 20_000);
+	}
+	function cancelMvPrep() {
+		clearTimeout(mvPrepTimer);
+		mvPreparing = false;
+	}
+	function onMvCanPlay() {
+		if (mvPreparing && !videoMode) {
+			clearTimeout(mvPrepTimer);
+			mvPreparing = false;
+			videoMode = true;
+		}
+		if (videoMode) void mvVideoEl?.play().catch(() => {});
+	}
+	function onSeekCommit(v: number | null) {
+		if (v === null) return;
+		if (videoMode) { if (mvVideoEl) { mvVideoEl.currentTime = v; mvCur = v; } }
+		else player.seek(v);
+	}
+	function onSeekInput(v: number | null) {
+		if (v === null) return;
+		if (videoMode) { if (mvVideoEl) { mvVideoEl.currentTime = v; mvCur = v; } }
+		else scrub = v;
+	}
+	function onPlayPause() { if (videoMode) toggleMvPlay(); else player.toggle(); }
+	function onVolumeChange(v: number | null) {
+		if (v === null) return;
+		if (videoMode) { if (mvVideoEl) mvVideoEl.volume = v; mvVolume = v; }
+		else player.setVolume(v);
+	}
+	function onMuteToggle() {
+		if (videoMode) { if (mvVideoEl) mvVideoEl.muted = !mvVideoEl.muted; }
+		else player.toggleMute();
+	}
 	$effect(() => {
-		if (!videoMode || !mvVideoEl || !mvSrc) return;
+		if (!mvSrc || !mvVideoEl) return;
 		const cleanup = attachHls(mvVideoEl, mvSrc);
 		return () => cleanup();
 	});
@@ -77,6 +130,8 @@
 	let npHeight = $state(0);
 	let controlsVisible = $state(true);
 	let controlsTimer: ReturnType<typeof setTimeout> | undefined;
+	/** The lyrics panel only auto-hides the chrome once it actually has lyrics to show. */
+	let lyricsHasContent = $state(false);
 	let wakeLock: WakeLockSentinel | null = null;
 
 	interface DisplayTrack {
@@ -276,6 +331,14 @@
 		const sr = song?.sampleRate;
 		return sr ? `${(sr / 1000).toFixed(1)} kHz` : "—";
 	});
+	const seekVal = $derived(videoMode ? mvCur : progressTime);
+	const seekMax = $derived(videoMode ? Math.max(mvDur, song?.duration ?? 0, mvCur) : trackDuration);
+	const curLabel = $derived(videoMode ? time(Math.floor(mvCur)) : formattedCurrentTime);
+	const remLabel = $derived(videoMode ? time(Math.max(0, Math.floor(seekMax - mvCur))) : formattedRemainingTime);
+	const playIcon = $derived((videoMode ? mvPlaying : player.active) ? "pause" : "play");
+	const busyNow = $derived(videoMode ? mvBuffering : player.buffering);
+	const volVal = $derived(videoMode ? (mvMuted ? 0 : mvVolume) : (player.muted ? 0 : player.volume));
+	const mutedNow = $derived(videoMode ? mvMuted : player.muted);
 
 	const bitDepthLabel = $derived.by(() => {
 		const s = song?.suffix?.toLowerCase() ?? "";
@@ -326,8 +389,14 @@
 
 	function showControls() {
 		controlsVisible = true;
-		if (!isMobile || ui.panel !== "lyrics" || !player.playing) return;
 		clearTimeout(controlsTimer);
+		if (
+			!isMobile ||
+			ui.panel !== "lyrics" ||
+			!lyricsHasContent ||
+			!player.playing
+		)
+			return;
 		controlsTimer = setTimeout(() => (controlsVisible = false), 5000);
 	}
 
@@ -365,6 +434,7 @@
 	$effect(() => {
 		if (ui.panel !== "lyrics") {
 			clearTimeout(controlsTimer);
+			lyricsHasContent = false;
 			controlsVisible = true;
 			void releaseWakeLock();
 			return;
@@ -1208,7 +1278,7 @@
 				>
 					{#if panelReady}
 						<div class="panel-fill" in:fadeOnly={{ duration: 220 }}>
-							{#if panel === "lyrics"}<Lyrics />{:else}<Queue
+							{#if panel === "lyrics"}<Lyrics onavailability={(has) => (lyricsHasContent = has)} />{:else}<Queue
 									oncontrols={(visible) =>
 										(controlsVisible = visible)}
 								/>{/if}
@@ -1220,33 +1290,47 @@
 
 		<div class="layout" class:mobile-panel={mobileOpen}>
 			<div
-				class="main" class:mv-mode={videoMode}
+				class="main"
 				class:panel-shift={!isMobile && !!ui.panel}
 				bind:this={mainEl}
 			>
 				<div class="art-row" class:mini={mobileOpen}>
 					<div class="art-wrap" data-flip="art">
-						{#if mvAvailable && !mobileOpen}
-							<div class="mv-toggle">
-								<button class:on={!videoMode} onclick={() => (videoMode = false)}>Song</button>
-								<button class:on={videoMode} onclick={() => (videoMode = true)}>Video</button>
-							</div>
-						{/if}
-						{#if videoMode && mvSrc && song}
-							<video bind:this={mvVideoEl} class="mv-video" playsinline preload="metadata"
+						{#if (videoMode || mvPreparing) && mvSrc && song}
+							<video bind:this={mvVideoEl} class="mv-video" class:prep={mvPreparing && !videoMode} playsinline preload="metadata"
 							onclick={toggleMvPlay}
-							onplay={() => { mvPlaying = true; player.pause(); }}
+							onplay={() => { mvPlaying = true; mvBuffering = false; player.pause(); }}
 							onpause={() => (mvPlaying = false)}
-							oncanplay={() => { if (videoMode) void mvVideoEl?.play().catch(() => {}); }}></video>
-						{#if !mvPlaying}
-							<button class="mv-center" aria-label="Play" onclick={toggleMvPlay}>
-								<svg viewBox="0 0 24 24" width="40" height="40" fill="#fff"><path d="M8 5v14l11-7z"/></svg>
-							</button>
-						{/if}
+							onwaiting={() => (mvBuffering = true)}
+							ontimeupdate={() => (mvCur = mvVideoEl?.currentTime ?? 0)}
+							onloadedmetadata={() => (mvDur = mvVideoEl?.duration ?? 0)}
+							ondurationchange={() => (mvDur = mvVideoEl?.duration ?? 0)}
+							onvolumechange={() => { if (mvVideoEl) { mvVolume = mvVideoEl.volume; mvMuted = mvVideoEl.muted; } }}
+							oncanplay={onMvCanPlay}></video>
+						{#if videoMode}
+							{#if !mvPlaying}
+								<button class="mv-center" aria-label="Play" onclick={toggleMvPlay}>
+									<svg viewBox="0 0 24 24" width="40" height="40" fill="#fff"><path d="M8 5v14l11-7z"/></svg>
+								</button>
+							{/if}
 							<button class="mv-fs" aria-label="Fullscreen" onclick={() => (mvFull = true)}>
 								<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
 							</button>
 							<VideoPlayer bind:open={mvFull} title={song.title} artist={song.artist ?? ""} poster={song.coverArt ?? ""} src={mvSrc} quality={mvQuality} qualities={[360, 720, 1080]} onquality={(q) => (mvQuality = q)} onclose={() => (mvFull = false)} />
+						{/if}
+						{/if}
+						{#if mvAvailable && !mobileOpen}
+							<div class="art-chrome" class:paused={!videoMode && !player.playing}>
+								<div class="mv-toggle">
+									<span class="mv-thumb" class:right={videoMode}></span>
+									<button class:on={!videoMode} aria-label="Song" onclick={() => { cancelMvPrep(); videoMode = false; }}>
+										<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l10-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="16" r="3"/></svg>
+									</button>
+									<button class:on={videoMode} class:busy={mvPreparing} aria-busy={mvPreparing} aria-label="Video" onclick={startMv}>
+										<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/></svg>
+									</button>
+								</div>
+							</div>
 						{/if}
 						<div class="art" class:paused={!player.playing}>
 							<div class="art-layers">
@@ -1358,6 +1442,7 @@
 					class:overlay={mobileOpen && !!ui.panel}
 					class:controls-hidden={isMobile &&
 						!!ui.panel &&
+						(ui.panel !== "lyrics" || lyricsHasContent) &&
 						player.playing &&
 						!controlsVisible}
 				>
@@ -1439,21 +1524,21 @@
 							</button>
 						{/if}
 						<Slider
-							value={progressTime}
-							max={trackDuration}
+							value={seekVal}
+							max={seekMax}
 							step={5}
 							label="Seek"
-							onchange={(v) => player.seek(v)}
-							oninput={(v) => (scrub = v)}
+							onchange={onSeekCommit}
+							oninput={onSeekInput}
 						/>
 						<div class="times">
-							<span>{formattedCurrentTime}</span>
+							<span>{curLabel}</span>
 							<div class="times-center">
-								{#if player.muted}
+								{#if mutedNow}
 									<!-- iOS ignores volume but honours mute, and the volume row is hidden while a panel is open. -->
 									<button
 										class="quality muted"
-										onclick={() => player.toggleMute()}
+										onclick={onMuteToggle}
 									>
 										Muted · Tap to unmute
 									</button>
@@ -1514,7 +1599,7 @@
 									</button>
 								{/if}
 							</div>
-							<span class="right">-{formattedRemainingTime}</span>
+							<span class="right">-{remLabel}</span>
 						</div>
 					</div>
 
@@ -1528,21 +1613,21 @@
 						</button>
 						<button
 							class="pp has-ring"
-							aria-label={player.active ? "Pause" : "Play"}
-							onclick={() => player.toggle()}
+							aria-label={(videoMode ? mvPlaying : player.active) ? "Pause" : "Play"}
+							onclick={onPlayPause}
 						>
-							{#key player.active}
+							{#key videoMode ? mvPlaying : player.active}
 								<span
 									class="icon-swap"
 									in:pop={{ from: 0.6, duration: 220 }}
 								>
 									<Icon
-										name={player.active ? "pause" : "play"}
+										name={playIcon}
 										size={46}
 									/>
 								</span>
 							{/key}
-							{#if player.buffering}<span class="loading-ring"
+							{#if busyNow}<span class="loading-ring"
 								></span>{/if}
 						</button>
 						<button
@@ -1561,17 +1646,17 @@
 							in:fadeOnly={{ duration: 260 }}
 						>
 							<button
-								aria-label={player.muted ? "Unmute" : "Mute"}
-								onclick={() => player.toggleMute()}
+								aria-label={mutedNow ? "Unmute" : "Mute"}
+								onclick={onMuteToggle}
 							>
 								<Icon name="speakerLow" size={15} />
 							</button>
 							<Slider
-								value={player.muted ? 0 : player.volume}
+								value={volVal}
 								max={1}
 								step={0.01}
 								label="Volume"
-								onchange={(v) => player.setVolume(v)}
+								onchange={onVolumeChange}
 								oninput={(v) =>
 									v !== null && player.setVolume(v)}
 							/>
@@ -1873,29 +1958,9 @@
 		width: min(100%, 50vh);
 	}
 
-	.mv-toggle {
-		position: absolute;
-		top: 8px;
-		right: 8px;
-		z-index: 5;
-		display: inline-flex;
-		gap: 2px;
-		padding: 3px;
-		border-radius: 999px;
-		background: rgb(0 0 0 / 0.55);
+	.main {
+		position: relative;
 	}
-	.mv-toggle button {
-		height: 26px;
-		padding: 0 10px;
-		border: 0;
-		border-radius: 999px;
-		background: transparent;
-		color: #fff;
-		font-size: 12px;
-		font-weight: 650;
-		cursor: pointer;
-	}
-	.mv-toggle button.on { background: #fff; color: #000; }
 	.mv-video {
 		position: absolute;
 		inset: 0;
@@ -1905,6 +1970,10 @@
 		object-fit: contain;
 		background: #000;
 		border-radius: var(--art-radius, 14px);
+	}
+	.mv-video.prep {
+		opacity: 0;
+		pointer-events: none;
 	}
 	.mv-fs {
 		position: absolute;
@@ -2712,6 +2781,75 @@
 		}
 	}
 
+
+	/* Overlay chrome pinned to the cover: shares .art's paused zoom so the
+	   toggle stays glued to the artwork's corner while it scales. */
+	.art-chrome {
+		position: absolute;
+		inset: 0;
+		z-index: 5;
+		pointer-events: none;
+		transform-origin: center 40%;
+		transition: transform 0.55s cubic-bezier(0.3, 1.35, 0.5, 1);
+	}
+	.art-chrome.paused {
+		transform: scale(0.85);
+	}
+	.mv-toggle {
+		position: absolute;
+		top: 10px;
+		right: 10px;
+		pointer-events: auto;
+		display: inline-flex;
+		padding: 3px;
+		border-radius: 999px;
+		background: rgb(0 0 0 / 0.55);
+	}
+	.mv-thumb {
+		position: absolute;
+		top: 3px;
+		left: 3px;
+		width: 34px;
+		height: calc(100% - 6px);
+		border-radius: 999px;
+		background: #fff;
+		z-index: 0;
+		transition: transform 0.22s cubic-bezier(0.34, 1.3, 0.5, 1);
+	}
+	.mv-thumb.right { transform: translateX(34px); }
+	.mv-toggle button {
+		position: relative;
+		z-index: 1;
+		width: 34px;
+		height: 26px;
+		padding: 0;
+		border: 0;
+		border-radius: 999px;
+		background: transparent;
+		color: #fff;
+		display: grid;
+		place-items: center;
+		cursor: pointer;
+	}
+	.mv-toggle button.on { color: #000; }
+	.mv-toggle button.busy svg { visibility: hidden; }
+	.mv-toggle button.busy::after {
+		content: "";
+		position: absolute;
+		inset: 0;
+		margin: auto;
+		width: 14px;
+		height: 14px;
+		border: 2px solid rgb(255 255 255 / 0.3);
+		border-top-color: #fff;
+		border-radius: 50%;
+		animation: mv-spin 0.8s linear infinite;
+	}
+	@keyframes mv-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
 	.mv-center {
 		position: absolute;
 		inset: 0;
@@ -2725,16 +2863,5 @@
 		place-items: center;
 		z-index: 4;
 		cursor: pointer;
-	}
-	.main.mv-mode .transport,
-	.main.mv-mode .progress,
-	.main.mv-mode .volume {
-		display: none;
-	}
-	.mv-toggle {
-		left: 50%;
-		right: auto;
-		top: 10px;
-		transform: translateX(-50%);
 	}
 </style>

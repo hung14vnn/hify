@@ -23,6 +23,8 @@
 		onseek?: (seconds: number) => void;
 		/** am-lyrics found nothing (or couldn't load): the caller falls back. */
 		onunavailable?: () => void;
+		/** am-lyrics settled with lyric lines on screen. */
+		onavailable?: () => void;
 	}
 
 	const AM_LYRICS_CDN_URL =
@@ -81,6 +83,7 @@
 		maxFps = 60,
 		onseek = () => {},
 		onunavailable = () => {},
+		onavailable = () => {},
 	}: Props = $props();
 
 	/**
@@ -225,7 +228,7 @@
 			@media (max-width: 899px) {
 				.lyrics-line,
 				.lyric-line {
-					font-size: 20px !important;
+					font-size: 22px !important;
 					font-weight: 600 !important;
 				}
 			}
@@ -258,6 +261,7 @@
 		}
 		if (disposed || key !== songKey) return;
 		if (!target.lyrics?.length) onunavailable();
+		else onavailable();
 	}
 
 	// ---------------------------------------------------------------------------
@@ -378,7 +382,7 @@
 	}
 	@media (max-width: 899px) {
 		.word-synced-host :global(.word-synced-element) {
-			font-size: 20px;
+			font-size: 22px;
 			font-weight: 600;
 		}
 	}
