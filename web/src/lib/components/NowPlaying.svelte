@@ -65,6 +65,10 @@
 		if (videoMode && player.playing) player.pause();
 	});
 	$effect(() => {
+		// Lyrics are for the audio stream that video mode pauses.
+		if (videoMode && ui.panel === "lyrics") ui.panel = null;
+	});
+	$effect(() => {
 		if (mobileOpen) mvPreparing = false;
 	});
 
@@ -1800,6 +1804,7 @@
 							class:on={ui.panel === "lyrics"}
 							aria-label="Lyrics"
 							aria-pressed={ui.panel === "lyrics"}
+							disabled={videoMode}
 							onclick={() => toggleMobilePanel("lyrics")}
 						>
 							<Icon name="lyrics" size={21} />
@@ -2705,6 +2710,10 @@
 	.foot.on {
 		color: rgb(0 0 0 / 0.75);
 		background: rgb(255 255 255 / 0.85);
+	}
+	.foot:disabled {
+		opacity: 0.35;
+		cursor: default;
 	}
 	.output {
 		display: flex;
