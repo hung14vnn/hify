@@ -29,6 +29,45 @@ from providers.ytmusic_stream_service import YTMusicStreamService
 
 logger = logging.getLogger(__name__)
 
+# A DASH flac stream that produced no audio quickly means a dead/expired signed
+# URL or the wrong representation; wait this long for ffmpeg's first bytes so
+# the caller can fall back to YouTube instead of answering 200 with no body.
+_PIPE_START_TIMEOUT_S = 12.0
+
+
+async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _flac_stream_index(url: str) -> int | None:
+    """Tidal Hi-Res MPDs carry AAC representations next to the FLAC one and
+    ffmpeg picks the first (AAC), which the flac muxer rejects with an empty
+    body. Probe so the flac stream can be mapped explicitly."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "a",
+            "-show_entries", "stream=index,codec_name", "-of", "csv=p=0", url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    for line in out.decode(errors="ignore").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1] == "flac":
+            return int(parts[0])
+    return None
+
 _STREAM_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
 _MAX_REDIRECTS = 3
 _FLAC_HEAD_START_S = 1.5
@@ -404,29 +443,49 @@ class StreamService:
         user_agent: str | None = None,
     ) -> StreamingResponse:
         seeking = bool(time_offset and time_offset > 0)
+        is_remote = url.lower().startswith(("http://", "https://"))
         cmd = ["ffmpeg", "-loglevel", "error"]
+        if is_remote:
+            cmd.extend(["-rw_timeout", "15000000"])
         if user_agent:
             cmd.extend(["-user_agent", user_agent])
         if seeking:
             cmd.extend(["-ss", f"{time_offset:.2f}"])
         codec, muxer, out_type = _ffmpeg_output(content_type, seeking)
+        cmd.extend(["-i", url])
+        if is_remote and "flac" in out_type:
+            index = await _flac_stream_index(url)
+            cmd.extend(["-map", f"0:{index}" if index is not None else "0:a:0"])
         cmd.extend([
-            "-i", url,
             "-c:a", codec,
             "-f", muxer,
             "pipe:1",
         ])
-        async def body() -> AsyncIterator[bytes]:
-            # Spawned here, not before the response: a client that aborts first (fast
-            # scrubbing cancels every previous seek) never starts iterating, and a
-            # process spawned outside would never reach this cleanup. stderr is
-            # discarded: an undrained pipe fills up and blocks ffmpeg mid-stream.
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+
+        # The process is started (and its first bytes awaited) before the
+        # response is returned: a transcode that dies immediately must not turn
+        # into a 200 with an empty body the player can only fail on.
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            first = await asyncio.wait_for(
+                proc.stdout.read(64 * 1024), timeout=_PIPE_START_TIMEOUT_S
             )
+        except asyncio.TimeoutError:
+            first = b""
+        except BaseException:
+            await _terminate_proc(proc)
+            raise
+        if not first:
+            await _terminate_proc(proc)
+            raise ValueError("ffmpeg produced no audio")
+
+        async def body() -> AsyncIterator[bytes]:
             try:
+                yield first
                 while True:
                     chunk = await proc.stdout.read(64 * 1024)
                     if not chunk:
@@ -435,15 +494,7 @@ class StreamService:
             except (asyncio.CancelledError, GeneratorExit):
                 pass
             finally:
-                if proc.returncode is None:
-                    try:
-                        proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                await _terminate_proc(proc)
 
         headers = {
             "Content-Type": out_type,
