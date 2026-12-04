@@ -167,6 +167,14 @@
 		player.seek(t);
 		if (wasPlaying) player.resume();
 	}
+	// The audio element is paused in video mode, so its `ended` never advances
+	// the queue: hand the end of the video over to the player.
+	function onMvEnded() {
+		mvPlaying = false;
+		cancelMvPrep();
+		videoMode = false;
+		player.next(true);
+	}
 	function onMvCanPlay() {
 		if (mvPreparing && !videoMode) {
 			clearTimeout(mvPrepTimer);
@@ -764,6 +772,9 @@
 	}
 
 	function close() {
+		// The mini player is audio-only: keep playback going from the video's position.
+		if (videoMode) backToSong();
+		else if (mvPreparing) cancelMvPrep();
 		ui.closeNowPlaying();
 	}
 
@@ -1417,6 +1428,7 @@
 							ondurationchange={() => (mvDur = mvVideoEl?.duration ?? 0)}
 							onvolumechange={() => { if (!mvPrePlay && mvVideoEl) { mvVolume = mvVideoEl.volume; mvMuted = mvVideoEl.muted; } }}
 							onloadeddata={onMvCanPlay}
+							onended={onMvEnded}
 							oncanplay={onMvCanPlay}></video>
 						{#if videoMode}
 							{#if !mvPlaying}
