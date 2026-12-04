@@ -34,6 +34,10 @@ CACHE_TTL_S = 30 * 60
 _CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _WEEK_CACHE: dict[str, tuple[str, list[dict[str, Any]]]] = {}
 _DAILY_CACHE: dict[tuple[str, int], tuple[str, list[dict[str, Any]]]] = {}
+_CARDS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_IMG_CACHE: dict[str, tuple[float, str | None]] = {}
+_CARDS_TTL_S = 6 * 3600
+_IMG_TTL_S = 24 * 3600
 
 
 def watch_track(track: dict[str, Any]) -> dict[str, Any]:
@@ -373,18 +377,57 @@ def _daily_groups(affinity: Affinity, max_mixes: int = 6) -> list[list[str]]:
     return groups
 
 
-async def daily_mixes(user_id: str) -> list[dict[str, Any]]:
-    """Card metadata for Today's Daily Mixes (songs are built on first play)."""
-    groups = _daily_groups(await _affinity(user_id))
-    return [
+async def _artist_image(services: dict[str, Any], name: str) -> str | None:
+    spotify: SpotApiClient | None = services.get("spotify")
+    if not spotify:
+        return None
+    key = name.strip().lower()
+    cached = _IMG_CACHE.get(key)
+    if cached and time.monotonic() - cached[0] < _IMG_TTL_S:
+        return cached[1]
+    image: str | None = None
+    try:
+        results, _ = await spotify.search_artists(name, limit=1)
+        images = (results[0].get("images") or []) if results else []
+        if images and isinstance(images[0], dict) and images[0].get("url"):
+            image = str(images[0]["url"])
+    except Exception as exc:  # noqa: BLE001 - a cover-less card is still usable
+        logger.debug("spotify artist image failed for %s: %s", name, exc)
+    _IMG_CACHE[key] = (time.monotonic(), image)
+    return image
+
+
+async def daily_mixes(services: dict[str, Any], user_id: str) -> dict[str, Any]:
+    """Today's Daily Mix cards plus collage art (songs are built on first play)."""
+    cached = _CARDS_CACHE.get(user_id)
+    if cached and time.monotonic() - cached[0] < _CARDS_TTL_S:
+        return cached[1]
+    affinity = await _affinity(user_id)
+    groups = _daily_groups(affinity)
+    if not groups:
+        return {"mix": [], "discover": {"images": []}}
+
+    names = list(dict.fromkeys(
+        [name for group in groups for name in group] + affinity.artists[:4]
+    ))
+    images = await asyncio.gather(*(_artist_image(services, name) for name in names))
+    by_name = {name.lower(): image for name, image in zip(names, images)}
+    mixes = [
         {
             "id": f"daily-{i + 1}",
             "index": i + 1,
             "name": f"Daily Mix {i + 1}",
             "subtitle": " · ".join(group),
+            "images": [by_name[name.lower()] for name in group if by_name.get(name.lower())],
         }
         for i, group in enumerate(groups)
     ]
+    discover = [
+        image for name in affinity.artists[:4] if (image := by_name.get(name.lower()))
+    ]
+    result = {"mix": mixes, "discover": {"images": discover}}
+    _CARDS_CACHE[user_id] = (time.monotonic(), result)
+    return result
 
 
 async def daily_mix_songs(

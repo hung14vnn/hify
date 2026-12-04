@@ -792,12 +792,24 @@ export interface DailyMix {
 	index: number;
 	name: string;
 	subtitle?: string;
+	/** Artist photos for the card collage, best first. */
+	images?: string[];
+}
+
+export interface TodayMixes {
+	mixes: DailyMix[];
+	/** Artist photos for the Discover Weekly collage. */
+	discoverImages: string[];
 }
 
 /** Today's Daily Mix cards; songs load per mix when it is played. */
-export async function getDailyMixes(): Promise<DailyMix[]> {
+export async function getDailyMixes(): Promise<TodayMixes> {
 	const r = await call('getDailyMixes');
-	return (r.dailyMixes?.mix ?? []) as DailyMix[];
+	const data = r.dailyMixes ?? {};
+	return {
+		mixes: (data.mix ?? []) as DailyMix[],
+		discoverImages: (data.discover?.images ?? []) as string[]
+	};
 }
 
 export async function getDailyMixSongs(index: number): Promise<Song[]> {

@@ -875,9 +875,9 @@ async def discover_weekly(request: Request, user=Depends(current_user)) -> JSONR
 
 @router.get("/getDailyMixes")
 async def daily_mixes(request: Request, user=Depends(current_user)) -> JSONResponse:
-    """Today's Daily Mix card metadata (songs are fetched per mix on first play)."""
-    mixes = await recommend.daily_mixes(user["user_id"])
-    return _ok(dailyMixes={"mix": mixes})
+    """Today's Daily Mix cards with artist collage art (songs load on first play)."""
+    cards = await recommend.daily_mixes(_services(request), user["user_id"])
+    return _ok(dailyMixes=cards)
 
 
 @router.get("/getDailyMix")

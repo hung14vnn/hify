@@ -24,7 +24,7 @@
 	} from "../api";
 	import AlbumCard from "../components/AlbumCard.svelte";
 	import ArtistCard from "../components/ArtistCard.svelte";
-	import Card from "../components/Card.svelte";
+	import MixCard from "../components/MixCard.svelte";
 	import ErrorState from "../components/ErrorState.svelte";
 	import Icon from "../components/Icon.svelte";
 	import ProfileButton from "../components/ProfileButton.svelte";
@@ -37,7 +37,7 @@
 	import { getPlayer } from "../player.svelte";
 	import { href } from "../router.svelte";
 	import type { Album, Artist, Genre, Playlist, Song } from "../types";
-	import type { DailyMix, Maybe, RecommendationShelf } from "../api";
+	import type { DailyMix, Maybe, RecommendationShelf, TodayMixes } from "../api";
 
 	const player = getPlayer();
 
@@ -173,11 +173,11 @@
 			refresh: (list) => (weekly = list),
 		})),
 	);
-	let dailies = $state(
-		optional(cachedNow("home:daily-mixes:v1", () => getDailyMixes(), {
+	let todayMixes = $state<Maybe<TodayMixes>>(
+		cachedNow("home:daily-mixes:v2", () => getDailyMixes(), {
 			fresh: 60 * 60_000,
-			refresh: (list) => (dailies = list),
-		})),
+			refresh: (value) => (todayMixes = value),
+		}),
 	);
 
 	// Personal picks built from the user's own play history and likes. A cold build
@@ -202,7 +202,7 @@
 		| { kind: "artists"; artists: Reasoned<Artist>[]; seeAll?: string }
 		| { kind: "albums"; albums: Reasoned<Album>[]; seeAll?: string }
 		| { kind: "playlists"; playlists: Playlist[]; seeAll?: string }
-		| { kind: "weekly"; songs: Song[]; dailies?: DailyMix[] }
+		| { kind: "weekly"; songs: Song[]; today?: TodayMixes }
 		| { kind: "genres"; genres: Genre[]; seeAll?: string }
 	);
 
@@ -220,7 +220,7 @@
 		spotlight?: Playlist[];
 		mixes?: Playlist[];
 		weekly?: Song[];
-		dailies?: DailyMix[];
+		todayMixes?: TodayMixes;
 		forYou?: RecommendationShelf[];
 	}>({});
 
@@ -254,7 +254,7 @@
 	follow("spotlight", () => spotlight);
 	follow("mixes", () => mixes);
 	follow("weekly", () => weekly);
-	follow("dailies", () => dailies);
+	follow("todayMixes", () => todayMixes);
 	follow("forYou", () => forYou);
 
 	const firstData = untrack(() => data);
@@ -315,8 +315,14 @@
 					}
 				: null,
 			forYouSongs,
-			ready.weekly?.length || ready.dailies?.length
-				? { key: "today", title: "Today", kind: "weekly", songs: ready.weekly ?? [], dailies: ready.dailies }
+			ready.weekly?.length || ready.todayMixes?.mixes.length
+				? {
+						key: "today",
+						title: "Today",
+						kind: "weekly",
+						songs: ready.weekly ?? [],
+						today: ready.todayMixes,
+					}
 				: null,
 			forYouArtists ??
 				(ready.starredAll?.artists.length
@@ -455,19 +461,22 @@
 	{:else if s.kind === "weekly"}
 		<Shelf title={s.title} size="sm">
 			{#if s.songs.length}
-				<Card
+				<MixCard
 					title="Discover Weekly"
 					subtitle="Your weekly mixtape"
-					icon="radio"
+					label="WEEKLY"
+					images={s.today?.discoverImages}
 					onclick={() => player.playList(s.songs)}
 					onplay={() => player.playList(s.songs)}
 				/>
 			{/if}
-			{#each s.dailies ?? [] as mix (mix.id)}
-				<Card
+			{#each s.today?.mixes ?? [] as mix (mix.id)}
+				<MixCard
+					label="DailyMix"
+					number={String(mix.index).padStart(2, "0")}
 					title={mix.name}
 					subtitle={mix.subtitle}
-					icon="playlist"
+					images={mix.images}
 					onclick={() => playDaily(mix)}
 					onplay={() => playDaily(mix)}
 				/>

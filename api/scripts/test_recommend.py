@@ -162,26 +162,37 @@ class DailyMixTests(unittest.IsolatedAsyncioTestCase):
             "length": "3:00",
             "thumbnails": [],
         }])
+        spotify = SimpleNamespace(
+            search_artists=AsyncMock(return_value=(
+                [{"id": "sp-1", "name": "Artist", "images": [{"url": "https://img.example/a.jpg"}]}],
+                False,
+            ))
+        )
         services = {
             "ytmusic": SimpleNamespace(get_smart_discover=radio),
             "stream": SimpleNamespace(song_meta=AsyncMock(return_value=None)),
+            "spotify": spotify,
         }
 
         async def list_stars(_kind, _user_id):
             return []
 
         recommend._DAILY_CACHE.clear()
+        recommend._CARDS_CACHE.clear()
+        recommend._IMG_CACHE.clear()
         with (
             patch.object(recommend.db, "history_plays", AsyncMock(return_value=plays)),
             patch.object(recommend.db, "list_stars", list_stars),
         ):
-            mixes = await recommend.daily_mixes("owner")
+            cards = await recommend.daily_mixes(services, "owner")
             songs = await recommend.daily_mix_songs(services, "owner", 1)
             calls = radio.await_count
             await recommend.daily_mix_songs(services, "owner", 1)
             missing = await recommend.daily_mix_songs(services, "owner", 99)
 
-        self.assertEqual([m["name"] for m in mixes], ["Daily Mix 1", "Daily Mix 2"])
+        self.assertEqual([m["name"] for m in cards["mix"]], ["Daily Mix 1", "Daily Mix 2"])
+        self.assertEqual(cards["mix"][0]["images"], ["https://img.example/a.jpg"] * 2)
+        self.assertTrue(cards["discover"]["images"])
         self.assertEqual(len(songs), 1)
         self.assertEqual(radio.await_count, calls)  # same day: cached
         self.assertEqual(missing, [])
