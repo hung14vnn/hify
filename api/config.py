@@ -76,5 +76,11 @@ class Settings:
     mornye_url: str = _env("MORNYE_URL", "")
     mornye_token: str = _env("MORNYE_WEB_TOKEN", "")
 
+    # Music videos (yt-dlp): downloaded/merged to an mp4 cache and served with Range.
+    music_video_enabled: bool = _env_bool("MUSIC_VIDEO", True)
+    video_cache_dir: Path = Path(_env("VIDEO_CACHE_DIR", "/video-cache"))
+    video_cache_max_gb: float = _env_float("VIDEO_CACHE_MAX_GB", 40.0)
+    video_max_height: int = _env_int("VIDEO_MAX_HEIGHT", 1080)
+
 
 settings = Settings()

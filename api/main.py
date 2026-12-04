@@ -24,6 +24,7 @@ from lastfm import LastfmService
 from providers.flac_bridge import FlacBridge
 from providers.flac_cache import FlacCache
 from providers.flac_warmer import FlacWarmer
+from providers.music_video import MusicVideoService
 from providers.spotapi_client import SpotApiClient
 from providers.streaming import StreamService
 from providers.ytmusic_stream_service import YTMusicStreamService
@@ -58,9 +59,11 @@ async def lifespan(app: FastAPI):
     warmer = FlacWarmer(flac_http, flac_cache)
     auto_mix = AutoMix()
     stream_service = StreamService(http, spotify, ytmusic, flac, flac_cache, warmer)
+    video = MusicVideoService(stream_service, ytmusic)
     karaoke = KaraokeService(stream_service)
     asyncio.create_task(flac.warm_manifests())
     asyncio.create_task(flac_cache.janitor())
+    asyncio.create_task(video.janitor())
     app.state.services = {
         "http": http,
         "flac_http": flac_http,
@@ -69,6 +72,7 @@ async def lifespan(app: FastAPI):
         "ytmusic": ytmusic,
         "flac": flac,
         "stream": stream_service,
+        "video": video,
         "karaoke": karaoke,
         "auto_mix": auto_mix,
         "lastfm": LastfmService(http),

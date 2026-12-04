@@ -13,6 +13,7 @@
 	import {
 		getPlaybackQuality,
 		setPlaybackQuality,
+		streamHlsUrl,
 		type PlaybackQuality,
 	} from "../api";
 	import { artworkTint, softArt, type Tint } from "../palette";
@@ -23,6 +24,8 @@
 	import Artwork from "./Artwork.svelte";
 	import ArtistLinks from "./ArtistLinks.svelte";
 	import Icon from "./Icon.svelte";
+	import VideoPlayer from "./VideoPlayer.svelte";
+	import { attachHls } from "../playback/hls";
 	import Lyrics from "./Lyrics.svelte";
 	import MarqueeText from "./MarqueeText.svelte";
 	import Queue from "./Queue.svelte";
@@ -32,6 +35,33 @@
 	const song = $derived(player.current);
 	const nextSong = $derived(player.nextSong);
 	const mix = $derived(player.transition);
+	let videoMode = $state(false);
+	let mvFull = $state(false);
+	let mvQuality = $state(720);
+	const mvAvailable = $derived(!!song && (song.id.startsWith("st-") || song.id.startsWith("yt-")));
+	const mvSrc = $derived(videoMode && song ? streamHlsUrl(song.id, mvQuality) : "");
+
+	$effect(() => {
+		void song?.id;
+		videoMode = false;
+		mvFull = false;
+	});
+	$effect(() => {
+		if (videoMode && player.playing) player.pause();
+	});
+
+	let mvVideoEl: HTMLVideoElement | undefined = $state();
+	let mvPlaying = $state(false);
+	function toggleMvPlay() {
+		if (!mvVideoEl) return;
+		if (mvVideoEl.paused) void mvVideoEl.play().catch(() => {});
+		else mvVideoEl.pause();
+	}
+	$effect(() => {
+		if (!videoMode || !mvVideoEl || !mvSrc) return;
+		const cleanup = attachHls(mvVideoEl, mvSrc);
+		return () => cleanup();
+	});
 	let scrub = $state<number | null>(null);
 	const shownTime = $derived(scrub ?? player.currentTime);
 	// Whole seconds: the bar moves ~1px/s, so repainting on every timeupdate (~4/s) is wasted.
@@ -1190,12 +1220,34 @@
 
 		<div class="layout" class:mobile-panel={mobileOpen}>
 			<div
-				class="main"
+				class="main" class:mv-mode={videoMode}
 				class:panel-shift={!isMobile && !!ui.panel}
 				bind:this={mainEl}
 			>
 				<div class="art-row" class:mini={mobileOpen}>
 					<div class="art-wrap" data-flip="art">
+						{#if mvAvailable && !mobileOpen}
+							<div class="mv-toggle">
+								<button class:on={!videoMode} onclick={() => (videoMode = false)}>Song</button>
+								<button class:on={videoMode} onclick={() => (videoMode = true)}>Video</button>
+							</div>
+						{/if}
+						{#if videoMode && mvSrc && song}
+							<video bind:this={mvVideoEl} class="mv-video" playsinline preload="metadata"
+							onclick={toggleMvPlay}
+							onplay={() => { mvPlaying = true; player.pause(); }}
+							onpause={() => (mvPlaying = false)}
+							oncanplay={() => { if (videoMode) void mvVideoEl?.play().catch(() => {}); }}></video>
+						{#if !mvPlaying}
+							<button class="mv-center" aria-label="Play" onclick={toggleMvPlay}>
+								<svg viewBox="0 0 24 24" width="40" height="40" fill="#fff"><path d="M8 5v14l11-7z"/></svg>
+							</button>
+						{/if}
+							<button class="mv-fs" aria-label="Fullscreen" onclick={() => (mvFull = true)}>
+								<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+							</button>
+							<VideoPlayer bind:open={mvFull} title={song.title} artist={song.artist ?? ""} poster={song.coverArt ?? ""} src={mvSrc} quality={mvQuality} qualities={[360, 720, 1080]} onquality={(q) => (mvQuality = q)} onclose={() => (mvFull = false)} />
+						{/if}
 						<div class="art" class:paused={!player.playing}>
 							<div class="art-layers">
 								{#if currentDisplay}
@@ -1819,6 +1871,55 @@
 		z-index: 2;
 		flex-shrink: 0;
 		width: min(100%, 50vh);
+	}
+
+	.mv-toggle {
+		position: absolute;
+		top: 8px;
+		right: 8px;
+		z-index: 5;
+		display: inline-flex;
+		gap: 2px;
+		padding: 3px;
+		border-radius: 999px;
+		background: rgb(0 0 0 / 0.55);
+	}
+	.mv-toggle button {
+		height: 26px;
+		padding: 0 10px;
+		border: 0;
+		border-radius: 999px;
+		background: transparent;
+		color: #fff;
+		font-size: 12px;
+		font-weight: 650;
+		cursor: pointer;
+	}
+	.mv-toggle button.on { background: #fff; color: #000; }
+	.mv-video {
+		position: absolute;
+		inset: 0;
+		z-index: 3;
+		width: 100%;
+		height: 100%;
+		object-fit: contain;
+		background: #000;
+		border-radius: var(--art-radius, 14px);
+	}
+	.mv-fs {
+		position: absolute;
+		right: 10px;
+		bottom: 10px;
+		z-index: 4;
+		width: 32px;
+		height: 32px;
+		border: 0;
+		border-radius: 8px;
+		background: rgb(0 0 0 / 0.55);
+		color: #fff;
+		display: grid;
+		place-items: center;
+		cursor: pointer;
 	}
 	/* Diffused ambient glow halo directly behind the artwork (Apple Music / BitChord) */
 	.art-row:not(.mini) .art-wrap::before {
@@ -2609,5 +2710,31 @@
 			flex: 0 0 auto;
 			gap: 18px;
 		}
+	}
+
+	.mv-center {
+		position: absolute;
+		inset: 0;
+		margin: auto;
+		width: 64px;
+		height: 64px;
+		border: 0;
+		border-radius: 999px;
+		background: rgb(0 0 0 / 0.42);
+		display: grid;
+		place-items: center;
+		z-index: 4;
+		cursor: pointer;
+	}
+	.main.mv-mode .transport,
+	.main.mv-mode .progress,
+	.main.mv-mode .volume {
+		display: none;
+	}
+	.mv-toggle {
+		left: 50%;
+		right: auto;
+		top: 10px;
+		transform: translateX(-50%);
 	}
 </style>

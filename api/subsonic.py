@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
 import db
@@ -197,6 +197,32 @@ async def stream(request: Request, user=Depends(current_user)):
     if recording is not None:
         services["auto_mix"].observe(user["user_id"], song_id, token, recording, response, range_header)
     return response
+
+
+@router.get("/streamVideo")
+async def stream_video(request: Request, user=Depends(current_user)):
+    services = _services(request)
+    song_id = request.query_params.get("id") or ""
+    if not song_id:
+        raise SubsonicError(70, "Song not found")
+    try:
+        height = int(request.query_params.get("h") or 0)
+    except ValueError:
+        height = 0
+    range_header = request.headers.get("range") or request.headers.get("Range")
+    return await services["video"].stream(song_id, height, range_header)
+
+
+@router.get("/mv/hls/{song_id}/{height}/index.m3u8")
+async def mv_hls_index(song_id: str, height: int, request: Request, user=Depends(current_user)):
+    api_key = request.query_params.get("apiKey", "")
+    text = await _services(request)["video"].hls_playlist(song_id, height, api_key)
+    return Response(text, media_type="application/vnd.apple.mpegurl")
+
+
+@router.get("/mv/hls/{song_id}/{height}/{seg}")
+async def mv_hls_segment(song_id: str, height: int, seg: str, request: Request, user=Depends(current_user)):
+    return await _services(request)["video"].hls_segment(song_id, height, seg)
 
 
 @router.get("/getAutoMixInfo")
