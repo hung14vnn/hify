@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import httpx
 
@@ -48,6 +49,10 @@ class FlacStartupTests(unittest.IsolatedAsyncioTestCase):
         if path == "/resolve":
             self.assertEqual(request.headers["X-Eclipse-Access"], "fixture")
             title = request.url.params["title"]
+            if title.startswith("Ghost"):
+                return httpx.Response(200, json={"item": {
+                    "id": "ghost", "title": "Something Else", "artist": "Fixture",
+                }})
             return httpx.Response(200, json={"item": {
                 "id": {"朝": "morning", "夜": "night"}.get(title, "tone"), "title": title, "artist": "Fixture",
             }})
@@ -150,6 +155,13 @@ class FlacStartupTests(unittest.IsolatedAsyncioTestCase):
         self.reject_stream = False
         self.assertEqual((await self.bridge.resolve(artist="Fixture", title="Tone")).content_type, "audio/flac")
         self.assertEqual(self.calls["/stream/tone"], 2)
+
+    async def test_catalog_miss_is_remembered_and_not_looked_up_again(self):
+        title = f"Ghost {uuid4().hex}"
+        self.assertIsNone(await self.bridge.resolve(artist="Fixture", title=title))
+        self.assertEqual(self.calls["/resolve"], 1)
+        self.assertIsNone(await self.bridge.resolve(artist="Fixture", title=title))
+        self.assertEqual(self.calls["/resolve"], 1)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,12 @@ logger = logging.getLogger("music")
 _MANIFEST_TTL = 10 * 60.0
 _MANIFEST_ERROR_TTL = 10.0
 _RESOLVE_TTL = 30 * 60.0
+# A track the add-ons *answered* "not here" for: replaying it must not pay the
+# lookup (and the player's 8 s cap) again. Catalogs rarely backfill, so both the
+# memory entry and the DB copy (restart-safe) live 30 days before a retry.
+_MISS_TTL = 30 * 86400.0
+_MISS_DB_TTL_S = 30 * 86400
+_MISS_KEY_PREFIX = "miss:"
 # Signed stream URLs from the add-on live ~1h. 30 min is the fallback when the
 # response has no `expiresAt`; when it does, we trust it (minus the buffer below)
 # so a replay inside the hour skips the slow /stream/<id> round trip (~2 s here).
@@ -35,6 +41,10 @@ _URL_TTL = 30 * 60.0
 _URL_EXPIRY_BUFFER_S = 5 * 60.0
 
 _TrackKey = tuple[str, str, float | None, str | None, str]
+
+
+class _AddonUnreachable(Exception):
+    """The add-on failed to answer; not evidence that the track is missing."""
 
 
 @dataclass(slots=True)
@@ -102,6 +112,7 @@ class FlacBridge:
         self._addons = tuple(_base(item) for item in settings.eclipse_addons)
         self._manifests: dict[str, tuple[float, dict[str, Any] | None]] = {}
         self._resolved: dict[_TrackKey, tuple[float, str, str]] = {}
+        self._missed: dict[_TrackKey, float] = {}
         self._urls: dict[str, tuple[float, FlacStream]] = {}
         self._access_tokens: dict[str, tuple[float, str]] = {}
         self._pending_manifests: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
@@ -158,13 +169,14 @@ class FlacBridge:
         params: dict[str, Any] | None = None,
         addon_id: str | None = None,
     ) -> dict[str, Any] | None:
+        """JSON from the add-on (None: answered with no usable data); raises ``_AddonUnreachable`` when silent."""
         needs_token = bool(addon_id and settings.eclipse_bearer_token)
         for attempt in range(2 if needs_token else 1):
             headers = {}
             if needs_token and addon_id:
                 token = await self._get_access_token(addon_id)
                 if not token:
-                    return None
+                    raise _AddonUnreachable(f"no access token for {addon_id}")
                 headers["X-Eclipse-Access"] = token
             try:
                 response = await self._http.get(
@@ -173,12 +185,14 @@ class FlacBridge:
                 if response.status_code in (401, 403) and needs_token and addon_id and attempt == 0:
                     self._access_tokens.pop(addon_id, None)
                     continue
+                if response.status_code >= 500 or response.status_code in (401, 403, 408, 429):
+                    raise _AddonUnreachable(f"{response.status_code} from {url}")
                 if response.status_code >= 400:
                     return None
                 data = response.json()
                 return data if isinstance(data, dict) else None
-            except (httpx.HTTPError, ValueError):
-                return None
+            except (httpx.HTTPError, ValueError) as exc:
+                raise _AddonUnreachable(f"{type(exc).__name__} from {url}") from exc
         return None
 
     async def warm_manifests(self) -> None:
@@ -207,7 +221,10 @@ class FlacBridge:
 
     async def _request_manifest(self, base: str) -> dict[str, Any] | None:
         now = time.monotonic()
-        data = await self._json(base + "/manifest.json")
+        try:
+            data = await self._json(base + "/manifest.json")
+        except _AddonUnreachable:
+            data = None
         if data is not None and isinstance(data.get("resources"), list):
             resources = {str(item) for item in data["resources"]}
             data = {**data, "resources": resources}
@@ -377,6 +394,15 @@ class FlacBridge:
         )
         return result
 
+    def _is_missed(self, key: _TrackKey) -> bool:
+        expires = self._missed.get(key)
+        if expires is None:
+            return False
+        if expires > time.monotonic():
+            return True
+        del self._missed[key]
+        return False
+
     async def resolve(
         self,
         *,
@@ -390,6 +416,8 @@ class FlacBridge:
             return None
         effective = (quality or settings.eclipse_quality).upper()
         key = (artist, title, duration_s, isrc, effective)
+        if self._is_missed(key):
+            return None
         task = self._pending_tracks.get(key)
         if task is None:
             task = start_lookup(self._pending_tracks, key, self._resolve_track(key))
@@ -398,39 +426,61 @@ class FlacBridge:
 
     async def _resolve_track(self, key: _TrackKey) -> FlacStream | None:
         artist, title, duration_s, isrc, effective = key
+        if self._is_missed(key):
+            return None
         now = time.monotonic()
         cached = self._resolved.get(key)
         db_key = f"flac:{_norm(artist)}|{_norm(title)}|{int(duration_s) if duration_s else ''}"
-        db_cached = None if (cached and cached[0] > now) else await db.get_stream_resolve(db_key)
+        db_cached = None
+        if not (cached and cached[0] > now):
+            db_cached = await db.get_stream_resolve(db_key)
+            if db_cached is None and await db.get_stream_resolve(
+                _MISS_KEY_PREFIX + db_key, _MISS_DB_TTL_S
+            ):
+                self._missed[key] = now + _MISS_TTL
+                return None
+        # Only a "no such track" answer from every add-on may be remembered as a
+        # miss; an add-on that is down or failed to stream proves nothing.
+        conclusive = True
         for base in self._addons:
-            manifest = await self._manifest(base)
-            if manifest is None:
-                continue
-            addon_id = manifest.get("id")
-            if cached and cached[0] > now:
-                cached_base, track_id = cached[1], cached[2]
-                if cached_base == base:
-                    stream = await self._stream_url(base, track_id, effective, addon_id=addon_id)
+            try:
+                manifest = await self._manifest(base)
+                if manifest is None:
+                    conclusive = False
+                    continue
+                addon_id = manifest.get("id")
+                if cached and cached[0] > now and cached[1] == base:
+                    stream = await self._stream_url(base, cached[2], effective, addon_id=addon_id)
                     if stream:
                         return stream
-            elif db_cached and db_cached[0] == base:
-                stream = await self._stream_url(base, db_cached[1], effective, addon_id=addon_id)
+                    # The add-on knew this track before; a dead URL proves nothing.
+                    conclusive = False
+                elif db_cached and db_cached[0] == base:
+                    stream = await self._stream_url(base, db_cached[1], effective, addon_id=addon_id)
+                    if stream:
+                        self._resolved[key] = (now + _RESOLVE_TTL, base, db_cached[1])
+                        return stream
+                    conclusive = False
+                track_id = None
+                resources: set[str] = manifest.get("resources") or set()
+                if isrc and "isrc" in resources:
+                    data = await self._json(base + "/resolve-isrc", {"isrc": isrc}, addon_id=addon_id)
+                    if data and data.get("trackId"):
+                        track_id = str(data["trackId"])
+                if not track_id:
+                    track_id = await self._track_id(base, manifest, artist, title, duration_s)
+                if not track_id:
+                    continue
+                stream = await self._stream_url(base, track_id, effective, addon_id=addon_id)
                 if stream:
-                    self._resolved[key] = (now + _RESOLVE_TTL, base, db_cached[1])
+                    self._resolved[key] = (now + _RESOLVE_TTL, base, track_id)
+                    await db.save_stream_resolve(db_key, base, track_id)
                     return stream
-            track_id = None
-            resources: set[str] = manifest.get("resources") or set()
-            if isrc and "isrc" in resources:
-                data = await self._json(base + "/resolve-isrc", {"isrc": isrc}, addon_id=addon_id)
-                if data and data.get("trackId"):
-                    track_id = str(data["trackId"])
-            if not track_id:
-                track_id = await self._track_id(base, manifest, artist, title, duration_s)
-            if not track_id:
-                continue
-            stream = await self._stream_url(base, track_id, effective, addon_id=addon_id)
-            if stream:
-                self._resolved[key] = (now + _RESOLVE_TTL, base, track_id)
-                await db.save_stream_resolve(db_key, base, track_id)
-                return stream
+                conclusive = False
+            except _AddonUnreachable as exc:
+                logger.info("flac_bridge: add-on %s unreachable: %s", base, exc)
+                conclusive = False
+        if conclusive:
+            self._missed[key] = time.monotonic() + _MISS_TTL
+            await db.save_stream_resolve(_MISS_KEY_PREFIX + db_key, "-", "")
         return None
