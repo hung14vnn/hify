@@ -38,7 +38,9 @@
 	let videoMode = $state(false);
 	let mvFull = $state(false);
 	let mvQuality = $state(720);
-	const mvAvailable = $derived(!!song && (song.id.startsWith("st-") || song.id.startsWith("yt-")));
+	const mvAvailable = $derived(
+		!!song && ["st-", "yt-", "ytv-"].some((p) => song!.id.startsWith(p)),
+	);
 	let mvPreparing = $state(false);
 	let mvResume = $state<number | null>(null);
 	let mvResumeTimer: ReturnType<typeof setInterval> | undefined;

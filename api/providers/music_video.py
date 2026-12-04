@@ -38,14 +38,21 @@ _INPUT_OPTS = [
     "-reconnect_delay_max", "5",
     "-rw_timeout", "15000000",
 ]
-_MV_HINTS = ("official", "music video", "m/v", "mv", "video", "vevo")
-_BAD_HINTS = ("live", "cover", "karaoke", "lyrics", "remix", "sped up", "nightcore", "instrumental")
+_MV_HINTS = ("music video", "m/v", "mv", "official video", "vevo")
+# Things that are not a music video: lyric/visualizer/audio uploads, covers, lives…
+_NOT_MV_RE = re.compile(
+    r"\b(lyrics?|visuali[sz]er|audio|art track|topic|cover|karaoke|live|remix|"
+    r"sped up|slowed|nightcore|instrumental|8d|reverb)\b"
+)
 
 
-def _rank(candidates: list[dict], title: str, duration: float | None) -> str | None:
+def _rank(
+    candidates: list[dict], title: str, duration: float | None, artist: str = ""
+) -> str | None:
     title_low = (title or "").lower()
-    best_id = None
-    best_score = -1e9
+    artist_low = (artist or "").split(",")[0].strip().lower()
+    preferred: list[tuple[float, str]] = []
+    fallback: list[tuple[float, str]] = []
     for item in candidates:
         vid = item.get("id")
         if not vid:
@@ -64,20 +71,24 @@ def _rank(candidates: list[dict], title: str, duration: float | None) -> str | N
             continue
         score = 0.0
         if "official" in low:
+            score += 2
+        if any(h in low for h in _MV_HINTS):
             score += 3
         if "vevo" in low or "vevo" in channel:
             score += 2
-        if any(h in low for h in _MV_HINTS):
-            score += 1
         if title_low and title_low in low:
             score += 2
-        if any(b in low for b in _BAD_HINTS):
-            score -= 5
+        if artist_low and artist_low in channel:
+            score += 2
         if duration and cand is not None:
             score -= abs(cand - float(duration)) / 20.0
-        if score > best_score:
-            best_score, best_id = score, vid
-    return best_id
+        # "Artist - Topic" channels are auto-generated album audio, never MVs.
+        is_not_mv = channel.endswith("- topic") or bool(_NOT_MV_RE.search(low))
+        (fallback if is_not_mv else preferred).append((score, vid))
+    pool = preferred or fallback
+    if not pool:
+        return None
+    return max(pool)[1]
 
 
 def _safe_key(song_id: str) -> str:
@@ -165,7 +176,7 @@ class MusicVideoService:
                 title = str(meta.get("title") or "")
                 duration = meta.get("duration")
                 candidates = await self._yt.search_videos(f"{artist} {title} official music video".strip(), 8)
-                video_id = _rank(candidates, title, duration)
+                video_id = _rank(candidates, title, duration, artist)
                 if not video_id:
                     raise SubsonicError(70, "No music video found")
                 attempts = 1
