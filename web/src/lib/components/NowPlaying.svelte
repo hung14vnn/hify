@@ -1717,7 +1717,7 @@
 										class="quality-badge mv-quality"
 										title="Music video · {mvQuality}p"
 									>
-										<span class="badge-text">{mvQuality}p</span>
+										<span class="badge-text">Video</span>
 									</span>
 								{:else if qualityBadgeLabel}
 									<button
