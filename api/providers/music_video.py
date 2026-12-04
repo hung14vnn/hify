@@ -24,9 +24,11 @@ from errors import SubsonicError
 
 logger = logging.getLogger("music")
 
-_HLS_TTL = 900.0          # drop a session dir 15 min after its last access
+_HLS_IDLE_S = 120.0       # drop a session this long after its last playlist/segment read
+_HLS_ORPHAN_S = 900.0     # sweep untracked dirs after 15 min
 _HLS_JANITOR_S = 20.0
 _HLS_STALL_S = 60.0       # playlist not growing this long means ffmpeg is stuck
+_HLS_MAX_ATTEMPTS = 3     # one fresh spawn plus up to two resumes
 # YouTube googlevideo drops connections mid-stream; without these ffmpeg either
 # stops early (clean EOF at ~40 s) or hangs forever holding the session.
 _INPUT_OPTS = [
@@ -133,50 +135,81 @@ class MusicVideoService:
     async def _ensure_hls(self, song_id: str, height: int) -> Path:
         key = f"{_safe_key(song_id)}_{height}"
         info = self._hls.get(key)
-        if info and info["proc"].returncode is None:
+        if info and (info["proc"].returncode is None or info.get("complete")):
             info["touched"] = time.monotonic()
             return Path(info["dir"])
         lock = self._hls_locks.setdefault(key, asyncio.Lock())
         async with lock:
             info = self._hls.get(key)
-            if info and info["proc"].returncode is None:
+            if info and (info["proc"].returncode is None or info.get("complete")):
+                info["touched"] = time.monotonic()
                 return Path(info["dir"])
-            meta = await self._stream.song_meta(song_id)
-            if meta is None:
-                raise SubsonicError(70, "Song not found")
-            artist = self._artist(meta)
-            title = str(meta.get("title") or "")
-            duration = meta.get("duration")
-            candidates = await self._yt.search_videos(f"{artist} {title} official music video".strip(), 8)
-            video_id = _rank(candidates, title, duration)
-            if not video_id:
-                raise SubsonicError(70, "No music video found")
+            folder = self.hls_dir / key
+            video_id = info.get("video_id") if info else None
+            expected = info.get("expected") if info else None
+            attempts = info.get("attempts", 1) if info else 0
+            produced = self._playlist_seconds(folder / "index.m3u8") if info else 0.0
+            # ffmpeg gave up mid-stream: append from where it stopped instead of
+            # wiping the playlist and restarting the video from the beginning.
+            resume = bool(info and video_id and produced > 5 and attempts < _HLS_MAX_ATTEMPTS)
+            duration = None
+            if resume:
+                start_number = self._next_seg(folder / "index.m3u8")
+                attempts += 1
+                logger.info("music video: resuming %s at %.0fs (attempt %s)", key, produced, attempts)
+            else:
+                meta = await self._stream.song_meta(song_id)
+                if meta is None:
+                    raise SubsonicError(70, "Song not found")
+                artist = self._artist(meta)
+                title = str(meta.get("title") or "")
+                duration = meta.get("duration")
+                candidates = await self._yt.search_videos(f"{artist} {title} official music video".strip(), 8)
+                video_id = _rank(candidates, title, duration)
+                if not video_id:
+                    raise SubsonicError(70, "No music video found")
+                attempts = 1
+                produced = 0.0
+                expected = None
+                folder.mkdir(parents=True, exist_ok=True)
+                for stale in folder.glob("*"):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
             streams = await asyncio.to_thread(self._resolve_streams, video_id, height)
             if streams is None:
                 raise SubsonicError(70, "Music video unavailable")
             vurl, aurl, mv_duration = streams
-            folder = self.hls_dir / key
-            folder.mkdir(parents=True, exist_ok=True)
-            for stale in folder.glob("*"):
-                try:
-                    stale.unlink()
-                except OSError:
-                    pass
+            if isinstance(mv_duration, (int, float)):
+                expected = float(mv_duration)
+            elif expected is None and isinstance(duration, (int, float)):
+                expected = float(duration)
             env = dict(os.environ)
             if settings.outbound_proxy:
                 for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
                     env[name] = settings.outbound_proxy
+            input_opts = list(_INPUT_OPTS)
+            if resume:
+                input_opts += ["-ss", f"{produced:.3f}"]
             cmd = [
                 "ffmpeg", "-y", "-nostdin", "-loglevel", "warning",
-                *_INPUT_OPTS, "-i", vurl,
-                *_INPUT_OPTS, "-i", aurl,
+                *input_opts, "-i", vurl,
+                *input_opts, "-i", aurl,
                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
                 "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "event",
-                "-hls_segment_filename", str(folder / "seg_%05d.ts"),
-                str(folder / "index.m3u8"),
             ]
+            if resume:
+                cmd += [
+                    "-hls_flags", "append_list",
+                    "-start_number", str(start_number),
+                    "-output_ts_offset", f"{produced:.3f}",
+                ]
+            cmd += ["-hls_segment_filename", str(folder / "seg_%05d.ts"), str(folder / "index.m3u8")]
             try:
-                log_fh = open(folder / "ffmpeg.log", "w")
+                log_fh = open(folder / "ffmpeg.log", "a")
+                log_fh.write(f"--- attempt {attempts} resume={resume} produced={produced:.1f}s ---\n")
+                log_fh.flush()
             except OSError:
                 log_fh = None
             proc = await asyncio.create_subprocess_exec(
@@ -184,25 +217,30 @@ class MusicVideoService:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=log_fh if log_fh is not None else asyncio.subprocess.DEVNULL,
             )
-            expected = mv_duration if isinstance(mv_duration, (int, float)) else duration
-            expected = float(expected) if isinstance(expected, (int, float)) else None
             self._hls[key] = {
                 "proc": proc, "dir": str(folder), "touched": time.monotonic(),
+                "video_id": video_id, "attempts": attempts, "expected": expected,
+                "complete": False,
                 "watch": asyncio.create_task(self._watch(key, proc, log_fh, folder, expected)),
             }
             return folder
 
     async def _watch(self, key: str, proc, log_fh, folder: Path, expected: float | None) -> None:
-        """Report how a session ended: rc plus produced vs expected duration."""
+        """Record how a session ended; the next playlist request resumes it."""
         try:
             rc = await proc.wait()
         finally:
             if log_fh is not None:
                 log_fh.close()
         produced = self._playlist_seconds(folder / "index.m3u8")
+        complete = rc == 0 and (expected is None or produced >= expected - 5)
+        info = self._hls.get(key)
+        if info is not None and info.get("proc") is proc:
+            info["produced"] = produced
+            info["complete"] = complete
         if rc != 0:
             logger.warning("music video: hls session %s ffmpeg rc=%s after %.0fs", key, rc, produced)
-        elif expected and produced < expected - 5:
+        elif not complete:
             logger.warning(
                 "music video: hls session %s truncated at %.0fs of %.0fs", key, produced, expected
             )
@@ -216,6 +254,14 @@ class MusicVideoService:
         except OSError:
             return 0.0
         return sum(float(m) for m in re.findall(r"#EXTINF:([\d.]+)", text))
+
+    @staticmethod
+    def _next_seg(index: Path) -> int:
+        try:
+            names = re.findall(r"seg_(\d{5})\.ts", index.read_text())
+        except OSError:
+            return 0
+        return int(names[-1]) + 1 if names else 0
 
     def _resolve_streams(self, video_id: str, height: int) -> tuple[str, str, float | None] | None:
         base: dict[str, object] = {
@@ -275,7 +321,7 @@ class MusicVideoService:
                         proc.terminate()
                     except ProcessLookupError:
                         pass
-            if now - info.get("touched", now) <= _HLS_TTL:
+            if now - info.get("touched", now) <= _HLS_IDLE_S:
                 continue
             if proc is not None and proc.returncode is None:
                 try:
@@ -289,7 +335,7 @@ class MusicVideoService:
                 if not entry.is_dir() or entry.name in self._hls:
                     continue
                 try:
-                    if wall - entry.stat().st_mtime > _HLS_TTL:
+                    if wall - entry.stat().st_mtime > _HLS_ORPHAN_S:
                         shutil.rmtree(entry.path, ignore_errors=True)
                 except OSError:
                     pass

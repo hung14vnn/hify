@@ -143,6 +143,7 @@
 	function backToSong() {
 		const wasPlaying = !!mvVideoEl && !mvVideoEl.paused;
 		const t = mvVideoEl?.currentTime ?? mvCur;
+		mvVideoEl?.pause();
 		cancelMvPrep();
 		videoMode = false;
 		player.seek(t);
