@@ -121,26 +121,163 @@ class YouTubeSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_skips_dash_flac_on_ios_and_falls_back_to_m4a(self):
         flac = MagicMock()
         flac.resolve = AsyncMock(
-            return_value=MagicMock(
-                url="https://dash.test/manifest.mpd",
-                content_type="audio/flac",
-                is_dash=True,
-                bit_depth=16,
-                sample_rate=44100,
-                recording_key="tidal:1",
-            )
+            side_effect=[
+                MagicMock(
+                    url="https://dash.test/manifest.mpd",
+                    content_type="audio/flac",
+                    is_dash=True,
+                    bit_depth=16,
+                    sample_rate=44100,
+                    recording_key="tidal:1",
+                ),
+                None,
+            ]
         )
-        service = StreamService(flac, self.spotify, self.ytmusic, MagicMock())
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, flac)
         service._proxy_yt = AsyncMock(return_value="m4a-audio")
         service._proxy_ffmpeg = AsyncMock(return_value="ffmpeg-audio")
         service.song_meta = AsyncMock(
             return_value={"title": "Song", "artist": "Artist", "duration": 200}
         )
         ios_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15"
-        result = await service.stream(f"yt-{VIDEO_ID}", "bytes=0-1", "user", user_agent=ios_ua)
+        result = await service.stream(
+            f"yt-{VIDEO_ID}", "bytes=0-1", "user", user_agent=ios_ua, quality_override="HI_RES_LOSSLESS"
+        )
         self.assertEqual(result, "m4a-audio")
         service._proxy_ffmpeg.assert_not_awaited()
         service._proxy_yt.assert_awaited_once_with(VIDEO_ID, "bytes=0-1", fmt="m4a")
+
+    async def test_stream_uses_high_aac_when_dash_flac_on_ios(self):
+        flac = MagicMock()
+        flac.resolve = AsyncMock(
+            side_effect=[
+                MagicMock(
+                    url="https://dash.test/manifest.mpd",
+                    content_type="audio/flac",
+                    is_dash=True,
+                    bit_depth=16,
+                    sample_rate=44100,
+                    recording_key="tidal:1",
+                ),
+                MagicMock(
+                    url="https://aac.test/stream.m4a",
+                    content_type="audio/mp4",
+                    is_dash=False,
+                    bit_depth=None,
+                    sample_rate=None,
+                    recording_key="tidal:1",
+                ),
+            ]
+        )
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, flac)
+        service._proxy_direct = AsyncMock(return_value="high-aac")
+        service._proxy_yt = AsyncMock(return_value="m4a-audio")
+        service._proxy_ffmpeg = AsyncMock(return_value="ffmpeg-audio")
+        service.song_meta = AsyncMock(
+            return_value={"title": "Song", "artist": "Artist", "duration": 200}
+        )
+        ios_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15"
+        result = await service.stream(
+            f"yt-{VIDEO_ID}", "bytes=0-1", "user", user_agent=ios_ua, quality_override="HI_RES_LOSSLESS"
+        )
+        self.assertEqual(result, "high-aac")
+        service._proxy_ffmpeg.assert_not_awaited()
+        service._proxy_yt.assert_not_awaited()
+        service._proxy_direct.assert_awaited_once()
+
+    async def test_stream_serves_cached_flac_for_yt_track(self):
+        cache = MagicMock()
+        cached_entry = MagicMock()
+        cache.lookup = AsyncMock(return_value=cached_entry)
+        cache.serve = MagicMock(return_value="cached-flac")
+        flac = MagicMock()
+        flac.resolve = AsyncMock()
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, flac, cache=cache)
+        result = await service.stream(
+            f"yt-{VIDEO_ID}", "bytes=0-1", "user", quality_override="HI_RES_LOSSLESS"
+        )
+        self.assertEqual(result, "cached-flac")
+        cache.lookup.assert_awaited_once_with(f"yt-{VIDEO_ID}")
+        cache.serve.assert_called_once_with(cached_entry, "bytes=0-1")
+        flac.resolve.assert_not_awaited()
+
+    async def test_stream_schedules_dash_cache_while_playing_high_aac_on_ios(self):
+        cache = MagicMock()
+        cache.lookup = AsyncMock(return_value=None)
+        flac = MagicMock()
+        flac.resolve = AsyncMock(
+            side_effect=[
+                MagicMock(
+                    url="https://dash.test/manifest.mpd",
+                    content_type="audio/flac",
+                    is_dash=True,
+                    bit_depth=16,
+                    sample_rate=44100,
+                    recording_key="tidal:1",
+                ),
+                MagicMock(
+                    url="https://aac.test/stream.m4a",
+                    content_type="audio/mp4",
+                    is_dash=False,
+                    bit_depth=None,
+                    sample_rate=None,
+                    recording_key="tidal:1",
+                ),
+            ]
+        )
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, flac, cache=cache)
+        service._schedule_dash_cache = MagicMock()
+        service._proxy_direct = AsyncMock(return_value="high-aac")
+        service._proxy_yt = AsyncMock(return_value="m4a-audio")
+        service.song_meta = AsyncMock(
+            return_value={"title": "Song", "artist": "Artist", "duration": 200}
+        )
+        ios_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15"
+        result = await service.stream(
+            f"yt-{VIDEO_ID}", "bytes=0-1", "user", user_agent=ios_ua, quality_override="HI_RES_LOSSLESS"
+        )
+        self.assertEqual(result, "high-aac")
+        service._schedule_dash_cache.assert_called_once_with(
+            f"yt-{VIDEO_ID}", "https://dash.test/manifest.mpd"
+        )
+
+    def test_extract_video_retries_player_clients_on_bot_check(self):
+        seen_clients = []
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                client = (
+                    self.opts.get("extractor_args", {})
+                    .get("youtube", {})
+                    .get("player_client")
+                )
+                seen_clients.append(client)
+                if client is None:
+                    raise RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot")
+                return {
+                    "id": VIDEO_ID,
+                    "title": "Song",
+                    "uploader": "Artist",
+                    "duration": 180,
+                    "url": "https://audio.test/stream.m4a",
+                    "ext": "m4a",
+                    "acodec": "mp4a.40.2",
+                }
+
+        with patch("providers.ytmusic_stream_service.YoutubeDL", FakeYdl):
+            info = _YtDlp.extract_video(VIDEO_ID, fmt="m4a")
+        self.assertIsNotNone(info)
+        self.assertEqual(info.video_id, VIDEO_ID)
+        self.assertEqual(seen_clients, [None, ["android_vr"]])
 
     async def test_download_selects_m4a_for_ios_user_agent(self):
         service = StreamService(MagicMock(), self.spotify, self.ytmusic, MagicMock())

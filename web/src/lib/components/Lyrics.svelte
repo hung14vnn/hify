@@ -223,4 +223,28 @@
 			font-weight: 500;
 		}
 	}
+	@media (prefers-color-scheme: light) {
+		:global(.np:not(.video-on)) .status {
+			color: rgb(60 60 67 / 0.62);
+		}
+		:global(.np:not(.video-on)) .line {
+			color: rgb(29 29 31 / 0.52);
+		}
+		:global(.np:not(.video-on)) .synced {
+			color: rgb(29 29 31 / 0.42);
+		}
+		:global(.np:not(.video-on)) .synced.past {
+			color: rgb(29 29 31 / 0.52);
+		}
+		:global(.np:not(.video-on)) .synced.active {
+			color: #1d1d1f;
+			text-shadow: none;
+		}
+		:global(.np:not(.video-on)) .synced:hover {
+			background: rgb(0 0 0 / 0.05);
+		}
+		:global(.np:not(.video-on)) .plain {
+			color: rgb(29 29 31 / 0.86);
+		}
+	}
 </style>

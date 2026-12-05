@@ -21,6 +21,7 @@ export class InterruptionGuard {
 	private resumeAfter = false;
 	private userPausing = false;
 	private systemPausedAt = -Infinity;
+	private undefinedSessionAt = -Infinity;
 
 	constructor(
 		audio: HTMLAudioElement,
@@ -59,8 +60,19 @@ export class InterruptionGuard {
 	}
 
 	private readonly onPause = () => {
-		this.systemPausedAt = this.userPausing ? -Infinity : performance.now();
-		this.userPausing = false;
+		if (this.userPausing || this.audio.ended) {
+			this.systemPausedAt = -Infinity;
+			this.userPausing = false;
+			return;
+		}
+		const now = performance.now();
+		this.systemPausedAt = now;
+		// Some iOS versions fire `audioSession.statechange` (with state=undefined)
+		// a millisecond before `<audio>` emits `pause`.
+		if (!this.session?.state && now - this.undefinedSessionAt < SYSTEM_PAUSE_WINDOW_MS) {
+			this.resumeAfter = true;
+			this.undefinedSessionAt = -Infinity;
+		}
 	};
 
 	private readonly onStateChange = () => {
@@ -76,6 +88,8 @@ export class InterruptionGuard {
 				logPlayback('interruption-resume', 'resuming after audio session restored');
 				this.resume();
 			}
+		} else if (!state && this.audio.paused && !this.audio.ended) {
+			this.undefinedSessionAt = performance.now();
 		}
 	};
 }

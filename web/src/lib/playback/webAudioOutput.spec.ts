@@ -211,16 +211,6 @@ describe('WebAudioOutput', () => {
 		output.dispose();
 	});
 
-	it("applies ReplayGain on the element's own trim gain", async () => {
-		const { output, ctx } = await load();
-		const el = document.createElement('audio');
-		output.attach(el);
-		const trim = [...ctx.sources[1].targets][0];
-		output.setTrim(el, 0.5);
-		expect(trim.gain.value).toBe(0.5);
-		output.dispose();
-	});
-
 	it('suspends the context once nothing has played for a while, resumes on play', async () => {
 		vi.useFakeTimers();
 		const { output, ctx } = await load(() => false);
@@ -295,44 +285,5 @@ describe('audioSettings', () => {
 		expect(reloaded.preset).toBe('Custom');
 		expect(reloaded.gains[0]).toBe(12);
 		expect(reloaded.eqEnabled).toBe(true);
-	});
-});
-
-describe('audioSettings: Sound Enhancer', () => {
-	beforeEach(() => {
-		localStorage.clear();
-		vi.resetModules();
-	});
-
-	it('persists the switch and clamps the level', async () => {
-		const { audioSettings } = await import('./audioSettings.svelte');
-		audioSettings.setEnhancer(true);
-		audioSettings.setEnhancerLevel(3);
-		audioSettings.flush();
-		vi.resetModules();
-		const reloaded = (await import('./audioSettings.svelte')).audioSettings;
-		expect(reloaded.enhancer).toBe(true);
-		expect(reloaded.enhancerLevel).toBe(1);
-	});
-});
-
-describe('ReplayGain', () => {
-	it('uses album gain only while an album plays in order', async () => {
-		const { gainModeFor } = await import('./replayGain');
-		const queue = [{ id: '1', title: 'a', albumId: 'x' }, { id: '2', title: 'b', albumId: 'x' }, { id: '3', title: 'c', albumId: 'y' }];
-		expect(gainModeFor(queue, 0, false)).toBe('album');
-		expect(gainModeFor(queue, 0, true)).toBe('track');
-		expect(gainModeFor(queue, 2, false)).toBe('track');
-	});
-
-	it('converts dB to linear and keeps the peak from clipping', async () => {
-		const { replayGainFactor } = await import('./replayGain');
-		const song = (replayGain: object) => ({ id: '1', title: 't', replayGain });
-		expect(replayGainFactor(song({ trackGain: -6 }), 'track')).toBeCloseTo(0.501, 3);
-		// +6 dB would push a 0.9 peak past full scale: held at 1/0.9.
-		expect(replayGainFactor(song({ trackGain: 6, trackPeak: 0.9 }), 'track')).toBeCloseTo(1 / 0.9);
-		// No album gain: falls back to the track's.
-		expect(replayGainFactor(song({ trackGain: -3 }), 'album')).toBeCloseTo(10 ** (-3 / 20));
-		expect(replayGainFactor({ id: 'yt-1', title: 't' }, 'track')).toBe(1);
 	});
 });

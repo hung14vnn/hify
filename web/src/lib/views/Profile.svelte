@@ -10,7 +10,6 @@
     audioSettings,
     type AudioEngine,
   } from "../playback/audioSettings.svelte";
-  import { enhancerMode } from "../playback/cutoffDetector";
   import { getPlayer } from "../player.svelte";
 
   let { onsignout }: { onsignout: () => void } = $props();
@@ -32,10 +31,6 @@
   if (!ui.me) ui.loadMe();
 
   const player = getPlayer();
-  /** How the Sound Enhancer treats the playing track, or null before one loads. */
-  const enhancing = $derived(
-    player.enhancerSource ? enhancerMode(player.enhancerSource) : null,
-  );
   const engines: [AudioEngine, string][] = [
     ["element", "Standard"],
     ["webaudio", "Web Audio (Beta)"],
@@ -503,86 +498,6 @@
       </div>
       <Icon name="chevronRight" size={16} class="chev" />
     </a>
-    <label
-      class="row switch-row"
-      class:disabled={!player.webAudio}
-      style="border-top: 0.5px solid var(--hairline);"
-    >
-      <span class="icon-box" style="background: var(--accent);"
-        ><Icon name="wand" size={18} /></span
-      >
-      <div class="text">
-        <span class="label">Sound Enhancer</span>
-        <span class="detail">
-          {#if !player.webAudio}
-            Requires the Web Audio engine
-          {:else if audioSettings.enhancer && enhancing && enhancing !== "unknown"}
-            {#if enhancing === "lossless"}
-              This song is lossless — nothing to restore.
-            {:else if enhancing === "detail"}
-              Compressed, full bandwidth — adding fine high detail.
-            {:else}
-              Restoring treble above {(
-                (player.enhancerSource?.cutoff ?? 0) / 1000
-              ).toFixed(1)} kHz.
-            {/if}
-          {:else}
-            Restores brightness to compressed music.
-          {/if}
-        </span>
-      </div>
-      <input
-        type="checkbox"
-        class="switch"
-        checked={audioSettings.enhancer}
-        disabled={!player.webAudio}
-        onchange={(e) => audioSettings.setEnhancer(e.currentTarget.checked)}
-      />
-    </label>
-    {#if player.webAudio && audioSettings.enhancer}
-      <div class="row level" style="border-top: 0.5px solid var(--hairline);">
-        <span class="detail">Low</span>
-        <div class="level-slider">
-          <Slider
-            value={audioSettings.enhancerLevel}
-            max={1}
-            step={0.05}
-            label="Sound Enhancer level"
-            onchange={(v) => audioSettings.setEnhancerLevel(v)}
-            oninput={(v) => v !== null && audioSettings.setEnhancerLevel(v)}
-          />
-        </div>
-        <span class="detail">High</span>
-      </div>
-    {/if}
-    <label
-      class="row switch-row"
-      class:disabled={!player.webAudio}
-      style="border-top: 0.5px solid var(--hairline);"
-    >
-      <span class="icon-box" style="background: var(--accent);"
-        ><Icon name="speaker" size={18} /></span
-      >
-      <div class="text">
-        <span class="label">ReplayGain</span>
-        <span class="detail">
-          {#if !player.webAudio}
-            Requires the Web Audio engine
-          {:else if audioSettings.soundCheck}
-            Adjusts volume between songs to match their perceived loudness.
-          {:else}
-            Off — songs play at their original volume.
-          {/if}
-        </span>
-      </div>
-      <input
-        type="checkbox"
-        class="switch"
-        checked={audioSettings.soundCheck}
-        disabled={!player.webAudio}
-        onchange={(e) => audioSettings.setSoundCheck(e.currentTarget.checked)}
-      />
-    </label>
   </div>
   <h3 class="group-title">Storage</h3>
   <div class="group">
@@ -991,51 +906,6 @@
   .row.link :global(.chev) {
     color: var(--text-3);
     flex-shrink: 0;
-  }
-  .switch-row {
-    cursor: pointer;
-  }
-  .switch-row.disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-  /* iOS switch */
-  .switch {
-    appearance: none;
-    position: relative;
-    width: 51px;
-    height: 31px;
-    margin: 0;
-    flex-shrink: 0;
-    border-radius: 999px;
-    background: var(--fill-strong);
-    transition: background-color 0.2s ease;
-    cursor: inherit;
-  }
-  .switch::after {
-    content: "";
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 27px;
-    height: 27px;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: 0 2px 6px rgb(0 0 0 / 0.25);
-    transition: transform 0.2s cubic-bezier(0.3, 0.7, 0.4, 1);
-  }
-  .switch:checked {
-    background: #34c759;
-  }
-  .switch:checked::after {
-    transform: translateX(20px);
-  }
-  .row.level {
-    padding-left: 58px;
-  }
-  .level-slider {
-    flex: 1;
-    min-width: 0;
   }
   /* iOS segmented control */
   .segmented {

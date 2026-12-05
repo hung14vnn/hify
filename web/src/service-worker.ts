@@ -42,7 +42,12 @@ precacheAndRoute([
 
 // Warm the shell so the first offline launch after install works.
 sw.addEventListener('install', (event) => {
-	event.waitUntil(caches.open(NAV).then((c) => c.add(SHELL_URL)));
+	event.waitUntil(
+		caches.open(NAV).then(async (c) => {
+			const res = await fetch(SHELL_URL, { cache: 'no-store' }).catch(() => null);
+			if (res?.ok) await c.put(SHELL_URL, res);
+		})
+	);
 });
 
 // Drop the `shell-<version>` caches left by the pre-Workbox worker.
@@ -122,7 +127,7 @@ registerRoute(
 	new NavigationRoute(
 		new NetworkFirst({
 			cacheName: NAV,
-			networkTimeoutSeconds: 3,
+			networkTimeoutSeconds: 8,
 			plugins: [okOnly(), { cacheKeyWillBeUsed: async () => SHELL_URL }]
 		}),
 		{ denylist: [/\/rest\//] }

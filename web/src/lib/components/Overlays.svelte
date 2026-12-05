@@ -282,6 +282,20 @@
 	</div>
 {/if}
 
+{#if ui.updateAvailable && !ui.updateDismissed}
+	<div class="update-banner" role="status" in:toast out:fadeOnly>
+		<span>New version available</span>
+		<button class="update-reload" onclick={() => location.reload()}>Reload</button>
+		<button
+			class="update-close"
+			aria-label="Dismiss update"
+			onclick={() => (ui.updateDismissed = true)}
+		>
+			<Icon name="close" size={14} />
+		</button>
+	</div>
+{/if}
+
 {#if ui.toast}
 	<div class="toast" role="status" in:toast out:fadeOnly>{ui.toast}</div>
 {/if}
@@ -677,5 +691,47 @@
 		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
 		white-space: nowrap;
 		will-change: transform, opacity;
+	}
+	.update-banner {
+		position: fixed;
+		z-index: 96;
+		left: 50%;
+		top: calc(12px + env(safe-area-inset-top));
+		transform: translateX(-50%);
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		padding: 7px 10px 7px 14px;
+		border-radius: 999px;
+		font-size: 13px;
+		font-weight: 500;
+		color: var(--text);
+		background: var(--menu, rgba(32, 32, 35, 0.92));
+		border: 0.5px solid var(--hairline);
+		backdrop-filter: blur(20px);
+		-webkit-backdrop-filter: blur(20px);
+		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+		white-space: nowrap;
+		will-change: transform, opacity;
+	}
+	.update-reload {
+		padding: 4px 12px;
+		border-radius: 999px;
+		font-size: 12px;
+		font-weight: 600;
+		background: var(--accent);
+		color: #fff;
+	}
+	.update-close {
+		width: 24px;
+		height: 24px;
+		border-radius: 999px;
+		display: grid;
+		place-items: center;
+		color: var(--text-2);
+	}
+	.update-close:hover {
+		background: var(--fill);
+		color: var(--text);
 	}
 </style>

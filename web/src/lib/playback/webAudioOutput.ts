@@ -1,25 +1,19 @@
 // Web Audio output for the player (Settings › Playback › Web Audio). Every audio
 // element the player creates is fed into one graph:
 //
-//   element → MediaElementSource → trim → fade ─┐
-//   element → MediaElementSource → trim → fade ─┴→ bus → [KaraokeCut] → karaokeOut → [preamp → 10 EQ bands] → eqOut
-//        eqOut → [Sound Enhancer] → volume → speakers
+//   element → MediaElementSource → fade ─┐
+//   element → MediaElementSource → fade ─┴→ bus → [KaraokeCut] → karaokeOut → [preamp → 10 EQ bands] → eqOut → volume → speakers
 //
 // Optional stages are spliced in only while they are on, so the default path is
 // bus → eqOut → volume: biquads and shapers cost battery even when they do nothing.
-// Volume is a GainNode, which iOS honours (it ignores `audio.volume`). Per element,
-// `trim` holds the track's ReplayGain and `fade` the crossfade, so the two never
-// fight over one parameter's automation. While the
-// enhancer is on, an analyser briefly taps the bus at the start of each track to
-// find where its treble was cut off (see cutoffDetector.ts).
+// Volume is a GainNode, which iOS honours (it ignores `audio.volume`).
 // Kept apart from the player so the plain <audio> engine never touches any of this.
 import { audioSettings } from './audioSettings.svelte';
-import { CutoffDetector, enhancerMode, type EnhancerSource } from './cutoffDetector';
 import { logPlayback } from './debugLog';
 import { EQ_BAND_COUNT, EQ_FREQUENCIES } from './eqPresets';
 
 const EQ_Q = 1.4;
-/** Seconds for volume, EQ and enhancer moves to settle: quick, without zipper noise. */
+/** Seconds for volume and EQ moves to settle: quick, without zipper noise. */
 const RAMP_S = 0.03;
 /** Crossfade curves: cos/sin raised to this (see `crossfade`). */
 const FADE_SHAPE = 1.5;
@@ -39,131 +33,6 @@ type AudioContextCtor = typeof AudioContext;
 function hold(param: AudioParam, now: number) {
 	if (typeof param.cancelAndHoldAtTime === 'function') param.cancelAndHoldAtTime(now);
 	else param.cancelScheduledValues(now);
-}
-
-/**
- * x²: every frequency f in comes out at 2f (one octave up, the "warm" even
- * harmonic of tube exciters), plus DC and difference tones the highpass after it
- * removes. Unlike a soft clipper it has no linear part, so it adds harmonics
- * only: an earlier tanh curve was nearly linear at music levels and mostly acted
- * as a harsh +6 dB treble boost.
- */
-function exciterCurve(samples = 2048): Float32Array<ArrayBuffer> {
-	const curve = new Float32Array(samples);
-	for (let i = 0; i < samples; i++) {
-		const x = (i / (samples - 1)) * 2 - 1;
-		curve[i] = x * x;
-	}
-	return curve;
-}
-
-/** Highpass Q (dB) for a flat Butterworth knee: no resonant bump at the corner. */
-const FLAT_Q_DB = -3;
-/** Into the shaper after the compressor (which settles highs around -18 dBFS). */
-const DRIVE = 4;
-
-/**
- * Exciter bands per mode: `source`, the band whose octave-up harmonics are made;
- * `keep`, the highpass after the shaper (only harmonics above it are added); and
- * strength.
- */
-function enhancerBands(source: EnhancerSource): { source: number; keep: number; amount: number } {
-	switch (enhancerMode(source)) {
-		case 'lossless':
-			return { source: 3000, keep: 6000, amount: 0 };
-		case 'restore': {
-			// The octave below the cutoff, doubled, fills the octave above it.
-			const cutoff = source.cutoff!;
-			return {
-				source: Math.max(3000, Math.min(10_000, cutoff / 2)),
-				keep: Math.max(6000, cutoff * 0.95),
-				amount: 1
-			};
-		}
-		case 'detail':
-			// Already full-band (Opus fills its top with shaped noise): only a trace,
-			// at the very top, where more would just bring that noise forward.
-			return { source: 6000, keep: 12_000, amount: 0.3 };
-		default:
-			return { source: 3500, keep: 7000, amount: 0.5 };
-	}
-}
-
-/**
- * Sound Enhancer (an exciter): the signal untouched, plus generated harmonics of
- * its highs. Compressed audio loses its top end; this brings back brightness
- * (synthesised, not the lost detail itself). Given the track's cutoff it works
- * right below it, so the new harmonics land where the encoder removed the
- * original ones; lossless audio is left alone. The compressor evens out the
- * level into the shaper, so the harmonics follow the music instead of flaring
- * on loud cymbals and sibilants.
- *
- *   in ──────────────────────────────────────────────────────────────────────┐
- *   in → highpass (source) → compressor → drive → x² → highpass (keep) → wet ┴→ out
- */
-class SoundEnhancer {
-	readonly input: GainNode;
-	readonly output: GainNode;
-	private readonly wet: GainNode;
-	private readonly lowCut: BiquadFilterNode;
-	private readonly highPass: BiquadFilterNode;
-	private level = 0.5;
-	private source: EnhancerSource = { lossless: false, cutoff: null };
-
-	constructor(private readonly ctx: AudioContext) {
-		this.input = ctx.createGain();
-		this.output = ctx.createGain();
-		this.input.connect(this.output);
-
-		this.lowCut = ctx.createBiquadFilter();
-		this.lowCut.type = 'highpass';
-		this.lowCut.Q.value = FLAT_Q_DB;
-		const leveler = ctx.createDynamicsCompressor();
-		leveler.threshold.value = -45;
-		leveler.knee.value = 6;
-		leveler.ratio.value = 20;
-		leveler.attack.value = 0.002;
-		leveler.release.value = 0.08;
-		const drive = ctx.createGain();
-		drive.gain.value = DRIVE;
-		const shaper = ctx.createWaveShaper();
-		shaper.curve = exciterCurve();
-		shaper.oversample = '2x';
-		// Keeps only the harmonics above the band (and drops x²'s DC and difference tones).
-		this.highPass = ctx.createBiquadFilter();
-		this.highPass.type = 'highpass';
-		this.highPass.Q.value = FLAT_Q_DB;
-		this.wet = ctx.createGain();
-		this.input
-			.connect(this.lowCut)
-			.connect(leveler)
-			.connect(drive)
-			.connect(shaper)
-			.connect(this.highPass)
-			.connect(this.wet)
-			.connect(this.output);
-		this.update();
-	}
-
-	/** 0 (low) … 1 (high). */
-	setLevel(level: number) {
-		this.level = level;
-		this.update();
-	}
-
-	setSource(source: EnhancerSource) {
-		this.source = source;
-		this.update();
-	}
-
-	private update() {
-		const now = this.ctx.currentTime;
-		const bands = enhancerBands(this.source);
-		this.lowCut.frequency.setTargetAtTime(bands.source, now, RAMP_S);
-		this.highPass.frequency.setTargetAtTime(bands.keep, now, RAMP_S);
-		// Lossless audio is missing nothing: amount 0, the dry signal alone.
-		this.wet.gain.setTargetAtTime((0.05 + 0.25 * this.level) * bands.amount, now, RAMP_S);
-	}
 }
 
 /**
@@ -245,16 +114,10 @@ export class WebAudioOutput {
 	private readonly preamp: GainNode;
 	private readonly filters: BiquadFilterNode[];
 	private readonly eqOut: GainNode;
-	private readonly enhancer: SoundEnhancer;
-	private readonly detector: CutoffDetector;
-	private source: EnhancerSource = { lossless: false, cutoff: null };
-	private lossless = false;
-	private lastLossyCutoff: number | null = null;
 	private readonly volume: GainNode;
-	private readonly channels = new WeakMap<HTMLMediaElement, { trim: GainNode; fade: GainNode }>();
-	/** Whether the bus feeds the EQ / eqOut feeds the enhancer; null until first routed. */
+	private readonly channels = new WeakMap<HTMLMediaElement, { fade: GainNode }>();
+	/** Whether the bus feeds the EQ; null until first routed. */
 	private eqRouted: boolean | null = null;
-	private enhancerRouted: boolean | null = null;
 	private readonly stopSettings: () => void;
 	private readonly unlockEvents = ['pointerdown', 'touchend', 'keydown'] as const;
 	private readonly elements = new Set<HTMLMediaElement>();
@@ -262,12 +125,8 @@ export class WebAudioOutput {
 
 	/**
 	 * `wantsSound()`: the player means to be playing, so a suspended context is resumed.
-	 * `onSource`: what the Sound Enhancer knows about the playing track, as it learns it.
 	 */
-	constructor(
-		private readonly wantsSound: () => boolean,
-		private readonly onSource: (source: EnhancerSource) => void = () => {}
-	) {
+	constructor(private readonly wantsSound: () => boolean) {
 		const Ctor: AudioContextCtor =
 			window.AudioContext ?? (window as unknown as { webkitAudioContext: AudioContextCtor }).webkitAudioContext;
 		this.ctx = new Ctor({ latencyHint: 'playback' });
@@ -289,14 +148,8 @@ export class WebAudioOutput {
 			prev = f;
 		}
 		prev.connect(this.eqOut);
-		this.enhancer = new SoundEnhancer(this.ctx);
-		this.enhancer.output.connect(this.volume);
+		this.eqOut.connect(this.volume);
 		this.volume.connect(this.ctx.destination);
-		// Measured on the bus: the file as decoded, before the EQ colours it.
-		this.detector = new CutoffDetector(this.ctx, this.bus, (hz) => {
-			this.setSource({ lossless: false, cutoff: hz });
-			logPlayback('enhancer-cutoff', `${Math.round(hz)} Hz → ${enhancerMode(this.source)}`);
-		});
 
 		this.applySettings();
 		this.stopSettings = audioSettings.onChange(() => this.applySettings());
@@ -314,23 +167,12 @@ export class WebAudioOutput {
 	/** Route an element's sound through the graph. An element can only ever join one. */
 	attach(el: HTMLMediaElement) {
 		if (this.channels.has(el)) return;
-		const trim = this.ctx.createGain();
 		const fade = this.ctx.createGain();
-		this.ctx.createMediaElementSource(el).connect(trim).connect(fade).connect(this.bus);
-		this.channels.set(el, { trim, fade });
+		this.ctx.createMediaElementSource(el).connect(fade).connect(this.bus);
+		this.channels.set(el, { fade });
 		this.elements.add(el);
 		el.addEventListener('play', this.onElementPlay);
 		for (const type of ['pause', 'ended', 'emptied']) el.addEventListener(type, this.onElementIdle);
-	}
-
-	/** ReplayGain for what `el` plays (linear); `smooth` for a change mid-song. */
-	setTrim(el: HTMLMediaElement, gain: number, smooth = false) {
-		const param = this.channels.get(el)?.trim.gain;
-		if (!param) return;
-		const now = this.ctx.currentTime;
-		hold(param, now);
-		if (smooth) param.setTargetAtTime(gain, now, RAMP_S * 5);
-		else param.setValueAtTime(gain, now);
 	}
 
 	/**
@@ -453,32 +295,12 @@ export class WebAudioOutput {
 			});
 	}
 
-	/**
-	 * A new track started loading. A lossless file needs nothing measured; a lossy
-	 * one is measured while the enhancer is on, keeping the previous lossy track's
-	 * cutoff meanwhile, which usually fits (same album, same source).
-	 */
-	trackChanged(lossless: boolean) {
-		this.lossless = lossless;
-		this.detector.stop();
-		this.setSource({ lossless, cutoff: lossless ? null : this.lastLossyCutoff });
-		if (!lossless && audioSettings.enhancer) this.detector.start();
-	}
-
-	private setSource(source: EnhancerSource) {
-		this.source = source;
-		if (!source.lossless) this.lastLossyCutoff = source.cutoff;
-		this.enhancer.setSource(source);
-		this.onSource(source);
-	}
-
 	dispose() {
 		clearTimeout(this.idleTimer);
 		for (const el of this.elements) {
 			el.removeEventListener('play', this.onElementPlay);
 			for (const type of ['pause', 'ended', 'emptied']) el.removeEventListener(type, this.onElementIdle);
 		}
-		this.detector.stop();
 		this.stopSettings();
 		this.ctx.removeEventListener('statechange', this.onStateChange);
 		for (const type of this.unlockEvents) document.removeEventListener(type, this.unlock, true);
@@ -520,7 +342,6 @@ export class WebAudioOutput {
 	private applySettings() {
 		this.applyKaraoke();
 		this.applyEq();
-		this.applyEnhancer();
 	}
 
 	private applyKaraoke() {
@@ -553,19 +374,5 @@ export class WebAudioOutput {
 		this.eqRouted = on;
 		// Off: skip the filters entirely (they still exist, just out of the path).
 		this.karaokeOut.connect(on ? this.preamp : this.eqOut);
-	}
-
-	private applyEnhancer() {
-		// Bypass the harmonic exciter during vocal-cut karaoke so vocal sibilance isn't amplified.
-		const on = audioSettings.enhancer && !this.karaokeEnabled;
-		this.enhancer.setLevel(audioSettings.enhancerLevel);
-		if (on === this.enhancerRouted) return;
-		const first = this.enhancerRouted === null;
-		if (!first) this.eqOut.disconnect(this.enhancerRouted ? this.enhancer.input : this.volume);
-		this.enhancerRouted = on;
-		this.eqOut.connect(on ? this.enhancer.input : this.volume);
-		// Turned on mid-track: measure the track already playing.
-		if (on && !first && !this.lossless) this.detector.start();
-		else if (!on) this.detector.stop();
 	}
 }

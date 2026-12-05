@@ -96,6 +96,9 @@ _YDL_BASE_OPTIONS: dict[str, object] = {
 }
 if settings.outbound_proxy:
     _YDL_BASE_OPTIONS["proxy"] = settings.outbound_proxy
+_YT_COOKIES_FILE = settings.music_db_path.parent / "yt_cookies.txt"
+if _YT_COOKIES_FILE.is_file():
+    _YDL_BASE_OPTIONS["cookiefile"] = str(_YT_COOKIES_FILE)
 _YDL_FLAT_OPTIONS: dict[str, object] = {**_YDL_BASE_OPTIONS, "extract_flat": True}
 _YDL_OPUS_OPTIONS: dict[str, object] = {
     **_YDL_BASE_OPTIONS,
@@ -207,6 +210,13 @@ class _StreamCache:
 # ---------------------------------------------------------------------------
 
 
+_BOT_CHECK_FALLBACK_CLIENTS: tuple[list[str], ...] = (["android_vr"], ["tv"], ["ios"])
+
+
+def _is_bot_check(exc: Exception) -> bool:
+    return "not a bot" in str(exc).lower()
+
+
 class _YtDlp:
     """Thin, synchronous wrapper around yt-dlp."""
 
@@ -254,6 +264,7 @@ class _YtDlp:
         """Extract the audio URL for a known YouTube Music video."""
         url = f"https://www.youtube.com/watch?v={video_id}"
         options = _YDL_M4A_OPTIONS if fmt == "m4a" else _YDL_OPUS_OPTIONS
+        info = None
         for attempt in range(2):
             try:
                 with YoutubeDL(options) as ydl:
@@ -262,6 +273,27 @@ class _YtDlp:
             except Exception as exc:
                 if attempt == 0 and ("SSLError" in str(exc) or "UNEXPECTED_EOF" in str(exc)):
                     continue
+                if _is_bot_check(exc):
+                    last_exc = exc
+                    for client in _BOT_CHECK_FALLBACK_CLIENTS:
+                        fallback_opts = {
+                            **options,
+                            "extractor_args": {"youtube": {"player_client": client}},
+                        }
+                        try:
+                            with YoutubeDL(fallback_opts) as ydl:
+                                info = ydl.extract_info(url, download=False)
+                            logger.info(
+                                "yt-dlp bot-check fallback %s succeeded for %s",
+                                client,
+                                video_id,
+                            )
+                            break
+                        except Exception as fb_exc:  # noqa: BLE001
+                            last_exc = fb_exc
+                    else:
+                        raise last_exc from exc
+                    break
                 raise
         return (
             _YtDlp._to_stream_info(info, video_id, expected_format=fmt)

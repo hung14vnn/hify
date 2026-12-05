@@ -101,12 +101,10 @@ class FakeAudioSession extends EventTarget {
 class FakeWebAudioOutput {
 	attach() {}
 	setVolume() {}
-	setTrim() {}
 	quickFadeIn() {}
 	silenceFade() {}
 	crossfade() {}
 	resetFade(_el: HTMLAudioElement) {}
-	trackChanged() {}
 	resume() {}
 	dispose() {}
 }

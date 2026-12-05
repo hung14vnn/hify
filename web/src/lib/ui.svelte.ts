@@ -20,6 +20,8 @@ class UI {
 	panel = $state<'lyrics' | 'queue' | null>(null);
 	menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
 	toast = $state<string | null>(null);
+	updateAvailable = $state(false);
+	updateDismissed = $state(false);
 	sleepTimerPicker = $state(false);
 	playlistPicker = $state<Song[] | null>(null);
 	/** Library item waiting for the user to confirm its removal (see Overlays). */

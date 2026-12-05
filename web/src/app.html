@@ -14,6 +14,42 @@
 		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
 		<link rel="icon" href="%sveltekit.assets%/icon.svg" type="image/svg+xml" />
 		<link rel="apple-touch-icon" href="%sveltekit.assets%/icons/apple-touch-icon.png" />
+		<script>
+			(function () {
+				var key = 'hify:chunk-reload';
+				function recover() {
+					try {
+						var last = Number(sessionStorage.getItem(key) || 0);
+						if (Date.now() - last < 15000) return;
+						sessionStorage.setItem(key, String(Date.now()));
+					} catch {}
+					var p = typeof caches !== 'undefined' ? caches.delete('nav-v1').catch(function () {}) : Promise.resolve();
+					p.finally(function () {
+						location.reload();
+					});
+				}
+				window.addEventListener(
+					'error',
+					function (e) {
+						var t = e && e.target;
+						if (t && t.tagName === 'SCRIPT' && t.src && t.src.indexOf('/_app/immutable/') !== -1) {
+							recover();
+						}
+					},
+					true
+				);
+				window.addEventListener('unhandledrejection', function (e) {
+					var msg = String((e && e.reason && (e.reason.message || e.reason)) || '');
+					if (
+						msg.indexOf('Failed to fetch dynamically imported module') !== -1 ||
+						msg.indexOf('Importing a module script failed') !== -1 ||
+						msg.indexOf('error loading dynamically imported module') !== -1
+					) {
+						recover();
+					}
+				});
+			})();
+		</script>
 		%sveltekit.head%
 	</head>
 	<body>

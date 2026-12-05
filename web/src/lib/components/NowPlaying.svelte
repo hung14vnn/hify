@@ -491,13 +491,6 @@
 		return `${kind} · ${Math.round(secs)}s`;
 	});
 
-	const replayGainLabel = $derived.by(() => {
-		const g = song?.replayGain?.trackGain;
-		if (typeof g === "number")
-			return `${g > 0 ? "+" : ""}${g.toFixed(1)} dB`;
-		return audioSettings.soundCheck ? "0.0 dB (Check on)" : "Off";
-	});
-
 	const outputLabel = $derived(
 		player.castStalled
 			? "Not responding"
@@ -1401,17 +1394,11 @@
 							<dd>{player.webAudio ? "Web Audio DSP" : "Native Audio"}{player.webAudio && player.sampleRate ? ` · ${(player.sampleRate / 1000).toFixed(1)} kHz` : ""}</dd>
 						</div>
 						<div class="specs-row">
-							<dt>Sound Check</dt>
-							<dd>{replayGainLabel}</dd>
-						</div>
-						<div class="specs-row">
 							<dt>Equalizer</dt>
 							<dd>
 								{audioSettings.eqEnabled
 									? audioSettings.preset
-									: audioSettings.enhancer
-										? "Sound Enhancer"
-										: "Off"}
+									: "Off"}
 							</dd>
 						</div>
 						<div class="specs-row">
@@ -3063,5 +3050,172 @@
 		place-items: center;
 		z-index: 4;
 		cursor: pointer;
+	}
+
+	@media (prefers-color-scheme: light) {
+		.np:not(.video-on) {
+			color: #1d1d1f;
+			background: #ffffff;
+			--text: #1d1d1f;
+			--text-2: rgb(60 60 67 / 0.62);
+			--slider-fill: rgb(60 60 67 / 0.72);
+			--slider-track: rgb(60 60 67 / 0.16);
+		}
+		.np:not(.video-on) .backdrop {
+			background: #ffffff;
+		}
+		.np:not(.video-on) .backdrop-canvas {
+			opacity: 0.45;
+		}
+		.np:not(.video-on) .tint {
+			background:
+				radial-gradient(
+					120% 70% at 50% 42%,
+					color-mix(in srgb, var(--top) 18%, transparent),
+					transparent 72%
+				),
+				linear-gradient(
+					180deg,
+					#ffffff 0%,
+					rgb(255 255 255 / 0.82) 38%,
+					rgb(255 255 255 / 0.88) 100%
+				);
+		}
+		.np:not(.video-on) .mesh-aura {
+			opacity: 0.35;
+		}
+		.np:not(.video-on) .backdrop::after {
+			background: none;
+		}
+		.np:not(.video-on) .dismiss {
+			color: rgb(60 60 67 / 0.45);
+		}
+		.np:not(.video-on) .pill {
+			background: rgb(60 60 67 / 0.25);
+		}
+		.np:not(.video-on) .show-controls {
+			color: #1d1d1f;
+			background: rgb(118 118 128 / 0.16);
+		}
+		.np:not(.video-on) .sing-corner {
+			color: #1d1d1f;
+			background: rgb(118 118 128 / 0.14);
+		}
+		.np:not(.video-on) .sing-corner.on {
+			color: #fff;
+			background: #1d1d1f;
+		}
+		.np:not(.video-on) :global(.artist),
+		.np:not(.video-on) :global(.c-artist) {
+			color: rgb(60 60 67 / 0.62);
+		}
+		.np:not(.video-on) .round {
+			color: #1d1d1f;
+			background: rgb(118 118 128 / 0.12);
+		}
+		.np:not(.video-on) .round.on {
+			background: rgb(118 118 128 / 0.24);
+		}
+		.np:not(.video-on) .karaoke-spin {
+			border-color: rgb(60 60 67 / 0.25);
+			border-top-color: #1d1d1f;
+		}
+		.np:not(.video-on) .times {
+			color: rgb(60 60 67 / 0.5);
+		}
+		.np:not(.video-on) .quality-badge,
+		.np:not(.video-on) .sing-label,
+		.np:not(.video-on) .fade-notice {
+			color: rgb(29 29 31 / 0.82);
+		}
+		.np:not(.video-on) .fade-notice-text {
+			background: linear-gradient(
+				90deg,
+				rgb(29 29 31 / 0.45) 0%,
+				rgb(29 29 31 / 0.45) 38%,
+				rgb(29 29 31 / 0.95) 50%,
+				rgb(29 29 31 / 0.45) 62%,
+				rgb(29 29 31 / 0.45) 100%
+			);
+			background-size: 300% 100%;
+			-webkit-background-clip: text;
+			background-clip: text;
+		}
+		.np:not(.video-on) .sing-float {
+			color: #1d1d1f;
+			background: rgb(118 118 128 / 0.12);
+		}
+		.np:not(.video-on) .sing-float.on {
+			color: #fff;
+			background: #1d1d1f;
+		}
+		.np:not(.video-on) .transport button {
+			color: #1d1d1f;
+		}
+		.np:not(.video-on) .transport button:active {
+			background: rgb(0 0 0 / 0.08);
+		}
+		.np:not(.video-on) .volume {
+			color: rgb(60 60 67 / 0.58);
+		}
+		.np:not(.video-on) .foot,
+		.np:not(.video-on) .output {
+			color: rgb(60 60 67 / 0.62);
+		}
+		.np:not(.video-on) .foot.on {
+			color: #fff;
+			background: #1d1d1f;
+		}
+		.np:not(.video-on) .output.connected {
+			color: #1d1d1f;
+		}
+		.np:not(.video-on) .output.stalled,
+		.np:not(.video-on) .active-timer-text,
+		.np:not(.video-on) .quality.muted {
+			color: #b25000;
+		}
+		.np:not(.video-on) .specs-sheet {
+			background: rgb(255 255 255 / 0.92);
+			border-color: rgb(0 0 0 / 0.1);
+			color: #1d1d1f;
+		}
+		.np:not(.video-on) .specs-badge {
+			background: rgb(118 118 128 / 0.12);
+			border-color: rgb(0 0 0 / 0.08);
+			color: #1d1d1f;
+		}
+		.np:not(.video-on) .specs-close {
+			background: rgb(118 118 128 / 0.14);
+			color: rgb(60 60 67 / 0.8);
+		}
+		.np:not(.video-on) .specs-section-title,
+		.np:not(.video-on) .quality-option small,
+		.np:not(.video-on) .specs-list dt,
+		.np:not(.video-on) .nothing {
+			color: rgb(60 60 67 / 0.6);
+		}
+		.np:not(.video-on) .specs-group {
+			background: rgb(118 118 128 / 0.08);
+			border-color: rgb(0 0 0 / 0.08);
+		}
+		.np:not(.video-on) .specs-row + .specs-row::before {
+			background: rgb(0 0 0 / 0.08);
+		}
+		.np:not(.video-on) .quality-option,
+		.np:not(.video-on) .quality-label,
+		.np:not(.video-on) .specs-list dd {
+			color: #1d1d1f;
+		}
+		.np:not(.video-on) .quality-option:hover:not(:disabled) {
+			background: rgb(0 0 0 / 0.04);
+		}
+		.np:not(.video-on) .specs-list dd.highlight {
+			color: #15803d;
+		}
+	}
+	@media (max-width: 899px) and (prefers-color-scheme: light) {
+		.np:not(.video-on) {
+			border-radius: 0;
+		}
 	}
 </style>

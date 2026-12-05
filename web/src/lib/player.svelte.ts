@@ -3,7 +3,6 @@ import { build, buildLabel } from './build';
 import { isPlaybackLogEnabled, logPlayback } from './playback/debugLog';
 import { audioSettings } from './playback/audioSettings.svelte';
 import { AutoMixPair, type MixSource } from './playback/autoMix';
-import { isLossless, type EnhancerSource } from './playback/cutoffDetector';
 import { InterruptionGuard } from './playback/interruptions';
 import { clearMediaSession, setMediaMetadata, setMediaPosition, setupMediaSession } from './playback/mediaSession';
 import {
@@ -18,7 +17,6 @@ import {
 	type Repeat
 } from './playback/queue';
 import { pickOutput, watchRemotePlayback, type CastState } from './playback/remotePlayback';
-import { gainModeFor, replayGainFactor } from './playback/replayGain';
 import { SingleTab } from './playback/singleTab';
 import { WebAudioOutput } from './playback/webAudioOutput';
 import { clearSnapshot, readSnapshot, writeSnapshot } from './playback/snapshot';
@@ -26,6 +24,18 @@ import { sleepTimer } from './sleepTimer.svelte';
 import type { Song } from './types';
 
 export type { Repeat };
+
+const LOSSLESS_SUFFIXES = new Set(['flac', 'wav', 'wave', 'aif', 'aiff', 'alac', 'ape', 'wv', 'dsf', 'dff']);
+/** ALAC usually arrives as .m4a like AAC; its bitrate gives it away. */
+const LOSSLESS_MIN_KBPS = 600;
+
+function isLossless(track: { suffix?: string; contentType?: string; bitRate?: number }): boolean {
+	const suffix = track.suffix?.toLowerCase() ?? '';
+	if (LOSSLESS_SUFFIXES.has(suffix)) return true;
+	const type = track.contentType?.toLowerCase() ?? '';
+	if (/flac|wav|aiff|alac/.test(type)) return true;
+	return suffix === 'm4a' && (track.bitRate ?? 0) >= LOSSLESS_MIN_KBPS;
+}
 
 /**
  * Streams the browser can't byte-seek (lossless remuxes, Spotify bridges): a seek
@@ -110,13 +120,10 @@ interface BlobFailure {
 }
 
 /** The Web Audio engine when the settings ask for it; plain <audio> if it can't start. */
-function createOutput(
-	wantsSound: () => boolean,
-	onSource: (source: EnhancerSource) => void
-): WebAudioOutput | null {
+function createOutput(wantsSound: () => boolean): WebAudioOutput | null {
 	if (audioSettings.activeEngine !== 'webaudio') return null;
 	try {
-		return new WebAudioOutput(wantsSound, onSource);
+		return new WebAudioOutput(wantsSound);
 	} catch (e) {
 		logPlayback('webaudio-unavailable', String(e));
 		return null;
@@ -280,8 +287,6 @@ class Player {
 	duration = $state(0);
 	volume = $state(1);
 	muted = $state(false);
-	/** Web Audio: what the Sound Enhancer knows about the playing track (format, measured cutoff). */
-	enhancerSource = $state<EnhancerSource | null>(null);
 	shuffle = $state(false);
 	repeat = $state<Repeat>('off');
 	/** Karaoke: a karaoke mix is playing in place of `original` (raw: compared by id). */
@@ -332,8 +337,7 @@ class Player {
 	 * page load: an element joined to a graph can't leave it, so a change needs a restart.
 	 */
 	private readonly output: WebAudioOutput | null = createOutput(
-		() => this.playRequested,
-		(source) => (this.enhancerSource = source)
+		() => this.playRequested
 	);
 	/** Non-iOS: second element with the next track (`nextReady`) loaded and paused. */
 	private standby: HTMLAudioElement | null = null;
@@ -449,9 +453,7 @@ class Player {
 		void import('./offline').catch(() => {});
 
 		this.stopDiagnostics = this.startDiagnostics();
-		// Sound Check switched mid-song: apply it to the song playing.
 		if (this.output) this.stopAudioSettings = audioSettings.onChange(() => {
-			this.applyReplayGain(true);
 			if (!audioSettings.crossfade) this.cancelPreroll();
 			if (!this.autoMixEnabled) this.mixPair.clear();
 			else this.prepareMix();
@@ -913,7 +915,6 @@ class Player {
 			}
 			this.unshuffled = null;
 		}
-		this.applyReplayGain(true);
 		this.queueChanged();
 	}
 
@@ -1205,8 +1206,6 @@ class Player {
 			this.audio.load();
 			if (startAt > 0 && !serverSeek) this.audio.currentTime = startAt;
 		}
-		this.output?.trackChanged(isLossless(song));
-		this.applyReplayGain();
 		if (wantsPlayback) {
 			if (this.android) this.androidStartTime = this.audio.currentTime;
 			// Unlike Navidrome, play() right away rather than waiting for `canplay`: a cold
@@ -1263,21 +1262,6 @@ class Player {
 		return Math.min(outgoing, reported > 0 ? reported : Infinity, decoded) / 3;
 	}
 
-	/** Sound Check: the playing song's ReplayGain onto its element (unity when off). */
-	private applyReplayGain(smooth = false) {
-		if (!this.output) return;
-		const song = this.current;
-		const gain = this.replayGainAt(this.index);
-		this.output.setTrim(this.audio, gain, smooth);
-		if (audioSettings.soundCheck && !smooth) logPlayback('replaygain', `id=${song?.id} ${(20 * Math.log10(gain)).toFixed(1)} dB`);
-	}
-
-	/** Sound Check gain for the song at `index` (unity when off). */
-	private replayGainAt(index: number): number {
-		if (!audioSettings.soundCheck) return 1;
-		return replayGainFactor(this.queue[index], gainModeFor(this.queue, index, this.shuffle));
-	}
-
 	/**
 	 * Crossfade: start the next song on the standby element, silent until it is
 	 * actually playing, then fading in under this song's last `remaining` seconds
@@ -1296,7 +1280,6 @@ class Player {
 		const preroll = { el, listeners: new AbortController(), fading: false };
 		this.preroll = preroll;
 		output.silenceFade(el);
-		output.setTrim(el, this.replayGainAt(nextIndex));
 		// Not before it plays: a slow start would otherwise use up the fade, leaving
 		// this song faded out and the next one jumping in near full.
 		el.addEventListener(

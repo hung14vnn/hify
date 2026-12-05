@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { beforeNavigate } from "$app/navigation";
-	import { page } from "$app/state";
+	import { page, updated } from "$app/state";
 	import { onMount, type Snippet } from "svelte";
 	import "../app.css";
 	import MiniPlayer from "$lib/components/MiniPlayer.svelte";
@@ -24,6 +24,10 @@
 	let compactDock = $state(false);
 	let keyboardInset = $state(0);
 	const searching = $derived(page.route.id === "/search");
+
+	$effect(() => {
+		if (updated.current) ui.updateAvailable = true;
+	});
 
 	$effect(() => {
 		if (searching) {
@@ -201,9 +205,32 @@
 		viewport?.addEventListener("resize", updateKeyboardInset);
 		viewport?.addEventListener("scroll", updateKeyboardInset);
 
+		let swReg: ServiceWorkerRegistration | undefined;
+		const hadController =
+			"serviceWorker" in navigator && !!navigator.serviceWorker.controller;
+		const onControllerChange = () => {
+			if (hadController) ui.updateAvailable = true;
+		};
+		const checkForUpdate = () => {
+			void updated.check().catch(() => {});
+			void swReg?.update().catch(() => {});
+		};
+		const onVisibilityChange = () => {
+			if (document.visibilityState === "visible") checkForUpdate();
+		};
+		document.addEventListener("visibilitychange", onVisibilityChange);
+		const updateTimer = setInterval(checkForUpdate, 5 * 60_000);
+
 		if ("serviceWorker" in navigator && import.meta.env.PROD) {
+			navigator.serviceWorker.addEventListener(
+				"controllerchange",
+				onControllerChange,
+			);
 			navigator.serviceWorker
 				.register("./service-worker.js")
+				.then((reg) => {
+					swReg = reg;
+				})
 				.catch(() => {
 					/* offline support is optional */
 				});
@@ -211,6 +238,14 @@
 
 		return () => {
 			removeEventListener("popstate", onPopState);
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+			clearInterval(updateTimer);
+			if ("serviceWorker" in navigator) {
+				navigator.serviceWorker.removeEventListener(
+					"controllerchange",
+					onControllerChange,
+				);
+			}
 			viewport?.removeEventListener("resize", updateKeyboardInset);
 			viewport?.removeEventListener("scroll", updateKeyboardInset);
 		};

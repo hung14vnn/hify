@@ -10,6 +10,7 @@ import socket
 import unicodedata
 from typing import Any, AsyncIterator
 from urllib.parse import quote, urljoin, urlsplit
+from uuid import uuid4
 
 import httpx
 from fastapi.responses import StreamingResponse
@@ -177,6 +178,77 @@ class StreamService:
         self._cache = cache
         self._warmer = warmer
         self._pending_metadata: dict[str, asyncio.Task[dict | None]] = {}
+        self._pending_dash_cache: dict[str, asyncio.Task[None]] = {}
+        self._dash_cache_sem = asyncio.Semaphore(2)
+
+    def _schedule_dash_cache(self, song_id: str, url: str) -> None:
+        if self._cache is None or song_id in self._pending_dash_cache:
+            return
+        task = asyncio.create_task(self._cache_dash_flac(song_id, url))
+        self._pending_dash_cache[song_id] = task
+        task.add_done_callback(lambda _t: self._pending_dash_cache.pop(song_id, None))
+
+    async def _cache_dash_flac(self, song_id: str, url: str) -> None:
+        if self._cache is None:
+            return
+        async with self._dash_cache_sem:
+            tmp_path = None
+            proc = None
+            try:
+                if await self._cache.lookup(song_id) is not None:
+                    return
+                if not await _host_allowed(url):
+                    return
+                self._cache.dir.mkdir(parents=True, exist_ok=True)
+                safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", song_id) or "track"
+                rel_path = f"{safe_id}.flac"
+                final_path = self._cache.dir / rel_path
+                tmp_path = self._cache.dir / f".{safe_id}.{uuid4().hex}.tmp.flac"
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    url,
+                    "-c:a",
+                    "copy",
+                    "-f",
+                    "flac",
+                    str(tmp_path),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+                if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                    tmp_path.replace(final_path)
+                    await self._cache.record(song_id, rel_path)
+                    logger.info(
+                        "flac cache: cached DASH FLAC for %s (%d KB)",
+                        song_id,
+                        final_path.stat().st_size // 1024,
+                    )
+                else:
+                    err = (stderr or b"").decode(errors="replace").strip()[:200]
+                    logger.warning(
+                        "flac cache: DASH remux failed for %s (rc=%s): %s",
+                        song_id,
+                        proc.returncode,
+                        err,
+                    )
+                    tmp_path.unlink(missing_ok=True)
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("flac cache: DASH cache error for %s: %s", song_id, exc)
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
 
     # --- metadata ----------------------------------------------------------
 
@@ -465,10 +537,10 @@ class StreamService:
             quality_override
             or (await db.get_quality(user_id) if user_id else settings.eclipse_quality)
         )
-        # Local FLAC cache first (only for Spotify tracks, never for a data-saver
-        # YouTube-only pick). A miss fires the background warmer and falls through
-        # to the add-on / YouTube so playback never waits for the download.
-        if song_id.startswith("st-") and quality != db.YT_ONLY_QUALITY and self._cache is not None:
+        # Local FLAC cache first (any track except a data-saver YouTube-only pick).
+        # A miss fires the background warmer (for st-) and falls through to the
+        # add-on / YouTube so playback never waits for the download.
+        if quality != db.YT_ONLY_QUALITY and self._cache is not None:
             cached = await self._cache.lookup(song_id)
             if cached is not None:
                 if time_offset and time_offset > 0:
@@ -552,7 +624,26 @@ class StreamService:
         except Exception as exc:
             logger.warning("flac_bridge: resolve failed for %s: %s", song_id, exc)
 
-        if flac and not (flac.is_dash and effective_fmt == "m4a"):
+        if flac and flac.is_dash and flac.content_type == "audio/flac" and self._cache is not None:
+            self._schedule_dash_cache(song_id, flac.url)
+
+        if flac and flac.is_dash and effective_fmt == "m4a":
+            if quality.upper() != "HIGH":
+                try:
+                    high = await self._flac.resolve(
+                        artist=flac_artist,
+                        title=flac_title,
+                        duration_s=flac_duration,
+                        quality="HIGH",
+                    )
+                except Exception as exc:
+                    logger.warning("flac_bridge: HIGH fallback failed for %s: %s", song_id, exc)
+                    high = None
+                flac = high if high and not high.is_dash else None
+            else:
+                flac = None
+
+        if flac:
             try:
                 quality_headers: dict[str, str] = {}
                 if flac.bit_depth:
