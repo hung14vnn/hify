@@ -88,7 +88,6 @@ def _effective_fmt(format_param: str | None, user_agent: str | None) -> str:
             return "m4a"
         if low in {"opus", "webm", "ogg"}:
             return "opus"
-        return low
     return "m4a" if is_ios_user_agent(user_agent) else settings.yt_format
 
 

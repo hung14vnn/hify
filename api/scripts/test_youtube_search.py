@@ -107,6 +107,17 @@ class YouTubeSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "audio")
         service._proxy_yt.assert_awaited_once_with(f"ytv-{VIDEO_ID}", "bytes=0-1", fmt="m4a")
 
+    async def test_stream_selects_m4a_for_ios_user_agent_with_raw_format(self):
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, MagicMock())
+        service._proxy_yt = AsyncMock(return_value="audio")
+        service.song_meta = AsyncMock()
+        ios_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15"
+        result = await service.stream(
+            f"ytv-{VIDEO_ID}", "bytes=0-1", "user", user_agent=ios_ua, format="raw"
+        )
+        self.assertEqual(result, "audio")
+        service._proxy_yt.assert_awaited_once_with(f"ytv-{VIDEO_ID}", "bytes=0-1", fmt="m4a")
+
     async def test_download_selects_m4a_for_ios_user_agent(self):
         service = StreamService(MagicMock(), self.spotify, self.ytmusic, MagicMock())
         mock_resp = MagicMock()
