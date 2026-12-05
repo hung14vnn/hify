@@ -254,8 +254,15 @@ class _YtDlp:
         """Extract the audio URL for a known YouTube Music video."""
         url = f"https://www.youtube.com/watch?v={video_id}"
         options = _YDL_M4A_OPTIONS if fmt == "m4a" else _YDL_OPUS_OPTIONS
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
+        for attempt in range(2):
+            try:
+                with YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                break
+            except Exception as exc:
+                if attempt == 0 and ("SSLError" in str(exc) or "UNEXPECTED_EOF" in str(exc)):
+                    continue
+                raise
         return (
             _YtDlp._to_stream_info(info, video_id, expected_format=fmt)
             if isinstance(info, dict)

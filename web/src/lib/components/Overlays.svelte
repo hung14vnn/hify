@@ -393,7 +393,7 @@
 		will-change: transform, opacity;
 	}
 	.menu button {
-		animation: item-in 0.2s ease both;
+		animation: item-in 0.28s var(--spring-gentle) both;
 		width: 100%;
 		display: flex;
 		align-items: center;
@@ -406,6 +406,7 @@
 		color: var(--text);
 		text-align: left;
 		transition:
+			scale 0.35s var(--spring-bounce),
 			background 0.12s ease,
 			color 0.12s ease;
 	}

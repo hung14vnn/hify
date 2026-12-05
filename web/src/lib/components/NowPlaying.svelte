@@ -674,7 +674,7 @@
 		};
 	}
 
-	const FLIP_EASING = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+	const FLIP_EASING = "cubic-bezier(0.22, 1.08, 0.36, 1)";
 	const FLIP_MS_OPEN = 550;
 
 	async function flip(mutate: () => void) {
@@ -752,25 +752,67 @@
 		});
 	}
 
-	// Swipe-down-to-dismiss from anywhere in the Now Playing screen.
+	// Swipe-down-to-dismiss & edge-swipe-back-to-dismiss with morph transition.
+	let startX = 0;
 	let startY = 0;
 	let dragY = $state(0);
+	let edgeDrag = 0;
+	let isEdgeSwipe = false;
 	let dismissGesture = false;
+	const EDGE_SWIPE_PX = 28;
+
+	/**
+	 * Non-passive touchstart on the sheet so edge swipes (e.g. iOS Safari back)
+	 * can be intercepted before the browser starts its default horizontal slide.
+	 */
+	function edgeSwipeGuard(node: HTMLElement) {
+		const guard = (e: TouchEvent) => {
+			if (e.touches.length !== 1) return;
+			const x = e.touches[0].clientX;
+			if (x < EDGE_SWIPE_PX || x > window.innerWidth - EDGE_SWIPE_PX) {
+				e.preventDefault();
+			}
+		};
+		node.addEventListener("touchstart", guard, { passive: false });
+		return {
+			destroy: () => node.removeEventListener("touchstart", guard),
+		};
+	}
 
 	function onTouchStart(e: TouchEvent) {
+		if (e.touches.length !== 1) return;
+		startX = e.touches[0].clientX;
+		startY = e.touches[0].clientY;
+		edgeDrag = 0;
+		isEdgeSwipe =
+			startX < EDGE_SWIPE_PX || startX > window.innerWidth - EDGE_SWIPE_PX;
 		// Queue/Lyrics own their touch gestures. Do not let a scroll that bubbles
 		// from the panel move or dismiss the Now Playing sheet.
-		dismissGesture = !(
-			e.target instanceof Element && e.target.closest(".panel, .slider")
-		);
-		if (dismissGesture) startY = e.touches[0].clientY;
+		dismissGesture =
+			!isEdgeSwipe &&
+			!(
+				e.target instanceof Element &&
+				e.target.closest(".panel, .slider")
+			);
 	}
 
 	function onTouchMove(e: TouchEvent) {
+		if (isEdgeSwipe) {
+			const dx = e.touches[0].clientX - startX;
+			edgeDrag =
+				startX < EDGE_SWIPE_PX ? Math.max(0, dx) : Math.max(0, -dx);
+			return;
+		}
 		if (dismissGesture) dragY = Math.max(0, e.touches[0].clientY - startY);
 	}
 
 	function onTouchEnd() {
+		if (isEdgeSwipe) {
+			if (edgeDrag > 60) close();
+			isEdgeSwipe = false;
+			edgeDrag = 0;
+			return;
+		}
 		if (dismissGesture) dragY > 110 ? close() : (dragY = 0);
 		dismissGesture = false;
 	}
@@ -792,11 +834,11 @@
 	// clip-path, so a busy main thread while the sheet mounts can't stall it.
 	// The curve is gentler than the dock's so the pill visibly grows instead of
 	// jumping most of the way in the first frames.
-	const MORPH_EASE = "cubic-bezier(0.3, 0.7, 0.2, 1)";
+	const MORPH_EASE = "cubic-bezier(0.24, 1.06, 0.38, 1)";
 	const ART_RADIUS = 14;
 	// Title/artist are not in this list: they fly from the mini player instead.
 	const MORPH_FADE =
-		".grab, .info .round, .progress, .transport .skip:first-child, .volume, .bottom, .panel, .nothing, .art-row.mini .meta-btn";
+		".grab, .art-chrome, .info .round, .progress, .transport .skip:first-child, .volume, .bottom, .panel, .nothing, .art-row.mini .meta-btn";
 	// Mini player text → its Now Playing counterpart (full layout, or compact
 	// row when a panel is open on mobile).
 	// Mini player buttons → their Now Playing counterparts.
@@ -892,9 +934,8 @@
 			// exactly on the mini player's artwork.
 			const wrap = node.querySelector<HTMLElement>(".art-wrap");
 			const art = wrap?.querySelector<HTMLElement>(".art");
-			const from = document
-				.querySelector<HTMLElement>("[data-np-art]")
-				?.getBoundingClientRect();
+			const fromEl = document.querySelector<HTMLElement>("[data-np-art]");
+			const from = fromEl?.getBoundingClientRect();
 			if (wrap && art && from?.width) {
 				wrap.getAnimations().forEach((a) => a.cancel());
 				const w = wrap.getBoundingClientRect();
@@ -910,23 +951,35 @@
 					{ offset: 1, transform: "translate3d(0, 0, 0) scale(1)" },
 				]);
 
-				// Counter the scale on the corner radius so the art keeps rounded
-				// corners while small (sampled, since scale and radius are inverse).
-				const img = art.querySelector(".art");
-				if (img) {
-					const k = b.width / w.width;
+				// Counter the scale on the corner radius so the art smoothly
+				// matches the mini player's radius (10px, or 7.5px when compact)
+				// instead of snapping at the end.
+				const miniArt = fromEl?.querySelector<HTMLElement>(".art");
+				const miniCssRadius = miniArt
+					? parseFloat(getComputedStyle(miniArt).borderRadius) || 10
+					: 10;
+				const miniScale =
+					fromEl && fromEl.offsetWidth
+						? from.width / fromEl.offsetWidth
+						: 1;
+				const startRadius = miniCssRadius * miniScale;
+				const k = b.width / w.width;
+				const radiusTargets = art.querySelectorAll<HTMLElement>(
+					".art, .art-layers, .art-layer",
+				);
+				if (radiusTargets.length) {
 					const frames: Keyframe[] = [];
 					for (let i = 0; i <= 8; i++) {
 						const p = i / 8;
 						const scale = s + (1 - s) * p;
 						const visible =
-							ART_RADIUS + (ART_RADIUS * k - ART_RADIUS) * p;
+							startRadius + (ART_RADIUS * k - startRadius) * p;
 						frames.push({
 							offset: p,
 							borderRadius: `${visible / (k * scale)}px`,
 						});
 					}
-					play(img, frames);
+					for (const el of radiusTargets) play(el, frames);
 				}
 			}
 
@@ -986,23 +1039,21 @@
 					]);
 					continue;
 				}
+				const src = getComputedStyle(source);
+				const tgt = getComputedStyle(target);
 				const s =
-					parseFloat(getComputedStyle(source).fontSize) /
-					parseFloat(getComputedStyle(target).fontSize);
+					parseFloat(src.fontSize) /
+					parseFloat(tgt.fontSize);
 				const dx = a.left - t.left;
 				const dy = a.top + a.height / 2 - (t.top + (t.height * s) / 2);
 				lead ??= { dx, dy, s, box: t };
 				// Fully visible from the first frame (it sits exactly over the mini text the
 				// pill just covered) and recoloured from the mini's colour to its own.
-				const fromColor = getComputedStyle(source).color;
-				const toColor = getComputedStyle(target).color;
+				const fromColor = src.color;
+				const toColor = tgt.color;
 				// Typography (weight, letter spacing): closing uses the mini's from the
 				// very first frame, so the line doesn't change weight or width when the
-				// real mini text takes over; opening switches to its own once, halfway
-				// (either change re-lays out the text, so it isn't interpolated).
-				// The mini's spacing is converted to this element's (scaled) units.
-				const src = getComputedStyle(source);
-				const tgt = getComputedStyle(target);
+				// real mini text takes over; opening switches to its own once, halfway.
 				const spacing = (cs: CSSStyleDeclaration) =>
 					cs.letterSpacing === "normal"
 						? 0
@@ -1164,6 +1215,7 @@
 <svelte:window onkeydowncapture={onKey} />
 
 <div
+	use:edgeSwipeGuard
 	transition:morph
 	class="np"
 	class:closing={!ui.nowPlaying}
@@ -1886,6 +1938,8 @@
 		color: #fff;
 		background: #3a3a3c;
 		overflow: hidden;
+		contain: layout style paint;
+		will-change: clip-path, transform;
 		display: flex;
 		flex-direction: column;
 		transition: transform 0.25s ease;
@@ -2908,8 +2962,8 @@
 			width: min(40vw, 440px);
 			justify-content: center;
 			transition:
-				width 0.55s cubic-bezier(0.25, 1, 0.4, 1),
-				transform 0.55s cubic-bezier(0.25, 1, 0.4, 1);
+				width 0.55s var(--spring-gentle),
+				transform 0.55s var(--spring-gentle);
 		}
 		.main.panel-shift {
 			transform: translateX(calc((min(48vw, 780px) + 10vw) / -2));

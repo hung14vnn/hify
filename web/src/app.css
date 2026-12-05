@@ -61,6 +61,9 @@
   --sidebar-w: 250px;
   --bar-h: 64px;
   --gutter: 40px;
+  /* Apple-style spring curves: subtle ~2% settle for large surfaces, ~4.5% for micro-interactions */
+  --spring-gentle: cubic-bezier(0.22, 1.08, 0.36, 1);
+  --spring-bounce: cubic-bezier(0.32, 1.28, 0.54, 1);
   /* same stack as the main frontend's --font-sans */
   --font:
     "SF Pro Display", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -428,11 +431,12 @@ img {
   place-items: center;
 }
 
-/* Press feedback on tappable controls. */
+/* Press feedback on tappable controls: quick compress on press, subtle spring bounce on release. */
 button:not(:disabled),
 a.tile,
 .card .cover {
   transition:
+    scale 0.42s var(--spring-bounce),
     background-color 0.18s ease,
     color 0.18s ease,
     opacity 0.18s ease,
@@ -442,7 +446,9 @@ a.tile,
 button:not(:disabled):active,
 .card .cover:active,
 a.tile:active {
-  opacity: 0.75;
+  scale: 0.95;
+  opacity: 0.82;
+  transition-duration: 0.1s, 0.1s, 0.1s, 0.1s, 0.1s;
 }
 
 /* Staggered reveal for grids, shelves and track lists on first paint. */
@@ -456,7 +462,7 @@ a.tile:active {
 .grid>*,
 .shelf .row>*,
 .tracks>.row {
-  animation: reveal 0.45s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: reveal 0.5s var(--spring-gentle) both;
 }
 
 /* A page restored by going back reappears exactly as it was left: replaying the

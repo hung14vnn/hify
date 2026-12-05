@@ -98,7 +98,7 @@
 			0 0 0 0.5px var(--hairline),
 			0 6px 18px rgb(0 0 0 / 0.16);
 		transition:
-			transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1),
+			transform 0.4s var(--spring-gentle),
 			box-shadow 0.3s ease;
 	}
 	@media (hover: hover) {

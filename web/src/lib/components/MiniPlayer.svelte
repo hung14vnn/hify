@@ -55,7 +55,7 @@
 	// transforms only, instead of transitioning left/right/width/max-height (which
 	// re-lays out the row every frame, on every scroll-direction flip).
 	const FLIP_MS = 500;
-	const FLIP_EASE = 'cubic-bezier(0.32, 0.72, 0, 1)'; // = the dock's --ease
+	const FLIP_EASE = 'cubic-bezier(0.22, 1.08, 0.36, 1)'; // subtle spring matching --spring-gentle
 	let contentEl = $state<HTMLElement>();
 	let before: Map<string, DOMRect> | null = null;
 

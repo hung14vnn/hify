@@ -552,7 +552,7 @@ class StreamService:
         except Exception as exc:
             logger.warning("flac_bridge: resolve failed for %s: %s", song_id, exc)
 
-        if flac:
+        if flac and not (flac.is_dash and effective_fmt == "m4a"):
             try:
                 quality_headers: dict[str, str] = {}
                 if flac.bit_depth:

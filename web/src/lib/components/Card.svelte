@@ -147,7 +147,7 @@
 	}
 	.cover :global(.art) {
 		transition:
-			transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1),
+			transform 0.42s var(--spring-gentle),
 			box-shadow 0.35s ease;
 	}
 	@media (hover: hover) {
@@ -173,7 +173,7 @@
 		background: linear-gradient(to top, rgb(0 0 0 / 0.38), transparent 55%);
 		transition:
 			opacity 0.18s ease,
-			transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+			transform 0.42s var(--spring-gentle);
 	}
 	.overlay button {
 		transform: translateY(6px);

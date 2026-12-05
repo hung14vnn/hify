@@ -4,8 +4,31 @@ import type { TransitionConfig } from 'svelte/transition';
 const query = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
 const reduced = () => !!query?.matches;
 
-/** Apple's default "ease out" spring approximation. */
+/** Apple's default "ease out" spring approximation (critically damped, no overshoot). */
 export const easeOut = (t: number) => 1 - Math.pow(1 - t, 3.2);
+
+/**
+ * Damped harmonic spring easing normalized to [0 -> 1].
+ * Produces an authentic Apple-style physical settle with subtle overshoot.
+ */
+function createSpring(damping: number, stiffness: number) {
+	const omega = Math.sqrt(stiffness);
+	const under = Math.sqrt(Math.max(0.0001, 1 - damping * damping));
+	const wd = omega * under;
+	const end = 1 - Math.exp(-damping * omega) * (Math.cos(wd) + (damping / under) * Math.sin(wd));
+	return (t: number) => {
+		if (t <= 0) return 0;
+		if (t >= 1) return 1;
+		const val =
+			1 - Math.exp(-damping * omega * t) * (Math.cos(wd * t) + (damping / under) * Math.sin(wd * t));
+		return val / end;
+	};
+}
+
+/** Subtle ~2% overshoot for surfaces, cards, text and artwork. */
+export const springSubtle = createSpring(0.78, 260);
+/** Crisp ~4.5% overshoot for floating popovers, dialogs and toasts. */
+export const springPop = createSpring(0.7, 240);
 /** Slight overshoot for things that "land". */
 export const easeBack = (t: number) => {
 	const c = 1.4;
@@ -69,9 +92,9 @@ export function pageIn(node: HTMLElement, motion: PageMotion = { kind: 'rise' })
 			return { duration: 150, css: (t) => `opacity:${t}` };
 		default:
 			return {
-				duration: 320,
-				easing: easeOut,
-				css: (t) => `opacity:${t};transform:translateY(${(1 - t) * 14}px)`
+				duration: 380,
+				easing: springSubtle,
+				css: (t) => `opacity:${Math.min(1, t * 1.35)};transform:translateY(${(1 - t) * 14}px)`
 			};
 	}
 }
@@ -124,47 +147,48 @@ export function sheet(_node: Element, { duration = 460, offset = 0 } = {}): Tran
 }
 
 /** Popover/menu scale-fade from its anchor corner. */
-export function pop(_node: Element, { duration = 160, from = 0.94 } = {}): TransitionConfig {
+export function pop(_node: Element, { duration = 220, from = 0.93 } = {}): TransitionConfig {
 	return {
 		duration: reduced() ? 0 : duration,
-		easing: easeOut,
-		css: (t) => `opacity:${t};transform:scale(${from + (1 - from) * t})`
+		easing: springPop,
+		css: (t) => `opacity:${Math.min(1, t * 1.4)};transform:scale(${from + (1 - from) * t})`
 	};
 }
 
 /** Centered dialog: combines the translate(-50%,-50%) centring with a scale. */
-export function dialog(_node: Element, { duration = 240 } = {}): TransitionConfig {
+export function dialog(_node: Element, { duration = 300 } = {}): TransitionConfig {
 	return {
 		duration: reduced() ? 0 : duration,
-		easing: easeBack,
+		easing: springPop,
 		css: (t) => `opacity:${Math.min(1, t * 1.5)};transform:translate(-50%,-50%) scale(${0.9 + 0.1 * t})`
 	};
 }
 
 /** Toast rising from below its resting spot (keeps the translateX(-50%) centring). */
-export function toast(_node: Element, { duration = 280 } = {}): TransitionConfig {
+export function toast(_node: Element, { duration = 340 } = {}): TransitionConfig {
 	return {
 		duration: reduced() ? 0 : duration,
-		easing: easeBack,
-		css: (t) => `opacity:${t};transform:translateX(-50%) translateY(${(1 - t) * 24}px) scale(${0.92 + 0.08 * t})`
+		easing: springPop,
+		css: (t) =>
+			`opacity:${Math.min(1, t * 1.4)};transform:translateX(-50%) translateY(${(1 - t) * 24}px) scale(${0.92 + 0.08 * t})`
 	};
 }
 
 /** Mini player sliding up over the tab bar. */
-export function rise(_node: Element, { duration = 360, distance = 40 } = {}): TransitionConfig {
+export function rise(_node: Element, { duration = 420, distance = 40 } = {}): TransitionConfig {
 	return {
 		duration: reduced() ? 0 : duration,
-		easing: easeBack,
-		css: (t) => `opacity:${t};transform:translateY(${(1 - t) * distance}px)`
+		easing: springSubtle,
+		css: (t) => `opacity:${Math.min(1, t * 1.35)};transform:translateY(${(1 - t) * distance}px)`
 	};
 }
 
 /** Artwork swap on track change: new art scales up from slightly smaller. */
-export function artSwap(_node: Element, { duration = 420 } = {}): TransitionConfig {
+export function artSwap(_node: Element, { duration = 480 } = {}): TransitionConfig {
 	return {
 		duration: reduced() ? 0 : duration,
-		easing: easeOut,
-		css: (t) => `opacity:${t};transform:scale(${0.92 + 0.08 * t})`
+		easing: springSubtle,
+		css: (t) => `opacity:${Math.min(1, t * 1.35)};transform:scale(${0.92 + 0.08 * t})`
 	};
 }
 
@@ -173,26 +197,26 @@ export function fadeOnly(_node: Element, { duration = 200, delay = 0 } = {}): Tr
 }
 
 /** Text crossfade with a small horizontal drift, for track titles. */
-export function textSwap(_node: Element, { duration = 300, dx = 10 } = {}): TransitionConfig {
+export function textSwap(_node: Element, { duration = 360, dx = 10 } = {}): TransitionConfig {
 	return {
 		duration: reduced() ? 0 : duration,
-		easing: easeOut,
-		css: (t) => `opacity:${t};transform:translateX(${(1 - t) * dx}px)`
+		easing: springSubtle,
+		css: (t) => `opacity:${Math.min(1, t * 1.35)};transform:translateX(${(1 - t) * dx}px)`
 	};
 }
 
 /** Queue row entrance/exit when the current track advances. */
 export function queueItem(
 	_node: Element,
-	{ duration = 220, delay = 0, direction = 1 } = {}
+	{ duration = 280, delay = 0, direction = 1 } = {}
 ): TransitionConfig {
 	return {
 		duration: reduced() ? 0 : duration,
 		delay: reduced() ? 0 : delay,
-		easing: easeOut,
+		easing: springSubtle,
 		css: (t) => {
 			const distance = (1 - t) * 36 * direction;
-			return `opacity:${t};transform:translateX(${distance}px)`;
+			return `opacity:${Math.min(1, t * 1.35)};transform:translateX(${distance}px)`;
 		}
 	};
 }

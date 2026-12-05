@@ -315,7 +315,7 @@
 		}
 		.dock {
 			/* biến dùng chung cho MiniPlayer và TabBar */
-			--ease: cubic-bezier(0.32, 0.72, 0, 1);
+			--ease: var(--spring-gentle, cubic-bezier(0.22, 1.08, 0.36, 1));
 			--dur: 0.5s;
 			--pad: max(6px, env(safe-area-inset-bottom));
 			--tab-h: 58px;
