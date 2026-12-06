@@ -1,13 +1,17 @@
 <script lang="ts">
 	// Liked songs: the Songs row in Library opens only the starred tracks.
-	import { cachedNow, getStarred } from '../api';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { cachedNow, getSession, getStarred } from '../api';
 	import ErrorState from '../components/ErrorState.svelte';
 	import Icon from '../components/Icon.svelte';
 	import SortMenu from '../components/SortMenu.svelte';
 	import TrackList from '../components/TrackList.svelte';
+	import { downloadAll } from '../menus';
+	import { listOfflineTrackMetadata } from '../offline';
 	import { getPlayer } from '../player.svelte';
 	import { router } from '../router.svelte';
 	import type { Song } from '../types';
+	import { ui } from '../ui.svelte';
 
 	const player = getPlayer();
 	const load = () =>
@@ -18,6 +22,65 @@
 	let query = $state('');
 	let sort = $state<SortKey>('added');
 	let sortDir = $state<'asc' | 'desc'>('desc');
+	let downloadedIds = $state(new Set<string>());
+	let selecting = $state(false);
+	let selected = new SvelteSet<string>();
+	let saving = $state(false);
+
+	const username = getSession()?.username;
+	if (username) {
+		listOfflineTrackMetadata(username).then(
+			(tracks) => (downloadedIds = new Set(tracks.map((track) => track.trackId)))
+		);
+	}
+
+	function blockedByDownload(song: Song): boolean {
+		if (!downloadedIds.has(song.id)) return false;
+		ui.showToast('Already downloaded');
+		return true;
+	}
+
+	function startSelection(song: Song) {
+		// Holding an offline row shouldn't open a selection that can't include it.
+		if (blockedByDownload(song)) return;
+		selecting = true;
+		selected.clear();
+		selected.add(song.id);
+	}
+
+	function toggleSelect() {
+		selecting = !selecting;
+		if (!selecting) selected.clear();
+	}
+
+	function toggleSong(song: Song) {
+		if (selected.has(song.id)) selected.delete(song.id);
+		else if (!blockedByDownload(song)) selected.add(song.id);
+	}
+
+	function toggleAll(selectableSongs: Song[], allSelected: boolean) {
+		// "Deselect All" clears selections the filter is hiding too.
+		if (allSelected) selected.clear();
+		else selectableSongs.forEach((song) => selected.add(song.id));
+	}
+
+	async function downloadSelected(allSongs: Song[]) {
+		const picks = allSongs.filter((song) => selected.has(song.id));
+		if (saving || !picks.length) return;
+		saving = true;
+		try {
+			await downloadAll(picks);
+			const user = getSession()?.username;
+			if (user) {
+				const offline = await listOfflineTrackMetadata(user);
+				downloadedIds = new Set(offline.map((track) => track.trackId));
+			}
+			selecting = false;
+			selected.clear();
+		} finally {
+			saving = false;
+		}
+	}
 
 	function fold(value: string): string {
 		return value
@@ -98,21 +161,28 @@
 		<button class="back" onclick={() => router.go('/library')}>
 			<Icon name="chevronLeft" size={18} />Library
 		</button>
-		<SortMenu
-			value={sort}
-			options={[
-				{ value: 'added', label: 'Recently Added' },
-				{ value: 'title', label: 'Title' },
-				{ value: 'artist', label: 'Artist' },
-				{ value: 'album', label: 'Album' }
-			]}
-			direction={sortDir}
-			ondirection={(direction) => (sortDir = direction)}
-			onchange={(value) => {
-				sort = value as SortKey;
-				sortDir = value === 'added' ? 'desc' : 'asc';
-			}}
-		/>
+		<div class="head-right">
+			<div class="head-tools" class:faded={selecting} inert={selecting}>
+				<SortMenu
+					value={sort}
+					options={[
+						{ value: 'added', label: 'Recently Added' },
+						{ value: 'title', label: 'Title' },
+						{ value: 'artist', label: 'Artist' },
+						{ value: 'album', label: 'Album' }
+					]}
+					direction={sortDir}
+					ondirection={(direction) => (sortDir = direction)}
+					onchange={(value) => {
+						sort = value as SortKey;
+						sortDir = value === 'added' ? 'desc' : 'asc';
+					}}
+				/>
+			</div>
+			<button class="select-btn" class:shown={selecting} inert={!selecting} onclick={toggleSelect}>
+				Done
+			</button>
+		</div>
 	</div>
 	<h1 class="page-title">Songs</h1>
 	<div class="tools">
@@ -131,17 +201,40 @@
 		<div class="spinner"></div>
 	{:then s}
 		{@const songs = view(s.songs)}
-		{#if songs.length}
+		{@const selectedSongs = s.songs.filter((song) => selected.has(song.id))}
+		{@const selectableSongs = songs.filter((song) => !downloadedIds.has(song.id))}
+		{@const allSelected =
+			selectableSongs.length > 0 && selectableSongs.every((song) => selected.has(song.id))}
+		{#if songs.length || selecting}
 			<div class="actions">
-				<button class="btn secondary" onclick={() => player.playList(songs)}>
-					<Icon name="play" size={14} />Play
-				</button>
-				<button
-					class="btn secondary"
-					onclick={() => player.playList(songs, 0, { shuffle: true })}
-				>
-					<Icon name="shuffle" size={14} />Shuffle
-				</button>
+				{#if selecting}
+					<button
+						class="btn"
+						disabled={!selectedSongs.length || saving}
+						onclick={() => downloadSelected(s.songs)}
+					>
+						<Icon name="download" size={16} />{selectedSongs.length
+							? `Download ${selectedSongs.length}`
+							: 'Download'}
+					</button>
+					<button
+						class="btn secondary"
+						disabled={!selectableSongs.length}
+						onclick={() => toggleAll(selectableSongs, allSelected)}
+					>
+						{allSelected ? 'Deselect All' : 'Select All'}
+					</button>
+				{:else}
+					<button class="btn secondary" onclick={() => player.playList(songs)}>
+						<Icon name="play" size={14} />Play
+					</button>
+					<button
+						class="btn secondary"
+						onclick={() => player.playList(songs, 0, { shuffle: true })}
+					>
+						<Icon name="shuffle" size={14} />Shuffle
+					</button>
+				{/if}
 			</div>
 		{/if}
 		{#if !s.songs.length}
@@ -158,7 +251,17 @@
 				<button class="btn secondary" onclick={() => (query = '')}>Clear search</button>
 			</div>
 		{:else}
-			<div class="pad"><TrackList songs={songs} showLove={false} /></div>
+			<div class="pad">
+				<TrackList
+					songs={songs}
+					showLove={false}
+					{downloadedIds}
+					selectionMode={selecting}
+					selectedIds={selected}
+					onselect={toggleSong}
+					onhold={startSelection}
+				/>
+			</div>
 		{/if}
 	{:catch error}
 		<ErrorState {error} retry={() => (data = load())} />
@@ -173,6 +276,55 @@
 		gap: 12px;
 		padding: 0 var(--gutter);
 		margin-bottom: 8px;
+	}
+	/* Both header controls share one grid cell, so swapping them never moves the header. */
+	.head-right {
+		display: grid;
+		align-items: center;
+		justify-items: end;
+		margin-left: auto;
+	}
+	.head-right > * {
+		grid-area: 1 / 1;
+	}
+	.head-tools {
+		display: flex;
+		align-items: center;
+		transition:
+			opacity 0.16s ease,
+			transform 0.16s ease;
+	}
+	.head-tools.faded {
+		opacity: 0;
+		transform: scale(0.96);
+		pointer-events: none;
+	}
+	.select-btn {
+		display: inline-flex;
+		align-items: center;
+		height: 32px;
+		padding: 0 2px;
+		color: var(--accent);
+		font-size: 15px;
+		font-weight: 600;
+		white-space: nowrap;
+		opacity: 0;
+		transform: scale(0.96);
+		pointer-events: none;
+		transition:
+			opacity 0.16s ease,
+			transform 0.16s ease;
+	}
+	.select-btn.shown {
+		opacity: 1;
+		transform: none;
+		pointer-events: auto;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.head-tools,
+		.select-btn {
+			transition: none;
+		}
 	}
 	.back {
 		display: inline-flex;

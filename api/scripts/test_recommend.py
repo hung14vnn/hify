@@ -108,6 +108,23 @@ class ShelfBuildTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(shelves[2]["album"][0]["name"], "First Album")
         self.assertEqual(shelves[2]["album"][0]["reason"], "Because you listened to Seed Artist")
 
+    async def test_album_shelf_fills_artist_when_discography_omits_artists(self):
+        fake_spotify = SimpleNamespace(
+            get_artist_albums=AsyncMock(return_value=(
+                [{"id": "al-1", "name": "First Album", "album_type": "album", "artists": []}],
+                False,
+                None,
+            )),
+        )
+        albums = await recommend._album_shelf(
+            {"spotify": fake_spotify},
+            [{"id": "sa-sp-1", "name": "New Band", "reason": "Because you listened to Seed Artist"}],
+        )
+        self.assertEqual(len(albums), 1)
+        self.assertEqual(albums[0]["artist"], "New Band")
+        self.assertEqual(albums[0]["displayArtist"], "New Band")
+        self.assertEqual(albums[0]["artistId"], "sa-sp-1")
+
 
 class DiscoverWeeklyTests(unittest.IsolatedAsyncioTestCase):
     async def test_mix_is_cached_within_a_week_and_rebuilt_for_the_next(self):

@@ -498,11 +498,9 @@ class SpotApiClient:
             limit=min(limit, 50),
             lock=lock,
         )
-        discography = _mapping(
-            _mapping(
-                _mapping(_mapping(raw.get("data")).get("artistUnion")).get("discography")
-            ).get("all")
-        )
+        artist_union = _mapping(_mapping(raw.get("data")).get("artistUnion"))
+        artist_name = str(_mapping(artist_union.get("profile")).get("name") or "")
+        discography = _mapping(_mapping(artist_union.get("discography")).get("all"))
         result: list[dict[str, Any]] = []
         for entry in _items(discography):
             releases = _items(entry.get("releases"))
@@ -510,7 +508,10 @@ class SpotApiClient:
             if not album and (entry.get("uri") or entry.get("name")):
                 album = entry
             if album:
-                result.append(_album_item(album))
+                parsed = _album_item(album)
+                if not parsed.get("artists") and artist_name:
+                    parsed["artists"] = [{"id": artist_id, "name": artist_name}]
+                result.append(parsed)
         total = int(discography.get("totalCount") or len(result))
         return result[:limit], offset + len(result) < total, total
 

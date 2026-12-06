@@ -11,6 +11,7 @@ from starlette.requests import Request
 import subsonic
 from errors import SubsonicError
 from providers.meta import get_song
+from providers.music_video import MusicVideoService
 from providers.streaming import StreamService
 from providers.ytmusic_stream_service import StreamInfo, YTMusicStreamService, _YtDlp
 
@@ -333,6 +334,72 @@ class YouTubeExtractionTests(unittest.IsolatedAsyncioTestCase):
             ydl.extract_info.assert_called_once_with("ytsearch10:rare upload", download=False)
             self.assertEqual(videos[0]["channel"], "Uploader")
             self.assertEqual(videos[0]["thumbnails"][0]["url"], "https://images.test/cover.jpg")
+
+
+class MusicVideoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ensure_hls_caches_video_id_and_skips_search_for_ytv(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stream_svc = MagicMock()
+            stream_svc.song_meta = AsyncMock(
+                return_value={"title": "Song", "artist": "Artist", "duration": 200}
+            )
+            yt = MagicMock()
+            yt.search_videos = AsyncMock(
+                return_value=[{"id": VIDEO_ID, "title": "Artist - Song Official Music Video", "duration": 200}]
+            )
+            mv = MusicVideoService(stream_svc, yt)
+            mv.dir = __import__("pathlib").Path(tmp)
+            mv.hls_dir = mv.dir / "hls"
+            mv._resolve_streams = MagicMock(
+                return_value=("https://video.test/v.mp4", "https://audio.test/a.m4a", 200.0)
+            )
+            fake_proc = MagicMock()
+            fake_proc.returncode = None
+            fake_proc.wait = AsyncMock(return_value=0)
+            with patch("providers.music_video.asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)):
+                await mv._ensure_hls("st-1", 360)
+                await mv._ensure_hls("st-1", 720)
+                yt.search_videos.assert_awaited_once()
+                await mv._ensure_hls(f"ytv-{VIDEO_ID}", 720)
+                yt.search_videos.assert_awaited_once()
+
+    def test_resolve_streams_retries_player_clients_on_bot_check(self):
+        seen_clients = []
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                client = (
+                    self.opts.get("extractor_args", {})
+                    .get("youtube", {})
+                    .get("player_client")
+                )
+                seen_clients.append(client)
+                if client is None:
+                    raise RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot")
+                return {
+                    "duration": 200,
+                    "requested_formats": [
+                        {"url": "https://video.test/v.mp4", "vcodec": "avc1", "acodec": "none"},
+                        {"url": "https://audio.test/a.m4a", "vcodec": "none", "acodec": "mp4a.40.2"},
+                    ],
+                }
+
+        mv = MusicVideoService(MagicMock(), MagicMock())
+        with patch("providers.music_video.YoutubeDL", FakeYdl):
+            res = mv._resolve_streams(VIDEO_ID, 720)
+        self.assertEqual(res, ("https://video.test/v.mp4", "https://audio.test/a.m4a", 200.0))
+        self.assertEqual(seen_clients, [None, ["android_vr"]])
 
 
 if __name__ == "__main__":

@@ -792,8 +792,11 @@ class Player {
 
 		// A lossless or piped stream cannot be byte-seeked by the browser; seek via server timeOffset.
 		// A piped stream with no known length can't be byte-seeked either.
+		// iOS Safari rejects Accept-Ranges: none responses from timeOffset remuxes, and its
+		// playable streams (FlacCache / direct FLAC / AAC / M4A) all support native Range seeks.
 		const serverSeek =
-			this.streamOffset > 0 || (this.current && seeksOnServer(this.current)) || !Number.isFinite(a.duration) || a.duration <= 0;
+			!this.ios &&
+			(this.streamOffset > 0 || (this.current && seeksOnServer(this.current)) || !Number.isFinite(a.duration) || a.duration <= 0);
 
 		if (serverSeek && this.current) {
 			logPlayback('stream-seek', `id=${this.current.id} at=${seconds.toFixed(1)}`);
@@ -801,7 +804,7 @@ class Player {
 			this.restartStreamAt(seconds);
 			if (resume) this.play();
 		} else {
-			if (a.src) {
+			if (a.src && (!this.ios || a.readyState >= 1)) {
 				try {
 					a.currentTime = seconds;
 				} catch (e) {
@@ -1176,7 +1179,7 @@ class Player {
 		const wantsPlayback = this.playRequested;
 		const outgoing = this.playingOffline;
 		this.playingOffline = offline;
-		const serverSeek = !offline && seeksOnServer(song);
+		const serverSeek = !offline && !this.ios && seeksOnServer(song);
 		this.streamOffset = startAt > 0 && serverSeek ? startAt : 0;
 		this.streamOffsetUnverified = this.streamOffset > 0;
 		// The server already starts the stream at startAt: don't seek again on metadata.
@@ -2091,7 +2094,7 @@ class Player {
 			this.cancelPreroll();
 			this.scrobbled = false;
 			// An offline copy rewinds in place; only a live server-seek stream is re-requested.
-			if (!this.playingOffline && this.current && seeksOnServer(this.current)) {
+			if (!this.playingOffline && !this.ios && this.current && seeksOnServer(this.current)) {
 				this.restartStreamAt(0);
 			} else {
 				this.streamOffset = 0;

@@ -22,6 +22,11 @@ from yt_dlp import YoutubeDL
 
 from config import settings
 from errors import SubsonicError
+from providers.ytmusic_stream_service import (
+    _BOT_CHECK_FALLBACK_CLIENTS,
+    _YDL_BASE_OPTIONS,
+    _is_bot_check,
+)
 
 logger = logging.getLogger("music")
 
@@ -30,9 +35,13 @@ _HLS_ORPHAN_S = 900.0     # sweep untracked dirs after 15 min
 _HLS_JANITOR_S = 20.0
 _HLS_STALL_S = 60.0       # playlist not growing this long means ffmpeg is stuck
 _HLS_MAX_ATTEMPTS = 3     # one fresh spawn plus up to two resumes
+_VIDEO_ID_TTL_S = 6 * 3600.0
 # YouTube googlevideo drops connections mid-stream; without these ffmpeg either
 # stops early (clean EOF at ~40 s) or hangs forever holding the session.
 _INPUT_OPTS = [
+    "-fflags", "+nobuffer",
+    "-analyzeduration", "1000000",
+    "-probesize", "1000000",
     "-reconnect", "1",
     "-reconnect_streamed", "1",
     "-reconnect_at_eof", "1",
@@ -119,6 +128,7 @@ class MusicVideoService:
             pass
         self._hls: dict[str, dict] = {}
         self._hls_locks: dict[str, asyncio.Lock] = {}
+        self._video_ids: dict[str, tuple[float, str, float | None]] = {}
 
     async def hls_playlist(self, song_id: str, height: int, api_key: str) -> str:
         if not settings.music_video_enabled:
@@ -129,7 +139,7 @@ class MusicVideoService:
         loop = asyncio.get_event_loop()
         deadline = loop.time() + 25.0
         while not index.is_file() and loop.time() < deadline:
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.1)
         if not index.is_file():
             raise SubsonicError(70, "Music video is preparing")
         suffix = f"?apiKey={api_key}" if api_key else ""
@@ -147,7 +157,7 @@ class MusicVideoService:
         loop = asyncio.get_event_loop()
         deadline = loop.time() + 8.0
         while not path.is_file() and loop.time() < deadline:
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.1)
         if not path.is_file():
             raise SubsonicError(70, "Segment not ready")
         info = self._hls.get(key)
@@ -181,16 +191,24 @@ class MusicVideoService:
                 attempts += 1
                 logger.info("music video: resuming %s at %.0fs (attempt %s)", key, produced, attempts)
             else:
-                meta = await self._stream.song_meta(song_id)
-                if meta is None:
-                    raise SubsonicError(70, "Song not found")
-                artist = self._artist(meta)
-                title = str(meta.get("title") or "")
-                duration = meta.get("duration")
-                candidates = await self._yt.search_videos(f"{artist} {title} official music video".strip(), 8)
-                video_id = _rank(candidates, title, duration, artist)
-                if not video_id:
-                    raise SubsonicError(70, "No music video found")
+                duration = None
+                cached_vid = self._video_ids.get(song_id)
+                if cached_vid and time.monotonic() < cached_vid[0]:
+                    video_id, duration = cached_vid[1], cached_vid[2]
+                elif song_id.startswith("ytv-") and re.fullmatch(r"[A-Za-z0-9_-]{11}", song_id[4:]):
+                    video_id = song_id[4:]
+                else:
+                    meta = await self._stream.song_meta(song_id)
+                    if meta is None:
+                        raise SubsonicError(70, "Song not found")
+                    artist = self._artist(meta)
+                    title = str(meta.get("title") or "")
+                    duration = meta.get("duration")
+                    candidates = await self._yt.search_videos(f"{artist} {title} official music video".strip(), 8)
+                    video_id = _rank(candidates, title, duration, artist)
+                    if not video_id:
+                        raise SubsonicError(70, "No music video found")
+                    self._video_ids[song_id] = (time.monotonic() + _VIDEO_ID_TTL_S, video_id, duration)
                 attempts = 1
                 produced = 0.0
                 expected = None
@@ -287,23 +305,37 @@ class MusicVideoService:
         return int(names[-1]) + 1 if names else 0
 
     def _resolve_streams(self, video_id: str, height: int) -> tuple[str, str, float | None] | None:
-        base: dict[str, object] = {
-            "quiet": True, "no_warnings": True, "noplaylist": True,
-            "skip_download": True, "js_runtimes": {"node": {}},
-        }
-        if settings.outbound_proxy:
-            base["proxy"] = settings.outbound_proxy
         url = f"https://www.youtube.com/watch?v={video_id}"
         fmt = (
             f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/"
             f"bv*[height<={height}]+ba[ext=m4a]/bv*+ba"
         )
+        base_opts: dict[str, object] = {
+            **_YDL_BASE_OPTIONS,
+            "extract_flat": False,
+            "skip_download": True,
+            "format": fmt,
+        }
+        info = None
         try:
-            with YoutubeDL({**base, "format": fmt}) as ydl:
+            with YoutubeDL(base_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("music video: hls resolve failed for %s: %s", video_id, exc)
-            return None
+            if _is_bot_check(exc):
+                for client in _BOT_CHECK_FALLBACK_CLIENTS:
+                    try:
+                        with YoutubeDL({
+                            **base_opts,
+                            "extractor_args": {"youtube": {"player_client": client}},
+                        }) as ydl:
+                            info = ydl.extract_info(url, download=False)
+                        logger.info("music video: bot-check fallback %s succeeded for %s", client, video_id)
+                        break
+                    except Exception:  # noqa: BLE001
+                        continue
+            if info is None:
+                logger.warning("music video: hls resolve failed for %s: %s", video_id, exc)
+                return None
         vurl = aurl = None
         for part in (info.get("requested_formats") or []) if isinstance(info, dict) else []:
             if not isinstance(part, dict) or not part.get("url"):

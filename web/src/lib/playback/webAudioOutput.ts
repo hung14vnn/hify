@@ -230,6 +230,10 @@ export class WebAudioOutput {
 	quickFadeIn(el: HTMLMediaElement, duration = 0.22) {
 		const param = this.channels.get(el)?.fade.gain;
 		if (!param) return;
+		if (this.ctx.state !== 'running') {
+			this.resetFade(el);
+			return;
+		}
 		const now = this.ctx.currentTime;
 		hold(param, now);
 		param.setValueAtTime(0, now);
@@ -257,7 +261,6 @@ export class WebAudioOutput {
 		if (this.karaokeEnabled === enabled) return;
 		this.karaokeEnabled = enabled;
 		this.applyKaraoke();
-		this.applyEnhancer();
 	}
 
 	/** Play a 1-sample silent buffer directly to destination to force iOS CoreAudio to bind the hardware device. */
@@ -329,13 +332,16 @@ export class WebAudioOutput {
 			// (MEDIA_ERR_DECODE code=3), and breaks subsequent audio device resumption.
 			if (document.hidden) return;
 			logPlayback('webaudio-idle', 'suspend');
-			this.detector.stop();
 			this.ctx.suspend().catch(() => {});
 		}, IDLE_SUSPEND_MS);
 	};
 
 	private onStateChange = () => {
 		logPlayback('webaudio-state', this.ctx.state);
+		if (this.ctx.state === 'running' && this.wantsSound()) {
+			this.kickAudioDevice();
+			return;
+		}
 		if (this.ctx.state !== 'running' && this.ctx.state !== 'closed' && this.wantsSound()) this.resume();
 	};
 

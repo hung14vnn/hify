@@ -311,6 +311,8 @@ async def _album_shelf(services: dict[str, Any], artists: list[dict[str, Any]]) 
         chosen = next((a for a in albums if a.get("album_type") == "album"), albums[0] if albums else None)
         if not chosen:
             return None
+        if not chosen.get("artists") and artist.get("name"):
+            chosen = {**chosen, "artists": [{"id": artist_id[3:], "name": artist["name"]}]}
         item = album_from_spotify(chosen)
         if artist.get("reason"):
             item["reason"] = artist["reason"]

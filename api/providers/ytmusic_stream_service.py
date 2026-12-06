@@ -280,6 +280,10 @@ class _YtDlp:
                             **options,
                             "extractor_args": {"youtube": {"player_client": client}},
                         }
+                        if fmt == "m4a":
+                            fallback_opts["format"] = (
+                                "bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]"
+                            )
                         try:
                             with YoutubeDL(fallback_opts) as ydl:
                                 info = ydl.extract_info(url, download=False)
