@@ -42,8 +42,8 @@ _INPUT_OPTS = [
     "-reconnect", "1",
     "-reconnect_streamed", "1",
     "-reconnect_at_eof", "1",
-    "-reconnect_delay_max", "5",
-    "-rw_timeout", "15000000",
+    "-reconnect_delay_max", "2",
+    "-rw_timeout", "4000000",
 ]
 _MV_HINTS = ("music video", "m/v", "mv", "official video", "vevo")
 # Things that are not a music video: lyric/audio uploads, covers, live takes…
