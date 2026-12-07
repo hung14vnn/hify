@@ -65,7 +65,7 @@
 			if (!audioEl.paused) audioEl.pause();
 			return;
 		}
-		if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.25) {
+		if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.12) {
 			audioEl.currentTime = videoEl.currentTime;
 		}
 		if (audioEl.paused) void audioEl.play().catch(() => {});
@@ -209,7 +209,16 @@
 			}}
 		></video>
 		{#if audioSrc}
-			<audio bind:this={audioEl} src={audioSrc} preload="auto"></audio>
+			<audio
+				bind:this={audioEl}
+				src={audioSrc}
+				preload="auto"
+				onloadedmetadata={() => {
+					if (videoEl && audioEl && Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.12)
+						audioEl.currentTime = videoEl.currentTime;
+				}}
+				oncanplay={() => syncAudio()}
+			></audio>
 		{/if}
 
 		<!-- Top chrome: back + title, quality chip on the right -->

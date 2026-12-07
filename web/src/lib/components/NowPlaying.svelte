@@ -93,7 +93,7 @@
 			if (!a.paused) a.pause();
 			return;
 		}
-		if (Math.abs(a.currentTime - v.currentTime) > 0.25) {
+		if (Math.abs(a.currentTime - v.currentTime) > 0.12) {
 			a.currentTime = v.currentTime;
 		}
 		if (a.paused) void a.play().catch(() => {});
@@ -1506,7 +1506,18 @@
 									else cancelMvPrep();
 								}}
 							></video>
-							<audio bind:this={mvAudioEl} src={mvAudioSrc} preload="auto"></audio>
+							<audio
+								bind:this={mvAudioEl}
+								src={mvAudioSrc}
+								preload="auto"
+								onloadedmetadata={() => {
+									if (mvVideoEl && mvAudioEl && Math.abs(mvAudioEl.currentTime - mvVideoEl.currentTime) > 0.12)
+										mvAudioEl.currentTime = mvVideoEl.currentTime;
+								}}
+								oncanplay={() => {
+									if (videoMode) syncMvAudio();
+								}}
+							></audio>
 							{#if videoMode}
 								{#if !mvPlaying}
 									<button
@@ -3215,11 +3226,7 @@
 		}
 		.np:not(.video-on).closing,
 		.np:not(.video-on).closing .backdrop {
-			background: color-mix(
-				in oklab,
-				var(--np-top, #ffffff) 12%,
-				var(--chrome-strong, rgb(248 248 248 / 0.97))
-			);
+			background: var(--chrome-strong, rgb(248 248 248 / 0.97));
 		}
 		.np:not(.video-on) .backdrop-canvas {
 			opacity: 0.45;
