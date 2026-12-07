@@ -350,14 +350,6 @@
 			--text: var(--np-ink);
 			--text-2: var(--np-ink-2);
 		}
-		.bg {
-			background: color-mix(
-				in oklab,
-				var(--np-top, #ffffff) 12%,
-				var(--chrome-strong, rgb(248 248 248 / 0.97))
-			);
-			border-color: color-mix(in oklab, var(--np-ink) 12%, transparent);
-		}
 	}
 
 	@media (prefers-reduced-motion: reduce) {

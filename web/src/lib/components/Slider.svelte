@@ -37,7 +37,11 @@
 		if (!(element instanceof HTMLElement)) return;
 		dragging = true;
 		dragValue = value;
-		element.setPointerCapture(event.pointerId);
+		try {
+			element.setPointerCapture(event.pointerId);
+		} catch {
+			// Some mobile browsers throw if the pointer is already released.
+		}
 		setFromPointer(event, element);
 	}
 
@@ -50,7 +54,10 @@
 	function endDrag(event: PointerEvent) {
 		if (!dragging || !event.isPrimary) return;
 		const element = event.currentTarget;
-		const next = element instanceof HTMLElement ? setFromPointer(event, element) : dragValue;
+		const next =
+			event.type !== 'lostpointercapture' && element instanceof HTMLElement
+				? setFromPointer(event, element)
+				: dragValue;
 		dragging = false;
 		oninput?.(null);
 		onchange(next);
@@ -86,6 +93,7 @@
 	onpointermove={moveDrag}
 	onpointerup={endDrag}
 	onpointercancel={endDrag}
+	onlostpointercapture={endDrag}
 	onkeydown={onKeydown}
 >
 	<!-- The fill slides in rather than scaling, so its rounded end keeps its shape. -->
@@ -104,7 +112,11 @@
 		cursor: pointer;
 		touch-action: none;
 	}
-	.slider:hover,
+	@media (hover: hover) and (pointer: fine) {
+		.slider:hover {
+			--h: 7px;
+		}
+	}
 	.slider.dragging {
 		--h: 7px;
 	}

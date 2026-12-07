@@ -157,8 +157,12 @@
 				Number.isFinite(el.duration) && el.duration > 0
 					? el.duration
 					: mvResume;
-			const target = Math.max(0, Math.min(mvResume, Math.max(0, dur - 0.2)));
-			if (Math.abs(el.currentTime - target) > 0.5) el.currentTime = target;
+			const target = Math.max(
+				0,
+				Math.min(mvResume, Math.max(0, dur - 0.2)),
+			);
+			if (Math.abs(el.currentTime - target) > 0.5)
+				el.currentTime = target;
 			if (mvAudioEl && Math.abs(mvAudioEl.currentTime - target) > 0.5)
 				mvAudioEl.currentTime = target;
 			mvCur = target;
@@ -1493,7 +1497,8 @@
 								}}
 								onseeked={() => {
 									if (videoMode && mvAudioEl && mvVideoEl)
-										mvAudioEl.currentTime = mvVideoEl.currentTime;
+										mvAudioEl.currentTime =
+											mvVideoEl.currentTime;
 								}}
 								onloadedmetadata={onMvMetadata}
 								ondurationchange={() =>
@@ -1510,8 +1515,16 @@
 								src={mvAudioSrc}
 								preload="auto"
 								onloadedmetadata={() => {
-									if (mvVideoEl && mvAudioEl && Math.abs(mvAudioEl.currentTime - mvVideoEl.currentTime) > 0.12)
-										mvAudioEl.currentTime = mvVideoEl.currentTime;
+									if (
+										mvVideoEl &&
+										mvAudioEl &&
+										Math.abs(
+											mvAudioEl.currentTime -
+												mvVideoEl.currentTime,
+										) > 0.12
+									)
+										mvAudioEl.currentTime =
+											mvVideoEl.currentTime;
 								}}
 								oncanplay={() => {
 									if (videoMode) syncMvAudio();
@@ -2480,7 +2493,11 @@
 		--h: 6px;
 		contain: layout paint;
 	}
-	.progress :global(.slider:hover),
+	@media (hover: hover) and (pointer: fine) {
+		.progress :global(.slider:hover) {
+			--h: 10px;
+		}
+	}
 	.progress :global(.slider.dragging) {
 		--h: 10px;
 	}
