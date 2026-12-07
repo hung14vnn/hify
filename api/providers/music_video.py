@@ -23,7 +23,7 @@ logger = logging.getLogger("music")
 
 _VIDEO_ID_TTL_S = 6 * 3600.0
 _STREAM_URL_TTL_S = 3600.0
-_MEDIA_CHUNK_BYTES = 4 * 1024 * 1024
+_MEDIA_CHUNK_BYTES = 8 * 1024 * 1024
 _FORWARDED_MEDIA_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges")
 _MV_HINTS = ("music video", "m/v", "mv", "official video", "vevo")
 # Things that are not a music video: lyric/audio uploads, covers, live takes...

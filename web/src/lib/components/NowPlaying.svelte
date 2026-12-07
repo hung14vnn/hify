@@ -93,7 +93,7 @@
 			if (!a.paused) a.pause();
 			return;
 		}
-		if (Math.abs(a.currentTime - v.currentTime) > 0.12) {
+		if (Math.abs(a.currentTime - v.currentTime) > 0.25) {
 			a.currentTime = v.currentTime;
 		}
 		if (a.paused) void a.play().catch(() => {});
@@ -444,7 +444,7 @@
 		const sr = song?.sampleRate;
 		return sr ? `${(sr / 1000).toFixed(1)} kHz` : "—";
 	});
-	const seekVal = $derived(videoMode ? mvCur : progressTime);
+	const seekVal = $derived(videoMode ? Math.floor(mvCur) : progressTime);
 	const seekMax = $derived(
 		videoMode ? Math.max(mvDur, song?.duration ?? 0, mvCur) : trackDuration,
 	);
@@ -1486,7 +1486,6 @@
 								}}
 								onwaiting={() => {
 									mvBuffering = true;
-									mvAudioEl?.pause();
 								}}
 								ontimeupdate={() => {
 									mvCur = mvVideoEl?.currentTime ?? 0;

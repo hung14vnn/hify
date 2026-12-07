@@ -65,7 +65,7 @@
 			if (!audioEl.paused) audioEl.pause();
 			return;
 		}
-		if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.12) {
+		if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.25) {
 			audioEl.currentTime = videoEl.currentTime;
 		}
 		if (audioEl.paused) void audioEl.play().catch(() => {});
