@@ -195,16 +195,11 @@ async def stream(request: Request, user=Depends(current_user)):
     return response
 
 
-@router.get("/mv/hls/{song_id}/{height}/index.m3u8")
-async def mv_hls_index(song_id: str, height: int, request: Request, user=Depends(current_user)):
-    api_key = request.query_params.get("apiKey", "")
-    text = await _services(request)["video"].hls_playlist(song_id, height, api_key)
-    return Response(text, media_type="application/vnd.apple.mpegurl")
-
-
-@router.get("/mv/hls/{song_id}/{height}/{seg}")
-async def mv_hls_segment(song_id: str, height: int, seg: str, request: Request, user=Depends(current_user)):
-    return await _services(request)["video"].hls_segment(song_id, height, seg)
+@router.get("/mv/media/{song_id}/{height}/{kind}")
+async def mv_media(song_id: str, height: int, kind: str, request: Request, user=Depends(current_user)):
+    return await _services(request)["video"].media_stream(
+        song_id, height, kind, request.headers.get("range")
+    )
 
 
 @router.get("/getAutoMixInfo")

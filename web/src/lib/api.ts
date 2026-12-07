@@ -387,9 +387,14 @@ export function streamUrl(id: string, bust?: number, timeOffset?: number, format
 	return buildUrl(session, 'stream', params);
 }
 
-export function streamHlsUrl(id: string, height = 720): string {
+export function streamMvVideoUrl(id: string, height = 720): string {
 	if (!session) return '';
-	return buildUrl(session, `mv/hls/${id}/${height}/index.m3u8`);
+	return buildUrl(session, `mv/media/${id}/${height}/video`);
+}
+
+export function streamMvAudioUrl(id: string, height = 720): string {
+	if (!session) return '';
+	return buildUrl(session, `mv/media/${id}/${height}/audio`);
 }
 
 export interface AutoMixInfo {

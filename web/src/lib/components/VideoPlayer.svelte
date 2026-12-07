@@ -1,7 +1,5 @@
 <script lang="ts">
 	// Fullscreen "Music Video" player — black, minimal chrome, no blur.
-	// Mockup: wired to a sample <video> src; backend later serves /rest/streamVideo.
-	import { attachHls } from "../playback/hls";
 
 	let {
 		open = $bindable(false),
@@ -9,6 +7,7 @@
 		artist = "",
 		poster = "",
 		src = "",
+		audioSrc = "",
 		startAt = 0,
 		quality = $bindable(1080),
 		qualities = [720, 1080],
@@ -20,6 +19,7 @@
 		artist?: string;
 		poster?: string;
 		src?: string;
+		audioSrc?: string;
 		startAt?: number;
 		quality?: number;
 		qualities?: number[];
@@ -28,6 +28,7 @@
 	} = $props();
 
 	let videoEl: HTMLVideoElement | undefined = $state();
+	let audioEl: HTMLAudioElement | undefined = $state();
 	let playing = $state(false);
 	let started = $state(false);
 	let current = $state(0);
@@ -58,15 +59,33 @@
 		}
 	}
 
+	function syncAudio() {
+		if (!videoEl || !audioEl || !audioSrc) return;
+		if (!open || videoEl.paused) {
+			if (!audioEl.paused) audioEl.pause();
+			return;
+		}
+		if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.25) {
+			audioEl.currentTime = videoEl.currentTime;
+		}
+		if (audioEl.paused) void audioEl.play().catch(() => {});
+	}
+
 	function toggle() {
 		if (!videoEl) return;
-		if (videoEl.paused) void videoEl.play();
-		else videoEl.pause();
+		if (videoEl.paused) {
+			void videoEl.play();
+			syncAudio();
+		} else {
+			videoEl.pause();
+			audioEl?.pause();
+		}
 		bump();
 	}
 
 	function seek(v: number) {
 		if (videoEl) videoEl.currentTime = v;
+		if (audioEl) audioEl.currentTime = v;
 		current = v;
 		bump();
 	}
@@ -74,6 +93,7 @@
 	function close() {
 		const t = videoEl?.currentTime ?? current;
 		videoEl?.pause();
+		audioEl?.pause();
 		open = false;
 		onclose(t);
 	}
@@ -116,18 +136,8 @@
 			void videoEl?.play().catch(() => {});
 		} else {
 			videoEl?.pause();
+			audioEl?.pause();
 		}
-	});
-
-	let detach: (() => void) | undefined;
-	$effect(() => {
-		if (!open || !videoEl) return;
-		detach?.();
-		detach = attachHls(videoEl, src);
-		return () => {
-			detach?.();
-			detach = undefined;
-		};
 	});
 
 	$effect(() => {
@@ -148,9 +158,11 @@
 	>
 		<video
 			bind:this={videoEl}
+			{src}
 			{poster}
+			muted={!!audioSrc}
 			playsinline
-			preload="metadata"
+			preload="auto"
 			oncanplay={() => {
 				if (!open) return;
 				if (pendingStart > 0 && videoEl) {
@@ -161,28 +173,44 @@
 					pendingStart = 0;
 					if (t > 0) {
 						videoEl.currentTime = t;
+						if (audioEl) audioEl.currentTime = t;
 						current = t;
 					}
 				}
 				void videoEl?.play().catch(() => {});
+				syncAudio();
 			}}
 			onclick={toggle}
 			onplay={() => {
 				playing = true;
 				started = true;
+				syncAudio();
 				bump();
 			}}
 			onpause={() => {
 				playing = false;
+				audioEl?.pause();
 				chrome = true;
 			}}
-			ontimeupdate={() => (current = videoEl?.currentTime ?? 0)}
+			onwaiting={() => audioEl?.pause()}
+			onplaying={() => syncAudio()}
+			onseeked={() => {
+				if (audioEl && videoEl) audioEl.currentTime = videoEl.currentTime;
+			}}
+			ontimeupdate={() => {
+				current = videoEl?.currentTime ?? 0;
+				syncAudio();
+			}}
 			onloadedmetadata={() => (duration = videoEl?.duration ?? 0)}
 			onended={() => {
 				playing = false;
+				audioEl?.pause();
 				chrome = true;
 			}}
 		></video>
+		{#if audioSrc}
+			<audio bind:this={audioEl} src={audioSrc} preload="auto"></audio>
+		{/if}
 
 		<!-- Top chrome: back + title, quality chip on the right -->
 		<div class="top" class:invisible={!chrome}>

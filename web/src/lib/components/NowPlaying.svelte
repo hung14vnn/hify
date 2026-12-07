@@ -13,7 +13,8 @@
 	import {
 		getPlaybackQuality,
 		setPlaybackQuality,
-		streamHlsUrl,
+		streamMvAudioUrl,
+		streamMvVideoUrl,
 		type PlaybackQuality,
 	} from "../api";
 	import { artworkTint, softArt, type Tint } from "../palette";
@@ -25,7 +26,6 @@
 	import ArtistLinks from "./ArtistLinks.svelte";
 	import Icon from "./Icon.svelte";
 	import VideoPlayer from "./VideoPlayer.svelte";
-	import { attachHls } from "../playback/hls";
 	import Lyrics from "./Lyrics.svelte";
 	import MarqueeText from "./MarqueeText.svelte";
 	import Queue from "./Queue.svelte";
@@ -43,12 +43,16 @@
 	);
 	let mvPreparing = $state(false);
 	let mvResume = $state<number | null>(null);
-	let mvResumeTimer: ReturnType<typeof setInterval> | undefined;
 	let mvWasPlaying = false;
 	let mvStart = $state(0);
 	const mvSrc = $derived(
 		(videoMode || mvPreparing) && song
-			? streamHlsUrl(song.id, mvQuality)
+			? streamMvVideoUrl(song.id, mvQuality)
+			: "",
+	);
+	const mvAudioSrc = $derived(
+		(videoMode || mvPreparing) && song
+			? streamMvAudioUrl(song.id, mvQuality)
 			: "",
 	);
 
@@ -58,10 +62,6 @@
 		mvFull = false;
 		mvPreparing = false;
 		mvResume = null;
-		if (mvResumeTimer) {
-			clearInterval(mvResumeTimer);
-			mvResumeTimer = undefined;
-		}
 	});
 	$effect(() => {
 		if (videoMode && player.playing) player.pause();
@@ -75,6 +75,7 @@
 	});
 
 	let mvVideoEl: HTMLVideoElement | undefined = $state();
+	let mvAudioEl: HTMLAudioElement | undefined = $state();
 	let mvPlaying = $state(false);
 	let mvCur = $state(0);
 	let mvDur = $state(0);
@@ -82,24 +83,41 @@
 	let mvVolume = $state(1);
 	let mvMuted = $state(false);
 	let mvPrepTimer: ReturnType<typeof setTimeout> | undefined;
-	let mvPrePlay = false;
+	function syncMvAudio() {
+		const v = mvVideoEl;
+		const a = mvAudioEl;
+		if (!v || !a) return;
+		a.volume = mvVolume;
+		a.muted = mvMuted;
+		if (!videoMode || mvMuted || v.paused) {
+			if (!a.paused) a.pause();
+			return;
+		}
+		if (Math.abs(a.currentTime - v.currentTime) > 0.25) {
+			a.currentTime = v.currentTime;
+		}
+		if (a.paused) void a.play().catch(() => {});
+	}
 	function toggleMvPlay() {
 		if (!mvVideoEl) return;
-		if (mvVideoEl.paused) void mvVideoEl.play().catch(() => {});
-		else mvVideoEl.pause();
+		if (mvVideoEl.paused) {
+			void mvVideoEl.play().catch(() => {});
+			syncMvAudio();
+		} else {
+			mvVideoEl.pause();
+			mvAudioEl?.pause();
+		}
 	}
 	// Load the stream behind the artwork first; only swap to the video once it
 	// can actually play, so switching never lands on a frozen/black frame.
-	// The muted play() starts inside the click: mobile browsers reject a play()
-	// issued seconds later from canplay, which left the video paused on a
-	// black frame until the user tapped play again.
+	// The muted video play() starts inside the click so mobile browsers allow
+	// playback; the synced <audio> starts once videoMode activates.
 	function startMv() {
 		if (videoMode || mvPreparing) return;
 		mvResume = player.currentTime;
 		mvPreparing = true;
 		clearTimeout(mvPrepTimer);
 		mvPrepTimer = setTimeout(() => (mvPreparing = false), 60_000);
-		mvPrePlay = true;
 		void tick().then(() => {
 			if (!mvVideoEl) return;
 			mvVideoEl.muted = true;
@@ -108,74 +126,14 @@
 	}
 	function cancelMvPrep() {
 		clearTimeout(mvPrepTimer);
-		if (mvResumeTimer) {
-			clearInterval(mvResumeTimer);
-			mvResumeTimer = undefined;
-		}
 		mvResume = null;
-		mvPrePlay = false;
 		mvPreparing = false;
-	}
-	// Keep the song position on Song → Video. hls.js can only seek inside the
-	// produced window (ffmpeg may still be filling the EVENT playlist), so when
-	// the target is not there yet start from the buffer edge at once and seek
-	// forward as soon as ffmpeg catches up — never a silent wait.
-	function resumeMv() {
-		const el = mvVideoEl;
-		if (!el) return;
-		const edge = () =>
-			el.seekable.length ? el.seekable.end(el.seekable.length - 1) : 0;
-		const startAt = (t: number) => {
-			const dur =
-				Number.isFinite(el.duration) && el.duration > 0
-					? el.duration
-					: edge();
-			const target = Math.max(0, Math.min(t, Math.max(0, dur - 0.2)));
-			if (Math.abs(el.currentTime - target) > 0.5)
-				el.currentTime = target;
-			mvCur = target;
-			mvBuffering = false;
-			mvPrePlay = false;
-			el.muted = mvMuted;
-			void el.play().catch(() => {});
-		};
-		const want = mvResume;
-		mvResume = null;
-		if (mvResumeTimer) {
-			clearInterval(mvResumeTimer);
-			mvResumeTimer = undefined;
-		}
-		if (want == null) {
-			startAt(el.currentTime);
-			return;
-		}
-		if (edge() >= want - 0.5) {
-			startAt(want);
-			return;
-		}
-		startAt(Math.max(0, edge() - 0.5));
-		mvResumeTimer = setInterval(() => {
-			const cur = mvVideoEl;
-			if (!cur) {
-				clearInterval(mvResumeTimer);
-				mvResumeTimer = undefined;
-				return;
-			}
-			const end = cur.seekable.length
-				? cur.seekable.end(cur.seekable.length - 1)
-				: 0;
-			if (end >= want - 0.5) {
-				clearInterval(mvResumeTimer);
-				mvResumeTimer = undefined;
-				if (Math.abs(cur.currentTime - want) > 2)
-					cur.currentTime = want;
-			}
-		}, 500);
 	}
 	function backToSong() {
 		const wasPlaying = !!mvVideoEl && !mvVideoEl.paused;
 		const t = mvVideoEl?.currentTime ?? mvCur;
 		mvVideoEl?.pause();
+		mvAudioEl?.pause();
 		cancelMvPrep();
 		videoMode = false;
 		player.seek(t);
@@ -185,9 +143,26 @@
 	// the queue: hand the end of the video over to the player.
 	function onMvEnded() {
 		mvPlaying = false;
+		mvAudioEl?.pause();
 		cancelMvPrep();
 		videoMode = false;
 		player.next(true);
+	}
+	function onMvMetadata() {
+		const el = mvVideoEl;
+		if (!el) return;
+		mvDur = el.duration ?? 0;
+		if (mvResume != null) {
+			const dur =
+				Number.isFinite(el.duration) && el.duration > 0
+					? el.duration
+					: mvResume;
+			const target = Math.max(0, Math.min(mvResume, Math.max(0, dur - 0.2)));
+			if (Math.abs(el.currentTime - target) > 0.5) el.currentTime = target;
+			if (mvAudioEl && Math.abs(mvAudioEl.currentTime - target) > 0.5)
+				mvAudioEl.currentTime = target;
+			mvCur = target;
+		}
 	}
 	function onMvCanPlay() {
 		if (mvPreparing && !videoMode) {
@@ -197,42 +172,43 @@
 			player.pause();
 		}
 		if (!videoMode) return;
-		if (mvResume != null) {
-			resumeMv();
-			return;
-		}
+		mvResume = null;
 		mvBuffering = false;
 		void mvVideoEl?.play().catch(() => {});
+		syncMvAudio();
 	}
 	function openFullscreen() {
 		mvStart = mvCur;
 		mvWasPlaying = !!mvVideoEl && !mvVideoEl.paused;
 		mvVideoEl?.pause();
+		mvAudioEl?.pause();
 		mvFull = true;
 	}
 	function closeFullscreen(t: number) {
 		mvFull = false;
 		if (!mvVideoEl) return;
 		mvVideoEl.currentTime = t;
+		if (mvAudioEl) mvAudioEl.currentTime = t;
 		mvCur = t;
-		if (mvWasPlaying) void mvVideoEl.play().catch(() => {});
+		if (mvWasPlaying) {
+			void mvVideoEl.play().catch(() => {});
+			syncMvAudio();
+		}
 	}
 	function onSeekCommit(v: number | null) {
 		if (v === null) return;
 		if (videoMode) {
-			if (mvVideoEl) {
-				mvVideoEl.currentTime = v;
-				mvCur = v;
-			}
+			if (mvVideoEl) mvVideoEl.currentTime = v;
+			if (mvAudioEl) mvAudioEl.currentTime = v;
+			mvCur = v;
 		} else player.seek(v);
 	}
 	function onSeekInput(v: number | null) {
 		if (v === null) return;
 		if (videoMode) {
-			if (mvVideoEl) {
-				mvVideoEl.currentTime = v;
-				mvCur = v;
-			}
+			if (mvVideoEl) mvVideoEl.currentTime = v;
+			if (mvAudioEl) mvAudioEl.currentTime = v;
+			mvCur = v;
 		} else scrub = v;
 	}
 	function onPlayPause() {
@@ -242,24 +218,16 @@
 	function onVolumeChange(v: number | null) {
 		if (v === null) return;
 		if (videoMode) {
-			if (mvVideoEl) mvVideoEl.volume = v;
 			mvVolume = v;
+			if (mvAudioEl) mvAudioEl.volume = v;
 		} else player.setVolume(v);
 	}
 	function onMuteToggle() {
 		if (videoMode) {
-			if (mvVideoEl) mvVideoEl.muted = !mvVideoEl.muted;
+			mvMuted = !mvMuted;
+			syncMvAudio();
 		} else player.toggleMute();
 	}
-	$effect(() => {
-		if (!mvSrc || !mvVideoEl) return;
-		const cleanup = attachHls(mvVideoEl, mvSrc, {
-			onFatal: () => {
-				if (!videoMode) cancelMvPrep();
-			},
-		});
-		return () => cleanup();
-	});
 	let scrub = $state<number | null>(null);
 	const shownTime = $derived(scrub ?? player.currentTime);
 	// Whole seconds: the bar moves ~1px/s, so repainting on every timeupdate (~4/s) is wasted.
@@ -1493,35 +1461,52 @@
 						{#if (videoMode || mvPreparing) && mvSrc && song}
 							<video
 								bind:this={mvVideoEl}
+								src={mvSrc}
+								muted
 								class="mv-video"
 								class:prep={mvPreparing && !videoMode}
 								playsinline
-								preload="metadata"
+								preload="auto"
 								onclick={toggleMvPlay}
 								onplay={() => {
 									mvPlaying = true;
 									mvBuffering = false;
-									if (videoMode) player.pause();
-								}}
-								onplaying={() => (mvBuffering = false)}
-								onpause={() => (mvPlaying = false)}
-								onwaiting={() => (mvBuffering = true)}
-								ontimeupdate={() =>
-									(mvCur = mvVideoEl?.currentTime ?? 0)}
-								onloadedmetadata={() =>
-									(mvDur = mvVideoEl?.duration ?? 0)}
-								ondurationchange={() =>
-									(mvDur = mvVideoEl?.duration ?? 0)}
-								onvolumechange={() => {
-									if (!mvPrePlay && mvVideoEl) {
-										mvVolume = mvVideoEl.volume;
-										mvMuted = mvVideoEl.muted;
+									if (videoMode) {
+										player.pause();
+										syncMvAudio();
 									}
 								}}
-								onloadeddata={onMvCanPlay}
+								onplaying={() => {
+									mvBuffering = false;
+									if (videoMode) syncMvAudio();
+								}}
+								onpause={() => {
+									mvPlaying = false;
+									mvAudioEl?.pause();
+								}}
+								onwaiting={() => {
+									mvBuffering = true;
+									mvAudioEl?.pause();
+								}}
+								ontimeupdate={() => {
+									mvCur = mvVideoEl?.currentTime ?? 0;
+									if (videoMode) syncMvAudio();
+								}}
+								onseeked={() => {
+									if (videoMode && mvAudioEl && mvVideoEl)
+										mvAudioEl.currentTime = mvVideoEl.currentTime;
+								}}
+								onloadedmetadata={onMvMetadata}
+								ondurationchange={() =>
+									(mvDur = mvVideoEl?.duration ?? 0)}
 								onended={onMvEnded}
 								oncanplay={onMvCanPlay}
+								onerror={() => {
+									if (videoMode) backToSong();
+									else cancelMvPrep();
+								}}
 							></video>
+							<audio bind:this={mvAudioEl} src={mvAudioSrc} preload="auto"></audio>
 							{#if videoMode}
 								{#if !mvPlaying}
 									<button
@@ -1565,6 +1550,7 @@
 									artist={song.artist ?? ""}
 									poster={song.coverArt ?? ""}
 									src={mvSrc}
+									audioSrc={mvAudioSrc}
 									startAt={mvStart}
 									quality={mvQuality}
 									qualities={[360, 720, 1080]}
@@ -3229,7 +3215,11 @@
 		}
 		.np:not(.video-on).closing,
 		.np:not(.video-on).closing .backdrop {
-			background: var(--chrome-strong, rgb(248 248 248 / 0.97));
+			background: color-mix(
+				in oklab,
+				var(--np-top, #ffffff) 12%,
+				var(--chrome-strong, rgb(248 248 248 / 0.97))
+			);
 		}
 		.np:not(.video-on) .backdrop-canvas {
 			opacity: 0.45;

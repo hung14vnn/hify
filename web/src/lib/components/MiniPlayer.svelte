@@ -1,16 +1,38 @@
 <script lang="ts">
 	// Floating mini player above the tab bar (iOS 26-style pill).
 	import { artistName } from '../format';
+	import { artworkTint, type Tint } from '../palette';
 	import { getPlayer } from '../player.svelte';
 	import { pop, rise, textSwap } from '../motion';
 	import { ui } from '../ui.svelte';
 	import Artwork from './Artwork.svelte';
 	import Icon from './Icon.svelte';
+	import MarqueeText from './MarqueeText.svelte';
 	import TrackBlend from './TrackBlend.svelte';
 
 	let { compactDock = false }: { compactDock?: boolean } = $props();
 	const player = getPlayer();
 	const song = $derived(player.current);
+	let tint = $state<Tint | null>(null);
+	$effect(() => {
+		const art = song?.coverArt;
+		if (!art) {
+			tint = null;
+			return;
+		}
+		let cancelled = false;
+		const res = artworkTint(art);
+		if (res instanceof Promise) {
+			res.then((t) => {
+				if (!cancelled) tint = t;
+			});
+		} else {
+			tint = res;
+		}
+		return () => {
+			cancelled = true;
+		};
+	});
 	const SWIPE_THRESHOLD = 48;
 	let swipeStart: { x: number; y: number; pointerId: number } | null = null;
 	let suppressOpenClickUntil = 0;
@@ -120,6 +142,9 @@
 		class="mini"
 		class:compact={compactDock}
 		style:--sx={scaleX}
+		style:--np-top={tint?.top}
+		style:--np-bottom={tint?.bottom}
+		style:--np-accent={tint?.accent ?? tint?.top}
 		bind:clientWidth={width}
 		in:rise
 		out:rise={{ duration: 220 }}
@@ -141,7 +166,7 @@
 				</span>
 				{#key song.id}
 					<span class="meta" data-flip="meta" in:textSwap={{ dx: 5, duration: 220 }}>
-						<span class="title ellipsis" data-np-title>{song.title}</span>
+						<span class="title" data-np-title><MarqueeText text={song.title} /></span>
 						<span class="artist ellipsis" data-np-artist>{artistName(song)}</span>
 					</span>
 				{/key}
@@ -269,10 +294,8 @@
 	}
 	.title {
 		display: block;
+		width: 100%;
 		max-width: 100%;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 		font-size: 15px;
 		font-weight: 500;
 	}
@@ -317,6 +340,24 @@
 		opacity: 0;
 		transform: scale(0.6);
 		pointer-events: none;
+	}
+
+	@media (prefers-color-scheme: light) {
+		.mini {
+			--np-ink: color-mix(in oklab, var(--np-bottom, #1d1d1f) 76%, #0c0c0e);
+			--np-ink-2: color-mix(in oklab, var(--np-ink) 64%, transparent);
+			color: var(--np-ink);
+			--text: var(--np-ink);
+			--text-2: var(--np-ink-2);
+		}
+		.bg {
+			background: color-mix(
+				in oklab,
+				var(--np-top, #ffffff) 12%,
+				var(--chrome-strong, rgb(248 248 248 / 0.97))
+			);
+			border-color: color-mix(in oklab, var(--np-ink) 12%, transparent);
+		}
 	}
 
 	@media (prefers-reduced-motion: reduce) {

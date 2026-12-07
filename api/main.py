@@ -58,7 +58,6 @@ async def lifespan(app: FastAPI):
     karaoke = KaraokeService(stream_service)
     asyncio.create_task(flac.warm_manifests())
     asyncio.create_task(flac_cache.janitor())
-    asyncio.create_task(video.janitor())
     app.state.services = {
         "http": http,
         "flac_http": flac_http,
