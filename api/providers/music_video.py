@@ -39,9 +39,6 @@ _VIDEO_ID_TTL_S = 6 * 3600.0
 # YouTube googlevideo drops connections mid-stream; without these ffmpeg either
 # stops early (clean EOF at ~40 s) or hangs forever holding the session.
 _INPUT_OPTS = [
-    "-fflags", "+nobuffer",
-    "-analyzeduration", "1000000",
-    "-probesize", "1000000",
     "-reconnect", "1",
     "-reconnect_streamed", "1",
     "-reconnect_at_eof", "1",
@@ -252,6 +249,7 @@ class MusicVideoService:
                 *input_opts, "-i", vurl,
                 *input_opts, "-i", aurl,
                 "-map", "0:v:0", "-map", "1:a:0", *v_enc, *a_enc,
+                "-avoid_negative_ts", "make_zero",
                 "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "event",
                 "-hls_flags", hls_flags,
             ]
