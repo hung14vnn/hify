@@ -388,9 +388,9 @@
 	}
 	@media (prefers-color-scheme: light) {
 		:global(.np:not(.video-on)) .word-synced-host :global(.word-synced-element) {
-			color: #1d1d1f;
-			--am-lyrics-highlight-color: #1d1d1f;
-			--highlight-color: #1d1d1f;
+			color: var(--np-ink, #1d1d1f);
+			--am-lyrics-highlight-color: var(--np-ink, #1d1d1f);
+			--highlight-color: var(--np-ink, #1d1d1f);
 		}
 	}
 </style>
