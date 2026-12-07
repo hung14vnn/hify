@@ -21,11 +21,22 @@ export function attachHls(
 			levelLoadingMaxRetry: 6,
 			fragLoadingMaxRetry: 6,
 		});
-		if (opts.onFatal) {
-			hls.on(Hls.Events.ERROR, (_event, data) => {
-				if (data.fatal) opts.onFatal?.();
-			});
-		}
+		let recoveredMedia = false;
+		let retriedNetwork = false;
+		hls.on(Hls.Events.ERROR, (_event, data) => {
+			if (!data.fatal) return;
+			if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+				recoveredMedia = true;
+				hls.recoverMediaError();
+				return;
+			}
+			if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !retriedNetwork) {
+				retriedNetwork = true;
+				hls.startLoad();
+				return;
+			}
+			opts.onFatal?.();
+		});
 		hls.loadSource(src);
 		hls.attachMedia(video);
 		return () => hls.destroy();

@@ -221,7 +221,7 @@ class MusicVideoService:
             streams = await asyncio.to_thread(self._resolve_streams, video_id, height)
             if streams is None:
                 raise SubsonicError(70, "Music video unavailable")
-            vurl, aurl, mv_duration = streams
+            vurl, aurl, mv_duration, vcodec, acodec = streams
             if isinstance(mv_duration, (int, float)):
                 expected = float(mv_duration)
             elif expected is None and isinstance(duration, (int, float)):
@@ -233,16 +233,30 @@ class MusicVideoService:
             input_opts = list(_INPUT_OPTS)
             if resume:
                 input_opts += ["-ss", f"{produced:.3f}"]
+            # MPEG-TS HLS requires H.264 video and AAC audio; only stream-copy
+            # when yt-dlp gave us compatible codecs, otherwise transcode so the
+            # browser never gets an unplayable black video track.
+            v_enc = (
+                ["-c:v", "copy"]
+                if vcodec.startswith(("avc", "h264"))
+                else ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+            )
+            a_enc = (
+                ["-c:a", "copy"]
+                if acodec.startswith(("mp4a", "aac"))
+                else ["-c:a", "aac", "-b:a", "192k"]
+            )
+            hls_flags = "append_list+temp_file" if resume else "temp_file"
             cmd = [
                 "ffmpeg", "-y", "-nostdin", "-loglevel", "warning",
                 *input_opts, "-i", vurl,
                 *input_opts, "-i", aurl,
-                "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                "-map", "0:v:0", "-map", "1:a:0", *v_enc, *a_enc,
                 "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "event",
+                "-hls_flags", hls_flags,
             ]
             if resume:
                 cmd += [
-                    "-hls_flags", "append_list",
                     "-start_number", str(start_number),
                     "-output_ts_offset", f"{produced:.3f}",
                 ]
@@ -304,7 +318,9 @@ class MusicVideoService:
             return 0
         return int(names[-1]) + 1 if names else 0
 
-    def _resolve_streams(self, video_id: str, height: int) -> tuple[str, str, float | None] | None:
+    def _resolve_streams(
+        self, video_id: str, height: int
+    ) -> tuple[str, str, float | None, str, str] | None:
         url = f"https://www.youtube.com/watch?v={video_id}"
         fmt = (
             f"bv*[height<={height}][vcodec^=avc1]+ba[ext=m4a]/"
@@ -337,18 +353,21 @@ class MusicVideoService:
                 logger.warning("music video: hls resolve failed for %s: %s", video_id, exc)
                 return None
         vurl = aurl = None
+        vcodec = acodec = ""
         for part in (info.get("requested_formats") or []) if isinstance(info, dict) else []:
             if not isinstance(part, dict) or not part.get("url"):
                 continue
             if vurl is None and part.get("vcodec") not in (None, "none"):
                 vurl = str(part["url"])
+                vcodec = str(part.get("vcodec") or "").lower()
             if aurl is None and part.get("acodec") not in (None, "none"):
                 aurl = str(part["url"])
+                acodec = str(part.get("acodec") or "").lower()
         if not vurl or not aurl:
             return None
         raw_dur = info.get("duration") if isinstance(info, dict) else None
         mv_duration = float(raw_dur) if isinstance(raw_dur, (int, float)) else None
-        return vurl, aurl, mv_duration
+        return vurl, aurl, mv_duration, vcodec, acodec
 
     async def janitor(self) -> None:
         while True:

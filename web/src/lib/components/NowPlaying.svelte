@@ -47,7 +47,9 @@
 	let mvWasPlaying = false;
 	let mvStart = $state(0);
 	const mvSrc = $derived(
-		(videoMode || mvPreparing) && song ? streamHlsUrl(song.id, mvQuality) : "",
+		(videoMode || mvPreparing) && song
+			? streamHlsUrl(song.id, mvQuality)
+			: "",
 	);
 
 	$effect(() => {
@@ -121,11 +123,16 @@
 	function resumeMv() {
 		const el = mvVideoEl;
 		if (!el) return;
-		const edge = () => (el.seekable.length ? el.seekable.end(el.seekable.length - 1) : 0);
+		const edge = () =>
+			el.seekable.length ? el.seekable.end(el.seekable.length - 1) : 0;
 		const startAt = (t: number) => {
-			const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : edge();
+			const dur =
+				Number.isFinite(el.duration) && el.duration > 0
+					? el.duration
+					: edge();
 			const target = Math.max(0, Math.min(t, Math.max(0, dur - 0.2)));
-			if (Math.abs(el.currentTime - target) > 0.5) el.currentTime = target;
+			if (Math.abs(el.currentTime - target) > 0.5)
+				el.currentTime = target;
 			mvCur = target;
 			mvBuffering = false;
 			mvPrePlay = false;
@@ -154,11 +161,14 @@
 				mvResumeTimer = undefined;
 				return;
 			}
-			const end = cur.seekable.length ? cur.seekable.end(cur.seekable.length - 1) : 0;
+			const end = cur.seekable.length
+				? cur.seekable.end(cur.seekable.length - 1)
+				: 0;
 			if (end >= want - 0.5) {
 				clearInterval(mvResumeTimer);
 				mvResumeTimer = undefined;
-				if (Math.abs(cur.currentTime - want) > 2) cur.currentTime = want;
+				if (Math.abs(cur.currentTime - want) > 2)
+					cur.currentTime = want;
 			}
 		}, 500);
 	}
@@ -209,23 +219,37 @@
 	}
 	function onSeekCommit(v: number | null) {
 		if (v === null) return;
-		if (videoMode) { if (mvVideoEl) { mvVideoEl.currentTime = v; mvCur = v; } }
-		else player.seek(v);
+		if (videoMode) {
+			if (mvVideoEl) {
+				mvVideoEl.currentTime = v;
+				mvCur = v;
+			}
+		} else player.seek(v);
 	}
 	function onSeekInput(v: number | null) {
 		if (v === null) return;
-		if (videoMode) { if (mvVideoEl) { mvVideoEl.currentTime = v; mvCur = v; } }
-		else scrub = v;
+		if (videoMode) {
+			if (mvVideoEl) {
+				mvVideoEl.currentTime = v;
+				mvCur = v;
+			}
+		} else scrub = v;
 	}
-	function onPlayPause() { if (videoMode) toggleMvPlay(); else player.toggle(); }
+	function onPlayPause() {
+		if (videoMode) toggleMvPlay();
+		else player.toggle();
+	}
 	function onVolumeChange(v: number | null) {
 		if (v === null) return;
-		if (videoMode) { if (mvVideoEl) mvVideoEl.volume = v; mvVolume = v; }
-		else player.setVolume(v);
+		if (videoMode) {
+			if (mvVideoEl) mvVideoEl.volume = v;
+			mvVolume = v;
+		} else player.setVolume(v);
 	}
 	function onMuteToggle() {
-		if (videoMode) { if (mvVideoEl) mvVideoEl.muted = !mvVideoEl.muted; }
-		else player.toggleMute();
+		if (videoMode) {
+			if (mvVideoEl) mvVideoEl.muted = !mvVideoEl.muted;
+		} else player.toggleMute();
 	}
 	$effect(() => {
 		if (!mvSrc || !mvVideoEl) return;
@@ -453,18 +477,31 @@
 		return sr ? `${(sr / 1000).toFixed(1)} kHz` : "—";
 	});
 	const seekVal = $derived(videoMode ? mvCur : progressTime);
-	const seekMax = $derived(videoMode ? Math.max(mvDur, song?.duration ?? 0, mvCur) : trackDuration);
-	const curLabel = $derived(videoMode ? time(Math.floor(mvCur)) : formattedCurrentTime);
-	const remLabel = $derived(videoMode ? time(Math.max(0, Math.floor(seekMax - mvCur))) : formattedRemainingTime);
-	const playIcon = $derived((videoMode ? mvPlaying : player.active) ? "pause" : "play");
+	const seekMax = $derived(
+		videoMode ? Math.max(mvDur, song?.duration ?? 0, mvCur) : trackDuration,
+	);
+	const curLabel = $derived(
+		videoMode ? time(Math.floor(mvCur)) : formattedCurrentTime,
+	);
+	const remLabel = $derived(
+		videoMode
+			? time(Math.max(0, Math.floor(seekMax - mvCur)))
+			: formattedRemainingTime,
+	);
+	const playIcon = $derived(
+		(videoMode ? mvPlaying : player.active) ? "pause" : "play",
+	);
 	const busyNow = $derived(videoMode ? mvBuffering : player.buffering);
-	const volVal = $derived(videoMode ? (mvMuted ? 0 : mvVolume) : (player.muted ? 0 : player.volume));
+	const volVal = $derived(
+		videoMode ? (mvMuted ? 0 : mvVolume) : player.muted ? 0 : player.volume,
+	);
 	const mutedNow = $derived(videoMode ? mvMuted : player.muted);
 
 	const bitDepthLabel = $derived.by(() => {
 		const s = song?.suffix?.toLowerCase() ?? "";
 		if (!LOSSLESS.has(s)) return "—";
-		if (typeof song?.bitDepth === "number" && song.bitDepth > 0) return `${song.bitDepth}-bit`;
+		if (typeof song?.bitDepth === "number" && song.bitDepth > 0)
+			return `${song.bitDepth}-bit`;
 		return song?.bitRate && song.bitRate > 1500 ? "24-bit" : "16-bit";
 	});
 
@@ -778,7 +815,8 @@
 		startY = e.touches[0].clientY;
 		edgeDrag = 0;
 		isEdgeSwipe =
-			startX < EDGE_SWIPE_PX || startX > window.innerWidth - EDGE_SWIPE_PX;
+			startX < EDGE_SWIPE_PX ||
+			startX > window.innerWidth - EDGE_SWIPE_PX;
 		// Queue/Lyrics own their touch gestures. Do not let a scroll that bubbles
 		// from the panel move or dismiss the Now Playing sheet.
 		dismissGesture =
@@ -1034,44 +1072,39 @@
 				}
 				const src = getComputedStyle(source);
 				const tgt = getComputedStyle(target);
-				const s =
-					parseFloat(src.fontSize) /
-					parseFloat(tgt.fontSize);
+				const s = parseFloat(src.fontSize) / parseFloat(tgt.fontSize);
 				const dx = a.left - t.left;
 				const dy = a.top + a.height / 2 - (t.top + (t.height * s) / 2);
 				lead ??= { dx, dy, s, box: t };
-				// Fully visible from the first frame (it sits exactly over the mini text the
-				// pill just covered) and recoloured from the mini's colour to its own.
-				const fromColor = src.color;
-				const toColor = tgt.color;
 				// Typography (weight, letter spacing): closing uses the mini's from the
 				// very first frame, so the line doesn't change weight or width when the
-				// real mini text takes over; opening switches to its own once, halfway.
-				const spacing = (cs: CSSStyleDeclaration) =>
-					cs.letterSpacing === "normal"
-						? 0
-						: parseFloat(cs.letterSpacing) || 0;
-				const fromType = {
-					fontWeight: src.fontWeight,
-					letterSpacing: `${spacing(src) / s}px`,
-				};
-				const toType = {
-					fontWeight: tgt.fontWeight,
-					letterSpacing: `${spacing(tgt)}px`,
-				};
-				if (
-					fromType.fontWeight !== toType.fontWeight ||
-					fromType.letterSpacing !== toType.letterSpacing
-				) {
-					const end = dir === "out" ? fromType : toType;
-					play(target, [
-						{ offset: 0, ...fromType, easing: "step-end" },
-						{ offset: 0.5, ...end },
-						{ offset: 1, ...end },
-					]);
+				// real mini text takes over; opening keeps its own to avoid mid-flight reflow.
+				if (dir === "out") {
+					const spacing = (cs: CSSStyleDeclaration) =>
+						cs.letterSpacing === "normal"
+							? 0
+							: parseFloat(cs.letterSpacing) || 0;
+					const fromType = {
+						fontWeight: src.fontWeight,
+						letterSpacing: `${spacing(src) / s}px`,
+					};
+					const toType = {
+						fontWeight: tgt.fontWeight,
+						letterSpacing: `${spacing(tgt)}px`,
+					};
+					if (
+						fromType.fontWeight !== toType.fontWeight ||
+						fromType.letterSpacing !== toType.letterSpacing
+					) {
+						play(target, [
+							{ offset: 0, ...fromType, easing: "step-end" },
+							{ offset: 0.5, ...fromType },
+							{ offset: 1, ...fromType },
+						]);
+					}
 				}
-				// Transform in its own animation (compositor); colour separately and
-				// only when the two differ (light theme).
+				// Transform in its own animation (compositor). Let CSS handle text
+				// colour so tint shades apply immediately without snapping at finish.
 				play(target, [
 					{
 						offset: 0,
@@ -1084,12 +1117,6 @@
 						transform: "translate3d(0, 0, 0) scale(1)",
 					},
 				]);
-				if (fromColor !== toColor)
-					play(target, [
-						{ offset: 0, color: fromColor },
-						{ offset: 0.5, color: toColor },
-						{ offset: 1, color: toColor },
-					]);
 			}
 
 			// Keep the sheet's top corners rounded throughout the grow. The final
@@ -1142,7 +1169,8 @@
 				// Scale about the icon's centre, wherever it sits in the button.
 				const t = target.getBoundingClientRect();
 				const origin = `${b.left + b.width / 2 - t.left}px ${b.top + b.height / 2 - t.top}px`;
-				// Transform only, so this stays a compositor animation.
+				// Transform only, so this stays a compositor animation and icons
+				// keep their live CSS tint colour instead of snapping at finish.
 				play(target, [
 					{
 						offset: 0,
@@ -1155,17 +1183,6 @@
 						transform: "translate3d(0, 0, 0) scale(1)",
 					},
 				]);
-				// Colour (a repaint) separately, on the icon, and only when it differs
-				// (light theme); in dark mode both are white and nothing runs.
-				const fromColor = getComputedStyle(source).color;
-				const toColor = getComputedStyle(target).color;
-				const icon = target.querySelector("svg");
-				if (icon && fromColor !== toColor)
-					play(icon, [
-						{ offset: 0, color: fromColor },
-						{ offset: 0.5, color: toColor },
-						{ offset: 1, color: toColor },
-					]);
 			}
 
 			const backdrop = node.querySelector(".backdrop");
@@ -1214,6 +1231,10 @@
 	class:closing={!ui.nowPlaying}
 	class:panel-open={mobileOpen}
 	style:--np-h="{npHeight}px"
+	style:--np-top={currentDisplay?.tint?.top}
+	style:--np-bottom={currentDisplay?.tint?.bottom}
+	style:--np-accent={currentDisplay?.tint?.accent ??
+		currentDisplay?.tint?.top}
 	bind:clientHeight={npHeight}
 	style:transform={dragY ? `translateY(${dragY}px)` : undefined}
 	style:transition={dragY || !ui.nowPlaying ? "none" : undefined}
@@ -1391,7 +1412,14 @@
 						</div>
 						<div class="specs-row">
 							<dt>Audio Engine</dt>
-							<dd>{player.webAudio ? "Web Audio DSP" : "Native Audio"}{player.webAudio && player.sampleRate ? ` · ${(player.sampleRate / 1000).toFixed(1)} kHz` : ""}</dd>
+							<dd>
+								{player.webAudio
+									? "Web Audio DSP"
+									: "Native Audio"}{player.webAudio &&
+								player.sampleRate
+									? ` · ${(player.sampleRate / 1000).toFixed(1)} kHz`
+									: ""}
+							</dd>
 						</div>
 						<div class="specs-row">
 							<dt>Equalizer</dt>
@@ -1441,7 +1469,10 @@
 				>
 					{#if panelReady}
 						<div class="panel-fill" in:fadeOnly={{ duration: 220 }}>
-							{#if panel === "lyrics"}<Lyrics onavailability={(has) => (lyricsHasContent = has)} />{:else}<Queue
+							{#if panel === "lyrics"}<Lyrics
+									onavailability={(has) =>
+										(lyricsHasContent = has)}
+								/>{:else}<Queue
 									oncontrols={(visible) =>
 										(controlsVisible = visible)}
 								/>{/if}
@@ -1460,40 +1491,145 @@
 				<div class="art-row" class:mini={mobileOpen}>
 					<div class="art-wrap" data-flip="art">
 						{#if (videoMode || mvPreparing) && mvSrc && song}
-							<video bind:this={mvVideoEl} class="mv-video" class:prep={mvPreparing && !videoMode} playsinline preload="metadata"
-							onclick={toggleMvPlay}
-							onplay={() => { mvPlaying = true; mvBuffering = false; if (videoMode) player.pause(); }}
-							onplaying={() => (mvBuffering = false)}
-							onpause={() => (mvPlaying = false)}
-							onwaiting={() => (mvBuffering = true)}
-							ontimeupdate={() => (mvCur = mvVideoEl?.currentTime ?? 0)}
-							onloadedmetadata={() => (mvDur = mvVideoEl?.duration ?? 0)}
-							ondurationchange={() => (mvDur = mvVideoEl?.duration ?? 0)}
-							onvolumechange={() => { if (!mvPrePlay && mvVideoEl) { mvVolume = mvVideoEl.volume; mvMuted = mvVideoEl.muted; } }}
-							onloadeddata={onMvCanPlay}
-							onended={onMvEnded}
-							oncanplay={onMvCanPlay}></video>
-						{#if videoMode}
-							{#if !mvPlaying}
-								<button class="mv-center" aria-label="Play" onclick={toggleMvPlay}>
-									<svg viewBox="0 0 24 24" width="40" height="40" fill="#fff"><path d="M8 5v14l11-7z"/></svg>
+							<video
+								bind:this={mvVideoEl}
+								class="mv-video"
+								class:prep={mvPreparing && !videoMode}
+								playsinline
+								preload="metadata"
+								onclick={toggleMvPlay}
+								onplay={() => {
+									mvPlaying = true;
+									mvBuffering = false;
+									if (videoMode) player.pause();
+								}}
+								onplaying={() => (mvBuffering = false)}
+								onpause={() => (mvPlaying = false)}
+								onwaiting={() => (mvBuffering = true)}
+								ontimeupdate={() =>
+									(mvCur = mvVideoEl?.currentTime ?? 0)}
+								onloadedmetadata={() =>
+									(mvDur = mvVideoEl?.duration ?? 0)}
+								ondurationchange={() =>
+									(mvDur = mvVideoEl?.duration ?? 0)}
+								onvolumechange={() => {
+									if (!mvPrePlay && mvVideoEl) {
+										mvVolume = mvVideoEl.volume;
+										mvMuted = mvVideoEl.muted;
+									}
+								}}
+								onloadeddata={onMvCanPlay}
+								onended={onMvEnded}
+								oncanplay={onMvCanPlay}
+							></video>
+							{#if videoMode}
+								{#if !mvPlaying}
+									<button
+										class="mv-center"
+										aria-label="Play"
+										onclick={toggleMvPlay}
+									>
+										<svg
+											viewBox="0 0 24 24"
+											width="40"
+											height="40"
+											fill="#fff"
+										>
+											<path d="M8 5v14l11-7z" />
+										</svg>
+									</button>
+								{/if}
+								<button
+									class="mv-fs"
+									aria-label="Fullscreen"
+									onclick={openFullscreen}
+								>
+									<svg
+										viewBox="0 0 24 24"
+										width="16"
+										height="16"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+									>
+										<path
+											d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"
+										/>
+									</svg>
 								</button>
+								<VideoPlayer
+									bind:open={mvFull}
+									title={song.title}
+									artist={song.artist ?? ""}
+									poster={song.coverArt ?? ""}
+									src={mvSrc}
+									startAt={mvStart}
+									quality={mvQuality}
+									qualities={[360, 720, 1080]}
+									onquality={(q) => (mvQuality = q)}
+									onclose={closeFullscreen}
+								/>
 							{/if}
-							<button class="mv-fs" aria-label="Fullscreen" onclick={openFullscreen}>
-								<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
-							</button>
-							<VideoPlayer bind:open={mvFull} title={song.title} artist={song.artist ?? ""} poster={song.coverArt ?? ""} src={mvSrc} startAt={mvStart} quality={mvQuality} qualities={[360, 720, 1080]} onquality={(q) => (mvQuality = q)} onclose={closeFullscreen} />
-						{/if}
 						{/if}
 						{#if mvAvailable && !mobileOpen}
-							<div class="art-chrome" class:paused={!videoMode && !player.playing}>
+							<div
+								class="art-chrome"
+								class:paused={!videoMode && !player.playing}
+							>
 								<div class="mv-toggle">
-									<span class="mv-thumb" class:right={videoMode}></span>
-									<button class:on={!videoMode} aria-label="Song" onclick={backToSong}>
-										<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l10-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="16" r="3"/></svg>
+									<span
+										class="mv-thumb"
+										class:right={videoMode}
+									></span>
+									<button
+										class:on={!videoMode}
+										aria-label="Song"
+										onclick={backToSong}
+									>
+										<svg
+											viewBox="0 0 24 24"
+											width="16"
+											height="16"
+											fill="none"
+											stroke="currentColor"
+											stroke-width="2"
+											stroke-linecap="round"
+											stroke-linejoin="round"
+										>
+											<path d="M9 18V5l10-2v13" /><circle
+												cx="6"
+												cy="18"
+												r="3"
+											/><circle cx="16" cy="16" r="3" />
+										</svg>
 									</button>
-									<button class:on={videoMode} class:busy={mvPreparing} aria-busy={mvPreparing} aria-label="Video" onclick={startMv}>
-										<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/></svg>
+									<button
+										class:on={videoMode}
+										class:busy={mvPreparing}
+										aria-busy={mvPreparing}
+										aria-label="Video"
+										onclick={startMv}
+									>
+										<svg
+											viewBox="0 0 24 24"
+											width="16"
+											height="16"
+											fill="none"
+											stroke="currentColor"
+											stroke-width="2"
+											stroke-linecap="round"
+											stroke-linejoin="round"
+										>
+											<rect
+												x="3"
+												y="6"
+												width="13"
+												height="12"
+												rx="2"
+											/><path d="M16 10l5-3v10l-5-3z" />
+										</svg>
 									</button>
 								</div>
 							</div>
@@ -1786,7 +1922,9 @@
 						</button>
 						<button
 							class="pp has-ring"
-							aria-label={(videoMode ? mvPlaying : player.active) ? "Pause" : "Play"}
+							aria-label={(videoMode ? mvPlaying : player.active)
+								? "Pause"
+								: "Play"}
 							onclick={onPlayPause}
 						>
 							{#key videoMode ? mvPlaying : player.active}
@@ -1794,14 +1932,10 @@
 									class="icon-swap"
 									in:pop={{ from: 0.6, duration: 220 }}
 								>
-									<Icon
-										name={playIcon}
-										size={46}
-									/>
+									<Icon name={playIcon} size={46} />
 								</span>
 							{/key}
-							{#if busyNow}<span class="loading-ring"
-								></span>{/if}
+							{#if busyNow}<span class="loading-ring"></span>{/if}
 						</button>
 						<button
 							class="skip"
@@ -1926,7 +2060,7 @@
 		background: #3a3a3c;
 		overflow: hidden;
 		contain: layout style paint;
-		will-change: clip-path, transform;
+		will-change: transform;
 		display: flex;
 		flex-direction: column;
 		transition: transform 0.25s ease;
@@ -2968,7 +3102,6 @@
 		}
 	}
 
-
 	/* Overlay chrome pinned to the cover: shares .art's paused zoom so the
 	   toggle stays glued to the artwork's corner while it scales. */
 	.art-chrome {
@@ -3003,7 +3136,9 @@
 		z-index: 0;
 		transition: transform 0.22s cubic-bezier(0.34, 1.3, 0.5, 1);
 	}
-	.mv-thumb.right { transform: translateX(34px); }
+	.mv-thumb.right {
+		transform: translateX(34px);
+	}
 	.mv-toggle button {
 		position: relative;
 		z-index: 1;
@@ -3018,8 +3153,12 @@
 		place-items: center;
 		cursor: pointer;
 	}
-	.mv-toggle button.on { color: #000; }
-	.mv-toggle button.busy svg { visibility: hidden; }
+	.mv-toggle button.on {
+		color: #000;
+	}
+	.mv-toggle button.busy svg {
+		visibility: hidden;
+	}
 	.mv-toggle button.busy::after {
 		content: "";
 		position: absolute;
@@ -3054,31 +3193,64 @@
 
 	@media (prefers-color-scheme: light) {
 		.np:not(.video-on) {
-			color: #1d1d1f;
-			background: #ffffff;
-			--text: #1d1d1f;
-			--text-2: rgb(60 60 67 / 0.62);
-			--slider-fill: rgb(60 60 67 / 0.72);
-			--slider-track: rgb(60 60 67 / 0.16);
+			--np-ink: color-mix(
+				in oklab,
+				var(--np-bottom, #1d1d1f) 76%,
+				#0c0c0e
+			);
+			--np-ink-2: color-mix(in oklab, var(--np-ink) 64%, transparent);
+			--np-ink-3: color-mix(in oklab, var(--np-ink) 46%, transparent);
+			--np-ink-accent: color-mix(
+				in oklab,
+				var(--np-accent, #1d1d1f) 58%,
+				#121214
+			);
+			--np-fill: color-mix(
+				in oklab,
+				var(--np-accent, #767680) 13%,
+				transparent
+			);
+			--np-fill-strong: color-mix(
+				in oklab,
+				var(--np-accent, #767680) 24%,
+				transparent
+			);
+			--np-hover: color-mix(in oklab, var(--np-ink) 7%, transparent);
+			--np-border: color-mix(in oklab, var(--np-ink) 11%, transparent);
+			color: var(--np-ink);
+			background: color-mix(in oklab, var(--np-top, #ffffff) 6%, #ffffff);
+			--text: var(--np-ink);
+			--text-2: var(--np-ink-2);
+			--slider-fill: color-mix(in oklab, var(--np-ink) 74%, transparent);
+			--slider-track: color-mix(in oklab, var(--np-ink) 16%, transparent);
 		}
 		.np:not(.video-on) .backdrop {
-			background: #ffffff;
+			background: color-mix(in oklab, var(--np-top, #ffffff) 6%, #ffffff);
+		}
+		.np:not(.video-on).closing,
+		.np:not(.video-on).closing .backdrop {
+			background: var(--chrome-strong, rgb(248 248 248 / 0.97));
 		}
 		.np:not(.video-on) .backdrop-canvas {
 			opacity: 0.45;
 		}
 		.np:not(.video-on) .tint {
-			background:
-				radial-gradient(
+			background: radial-gradient(
 					120% 70% at 50% 42%,
-					color-mix(in srgb, var(--top) 18%, transparent),
+					color-mix(in srgb, var(--top) 20%, transparent),
 					transparent 72%
 				),
 				linear-gradient(
 					180deg,
-					#ffffff 0%,
-					rgb(255 255 255 / 0.82) 38%,
-					rgb(255 255 255 / 0.88) 100%
+					color-mix(in oklab, var(--top) 8%, #ffffff) 0%,
+					color-mix(in oklab, var(--top) 6%, rgb(255 255 255 / 0.82))
+						38%,
+					color-mix(
+							in oklab,
+							var(--bottom) 10%,
+							rgb(255 255 255 / 0.88)
+						)
+						100%
 				);
 		}
 		.np:not(.video-on) .mesh-aura {
@@ -3088,86 +3260,90 @@
 			background: none;
 		}
 		.np:not(.video-on) .dismiss {
-			color: rgb(60 60 67 / 0.45);
+			color: var(--np-ink-3);
 		}
 		.np:not(.video-on) .pill {
-			background: rgb(60 60 67 / 0.25);
+			background: color-mix(in oklab, var(--np-ink) 26%, transparent);
 		}
 		.np:not(.video-on) .show-controls {
-			color: #1d1d1f;
-			background: rgb(118 118 128 / 0.16);
+			color: var(--np-ink);
+			background: color-mix(
+				in oklab,
+				var(--np-accent, #767680) 16%,
+				transparent
+			);
 		}
 		.np:not(.video-on) .sing-corner {
-			color: #1d1d1f;
-			background: rgb(118 118 128 / 0.14);
+			color: var(--np-ink);
+			background: var(--np-fill);
 		}
 		.np:not(.video-on) .sing-corner.on {
 			color: #fff;
-			background: #1d1d1f;
+			background: var(--np-ink-accent);
 		}
 		.np:not(.video-on) :global(.artist),
 		.np:not(.video-on) :global(.c-artist) {
-			color: rgb(60 60 67 / 0.62);
+			color: var(--np-ink-2);
 		}
 		.np:not(.video-on) .round {
-			color: #1d1d1f;
-			background: rgb(118 118 128 / 0.12);
+			color: var(--np-ink);
+			background: var(--np-fill);
 		}
 		.np:not(.video-on) .round.on {
-			background: rgb(118 118 128 / 0.24);
+			background: var(--np-fill-strong);
 		}
 		.np:not(.video-on) .karaoke-spin {
-			border-color: rgb(60 60 67 / 0.25);
-			border-top-color: #1d1d1f;
+			border-color: color-mix(in oklab, var(--np-ink) 25%, transparent);
+			border-top-color: var(--np-ink);
 		}
 		.np:not(.video-on) .times {
-			color: rgb(60 60 67 / 0.5);
+			color: color-mix(in oklab, var(--np-ink) 52%, transparent);
 		}
 		.np:not(.video-on) .quality-badge,
 		.np:not(.video-on) .sing-label,
 		.np:not(.video-on) .fade-notice {
-			color: rgb(29 29 31 / 0.82);
+			color: color-mix(in oklab, var(--np-ink) 82%, transparent);
 		}
 		.np:not(.video-on) .fade-notice-text {
 			background: linear-gradient(
 				90deg,
-				rgb(29 29 31 / 0.45) 0%,
-				rgb(29 29 31 / 0.45) 38%,
-				rgb(29 29 31 / 0.95) 50%,
-				rgb(29 29 31 / 0.45) 62%,
-				rgb(29 29 31 / 0.45) 100%
+				color-mix(in oklab, var(--np-ink) 45%, transparent) 0%,
+				color-mix(in oklab, var(--np-ink) 45%, transparent) 38%,
+				color-mix(in oklab, var(--np-ink) 95%, transparent) 50%,
+				color-mix(in oklab, var(--np-ink) 45%, transparent) 62%,
+				color-mix(in oklab, var(--np-ink) 45%, transparent) 100%
 			);
 			background-size: 300% 100%;
 			-webkit-background-clip: text;
 			background-clip: text;
 		}
 		.np:not(.video-on) .sing-float {
-			color: #1d1d1f;
-			background: rgb(118 118 128 / 0.12);
+			color: var(--np-ink);
+			background: var(--np-fill);
 		}
 		.np:not(.video-on) .sing-float.on {
 			color: #fff;
-			background: #1d1d1f;
+			background: var(--np-ink-accent);
 		}
 		.np:not(.video-on) .transport button {
-			color: #1d1d1f;
+			color: var(--np-ink);
 		}
 		.np:not(.video-on) .transport button:active {
-			background: rgb(0 0 0 / 0.08);
+			background: var(--np-hover);
 		}
 		.np:not(.video-on) .volume {
-			color: rgb(60 60 67 / 0.58);
+			color: var(--np-ink-2);
 		}
 		.np:not(.video-on) .foot,
 		.np:not(.video-on) .output {
-			color: rgb(60 60 67 / 0.62);
+			color: var(--np-ink-2);
 		}
 		.np:not(.video-on) .foot.on {
 			color: #fff;
-			background: #1d1d1f;
+			background: var(--np-ink-accent);
 		}
 		.np:not(.video-on) .output.connected {
-			color: #1d1d1f;
+			color: var(--np-ink);
 		}
 		.np:not(.video-on) .output.stalled,
 		.np:not(.video-on) .active-timer-text,
@@ -3175,39 +3351,47 @@
 			color: #b25000;
 		}
 		.np:not(.video-on) .specs-sheet {
-			background: rgb(255 255 255 / 0.92);
-			border-color: rgb(0 0 0 / 0.1);
-			color: #1d1d1f;
+			background: color-mix(
+				in oklab,
+				var(--np-top, #ffffff) 6%,
+				rgb(255 255 255 / 0.92)
+			);
+			border-color: var(--np-border);
+			color: var(--np-ink);
 		}
 		.np:not(.video-on) .specs-badge {
-			background: rgb(118 118 128 / 0.12);
-			border-color: rgb(0 0 0 / 0.08);
-			color: #1d1d1f;
+			background: var(--np-fill);
+			border-color: var(--np-border);
+			color: var(--np-ink);
 		}
 		.np:not(.video-on) .specs-close {
-			background: rgb(118 118 128 / 0.14);
-			color: rgb(60 60 67 / 0.8);
+			background: var(--np-fill);
+			color: color-mix(in oklab, var(--np-ink) 80%, transparent);
 		}
 		.np:not(.video-on) .specs-section-title,
 		.np:not(.video-on) .quality-option small,
 		.np:not(.video-on) .specs-list dt,
 		.np:not(.video-on) .nothing {
-			color: rgb(60 60 67 / 0.6);
+			color: var(--np-ink-2);
 		}
 		.np:not(.video-on) .specs-group {
-			background: rgb(118 118 128 / 0.08);
-			border-color: rgb(0 0 0 / 0.08);
+			background: color-mix(
+				in oklab,
+				var(--np-accent, #767680) 8%,
+				transparent
+			);
+			border-color: var(--np-border);
 		}
 		.np:not(.video-on) .specs-row + .specs-row::before {
-			background: rgb(0 0 0 / 0.08);
+			background: var(--np-border);
 		}
 		.np:not(.video-on) .quality-option,
 		.np:not(.video-on) .quality-label,
 		.np:not(.video-on) .specs-list dd {
-			color: #1d1d1f;
+			color: var(--np-ink);
 		}
 		.np:not(.video-on) .quality-option:hover:not(:disabled) {
-			background: rgb(0 0 0 / 0.04);
+			background: var(--np-hover);
 		}
 		.np:not(.video-on) .specs-list dd.highlight {
 			color: #15803d;

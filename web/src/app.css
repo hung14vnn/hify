@@ -365,6 +365,7 @@ img {
     color: var(--accent);
     background: var(--fill);
   }
+
   /* Match the pill height so the round button sits on the same line. */
   .actions .btn.icon-only {
     width: 44px;
@@ -393,18 +394,27 @@ img {
 }
 
 .skeleton {
+  position: relative;
+  overflow: hidden;
   border-radius: 8px;
+  background: var(--fill);
+}
+
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
   background: linear-gradient(90deg,
-      var(--fill) 0%,
+      transparent 0%,
       var(--hover) 50%,
-      var(--fill) 100%);
-  background-size: 200% 100%;
+      transparent 100%);
+  transform: translateX(-100%);
   animation: shimmer 1.4s linear infinite;
 }
 
 @keyframes shimmer {
   to {
-    background-position: -200% 0;
+    transform: translateX(100%);
   }
 }
 

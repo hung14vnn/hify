@@ -629,52 +629,66 @@
 	}
 	@media (prefers-color-scheme: light) {
 		:global(.np:not(.video-on)) .queue {
-			color: #1d1d1f;
+			color: var(--np-ink, #1d1d1f);
 		}
 		:global(.np:not(.video-on)) .queue-content {
-			scrollbar-color: rgba(0, 0, 0, 0.25) transparent;
+			scrollbar-color: color-mix(
+					in oklab,
+					var(--np-ink, #1d1d1f) 25%,
+					transparent
+				)
+				transparent;
 		}
 		:global(.np:not(.video-on)) .now-playing-card {
-			background: rgb(118 118 128 / 0.12);
-			border-color: rgb(0 0 0 / 0.08);
-			box-shadow: 0 4px 14px rgb(0 0 0 / 0.08);
+			background: var(--np-fill, rgb(118 118 128 / 0.12));
+			border-color: var(--np-border, rgb(0 0 0 / 0.08));
+			box-shadow: 0 4px 14px
+				color-mix(in oklab, var(--np-ink, #000) 10%, transparent);
 		}
 		:global(.np:not(.video-on)) .now-playing-bars .bar {
-			background: #1d1d1f;
+			background: var(--np-ink-accent, #1d1d1f);
 		}
 		:global(.np:not(.video-on)) h3,
 		:global(.np:not(.video-on)) .title {
-			color: #1d1d1f;
+			color: var(--np-ink, #1d1d1f);
 		}
 		:global(.np:not(.video-on)) .queue-count,
 		:global(.np:not(.video-on)) .artist,
 		:global(.np:not(.video-on)) .empty,
 		:global(.np:not(.video-on)) .remove,
 		:global(.np:not(.video-on)) .drag-handle {
-			color: rgb(60 60 67 / 0.62);
+			color: var(--np-ink-2, rgb(60 60 67 / 0.62));
 		}
 		:global(.np:not(.video-on)) .toggles button {
-			color: rgb(29 29 31 / 0.8);
-			background: rgb(118 118 128 / 0.14);
+			color: color-mix(in oklab, var(--np-ink, #1d1d1f) 82%, transparent);
+			background: var(--np-fill, rgb(118 118 128 / 0.14));
 		}
 		:global(.np:not(.video-on)) .toggles button.on {
 			color: #fff;
-			background: #1d1d1f;
+			background: var(--np-ink-accent, #1d1d1f);
 		}
 		:global(.np:not(.video-on)) .clear {
-			color: #1d1d1f;
-			background: rgb(118 118 128 / 0.12);
-			border-color: rgb(0 0 0 / 0.08);
+			color: var(--np-ink, #1d1d1f);
+			background: var(--np-fill, rgb(118 118 128 / 0.12));
+			border-color: var(--np-border, rgb(0 0 0 / 0.08));
 		}
 		:global(.np:not(.video-on)) li.over {
-			border-top-color: rgb(29 29 31 / 0.5);
+			border-top-color: color-mix(
+				in oklab,
+				var(--np-ink, #1d1d1f) 50%,
+				transparent
+			);
 		}
 		:global(.np:not(.video-on)) li:hover {
-			background: rgb(0 0 0 / 0.045);
+			background: var(--np-hover, rgb(0 0 0 / 0.045));
 		}
 		:global(.np:not(.video-on)) .spin {
-			border-color: rgb(60 60 67 / 0.25);
-			border-top-color: #1d1d1f;
+			border-color: color-mix(
+				in oklab,
+				var(--np-ink, #1d1d1f) 25%,
+				transparent
+			);
+			border-top-color: var(--np-ink, #1d1d1f);
 		}
 	}
 </style>

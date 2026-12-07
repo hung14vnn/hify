@@ -225,26 +225,26 @@
 	}
 	@media (prefers-color-scheme: light) {
 		:global(.np:not(.video-on)) .status {
-			color: rgb(60 60 67 / 0.62);
+			color: var(--np-ink-2, rgb(60 60 67 / 0.62));
 		}
 		:global(.np:not(.video-on)) .line {
-			color: rgb(29 29 31 / 0.52);
+			color: color-mix(in oklab, var(--np-ink, #1d1d1f) 52%, transparent);
 		}
 		:global(.np:not(.video-on)) .synced {
-			color: rgb(29 29 31 / 0.42);
+			color: color-mix(in oklab, var(--np-ink, #1d1d1f) 42%, transparent);
 		}
 		:global(.np:not(.video-on)) .synced.past {
-			color: rgb(29 29 31 / 0.52);
+			color: color-mix(in oklab, var(--np-ink, #1d1d1f) 52%, transparent);
 		}
 		:global(.np:not(.video-on)) .synced.active {
-			color: #1d1d1f;
+			color: var(--np-ink, #1d1d1f);
 			text-shadow: none;
 		}
 		:global(.np:not(.video-on)) .synced:hover {
-			background: rgb(0 0 0 / 0.05);
+			background: var(--np-hover, rgb(0 0 0 / 0.05));
 		}
 		:global(.np:not(.video-on)) .plain {
-			color: rgb(29 29 31 / 0.86);
+			color: color-mix(in oklab, var(--np-ink, #1d1d1f) 86%, transparent);
 		}
 	}
 </style>
