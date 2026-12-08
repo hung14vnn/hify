@@ -145,7 +145,9 @@
 		gap: 6px;
 	}
 
-	@media (hover: hover) and (min-width: 700px) {
+	/* Any pointer device gets the arrows: a narrow desktop window has no
+	   touch swipe and the row hides its scrollbar. Touch keeps swiping. */
+	@media (hover: hover) {
 		.nav {
 			display: flex;
 		}

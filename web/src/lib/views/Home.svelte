@@ -623,6 +623,21 @@
 	}
 	.mobile-picks {
 		display: none;
+		overflow: hidden;
+	}
+	/*
+	 * Sideways paging is for touch (swipe). A narrow desktop window has no swipe
+	 * and the scroller hides its scrollbar, so pointer devices keep the vertical
+	 * list instead of a row they cannot move.
+	 */
+	@media (hover: none) {
+		.desktop-picks {
+			display: none;
+		}
+
+		.mobile-picks {
+			display: block;
+		}
 	}
 	/* two columns of rows on wide screens, like Apple Music's song shelves */
 	@media (min-width: 1100px) {
@@ -633,37 +648,26 @@
 		}
 	}
 
-	@media (max-width: 699px) {
-		.desktop-picks {
-			display: none;
-		}
+	.mobile-picks-scroller {
+		display: flex;
+		gap: 12px;
+		overflow-x: auto;
+		scroll-snap-type: x mandatory;
+		scrollbar-width: none;
+		overscroll-behavior-x: contain;
+	}
 
-		.mobile-picks {
-			display: block;
-			overflow: hidden;
-		}
+	.mobile-picks-scroller::-webkit-scrollbar {
+		display: none;
+	}
 
-		.mobile-picks-scroller {
-			display: flex;
-			gap: 12px;
-			overflow-x: auto;
-			scroll-snap-type: x mandatory;
-			scrollbar-width: none;
-			overscroll-behavior-x: contain;
-		}
+	.mobile-picks-page {
+		/* Leave a small preview of the next four-song column visible. */
+		flex: 0 0 calc(100% - 28px);
+		scroll-snap-align: start;
+	}
 
-		.mobile-picks-scroller::-webkit-scrollbar {
-			display: none;
-		}
-
-		.mobile-picks-page {
-			/* Leave a small preview of the next four-song column visible. */
-			flex: 0 0 calc(100% - 28px);
-			scroll-snap-align: start;
-		}
-
-		.mobile-picks-page.last {
-			flex-basis: 100%;
-		}
+	.mobile-picks-page.last {
+		flex-basis: 100%;
 	}
 </style>
