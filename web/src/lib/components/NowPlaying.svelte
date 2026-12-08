@@ -3256,7 +3256,11 @@
 				),
 				linear-gradient(
 					180deg,
-					color-mix(in oklab, var(--top) 8%, #ffffff) 0%,
+					color-mix(in oklab, var(--top) 4%, #ffffff) 0,
+					color-mix(in oklab, var(--top) 4%, #ffffff)
+						calc(env(safe-area-inset-top, 0px) + 12px),
+					color-mix(in oklab, var(--top) 6%, #ffffff)
+						calc(env(safe-area-inset-top, 0px) + 104px),
 					color-mix(in oklab, var(--top) 6%, rgb(255 255 255 / 0.82))
 						38%,
 					color-mix(
@@ -3409,11 +3413,6 @@
 		}
 		.np:not(.video-on) .specs-list dd.highlight {
 			color: #15803d;
-		}
-	}
-	@media (max-width: 899px) and (prefers-color-scheme: light) {
-		.np:not(.video-on) {
-			border-radius: 0;
 		}
 	}
 </style>
