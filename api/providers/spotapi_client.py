@@ -1,21 +1,46 @@
 """Async adapter around SpotAPI's unauthenticated public catalog API.
 
-SpotAPI is synchronous and returns Spotify's Pathfinder/GraphQL response shape.
-The rest of the application already speaks in terms of Spotify Web API-shaped
-objects, so this module keeps that boundary in one place and moves the blocking
-library calls off the event loop.
+SpotAPI 2.x is async and returns snake_case dataclasses; the rest of the
+application speaks Spotify Web API-shaped dicts. This module keeps that
+boundary in one place: it shares one ``Catalogue`` (and its query client) and
+converts every model back to the Pathfinder-flavoured dicts the mappers expect.
 """
 
 from __future__ import annotations
 
 import asyncio
-import threading
+import dataclasses
 from collections.abc import Mapping
-from typing import Any, Callable
+from contextlib import aclosing
+from enum import Enum
+from typing import Any
+
+from spotapi import Catalogue
 
 
 def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _camel_key(name: str) -> str:
+    head, *rest = name.split("_")
+    return head + "".join(part[:1].upper() + part[1:] for part in rest)
+
+
+def _plain(value: Any) -> Any:
+    """Convert a SpotAPI model into the camelCase Pathfinder dict shape."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            _camel_key(field.name): _plain(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        }
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
 
 
 def _items(value: Any) -> list[dict[str, Any]]:
@@ -244,84 +269,63 @@ def _search_items(raw: Mapping[str, Any], kind: str) -> list[dict[str, Any]]:
     return _items(search.get(key))
 
 
-def _playlist_tracks(content: Mapping[str, Any]) -> list[dict[str, Any]]:
-    tracks: list[dict[str, Any]] = []
-    for entry in _items(content):
-        track = entry.get("itemV2") or entry.get("track") or entry.get("item")
-        if isinstance(track, Mapping):
-            tracks.append(_track_item(track))
-    return tracks
+def _search_raw(
+    tracks: list[Any] | None = None,
+    artists: list[Any] | None = None,
+    albums: list[Any] | None = None,
+    playlists: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Wrap model lists in the Pathfinder ``searchV2`` envelope the mappers read."""
+    search: dict[str, Any] = {}
+    if tracks is not None:
+        search["tracksV2"] = {"items": tracks}
+    if artists is not None:
+        search["artists"] = {"items": artists}
+    if albums is not None:
+        search["albumsV2"] = {"items": albums}
+    if playlists is not None:
+        search["playlists"] = {"items": playlists}
+    return {"data": {"searchV2": search}}
 
 
-# SpotAPI keeps its warm state (client token, access token, GraphQL hashes) on
-# the BaseClient inside each Song/Artist instance. A fresh instance pays a
-# 5-10s bootstrap on its first request, so the process shares one of each. The
-# underlying client mutates that state on refresh and is not thread-safe, so
-# every call on a shared instance is serialised behind its own lock.
-_shared_song: Any = None
-_shared_artist: Any = None
-_shared_album_base: Any = None
-_song_lock = threading.Lock()
-_artist_lock = threading.Lock()
-_album_lock = threading.Lock()
-_init_lock = threading.Lock()
-
-
-def _album_base() -> Any:
-    """Warm BaseClient shared by every PublicAlbum lookup (guard: _album_lock)."""
-    global _shared_album_base
-    with _init_lock:
-        if _shared_album_base is None:
-            from spotapi import PublicAlbum
-
-            _shared_album_base = PublicAlbum("0").base
-        return _shared_album_base
-
-
-def _shared(kind: str) -> tuple[Any, threading.Lock]:
-    global _shared_song, _shared_artist
-    with _init_lock:
-        if kind == "song":
-            if _shared_song is None:
-                from spotapi import Song
-
-                _shared_song = Song()
-            return _shared_song, _song_lock
-        if _shared_artist is None:
-            from spotapi import Artist
-
-            _shared_artist = Artist()
-        return _shared_artist, _artist_lock
+async def _collect(pages: Any, wanted: int) -> list[Any]:
+    """Pull model pages until ``wanted`` items are buffered (or the stream ends)."""
+    collected: list[Any] = []
+    async with aclosing(pages) as stream:
+        async for block in stream:
+            collected.extend(block)
+            if len(collected) >= wanted:
+                break
+    return collected
 
 
 class SpotApiClient:
-    """Expose the subset of the existing Spotify catalog client used by routes."""
+    """Expose the subset of the Spotify catalog used by the routes.
 
-    async def _run(
-        self,
-        function: Callable[..., Any],
-        *args: Any,
-        lock: threading.Lock | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        if lock is None:
-            return await asyncio.to_thread(function, *args, **kwargs)
+    One ``Catalogue`` is kept open for the process so its query client and
+    GraphQL hashes stay warm, matching the old shared-instance behaviour.
+    """
 
-        def locked() -> Any:
-            with lock:
-                return function(*args, **kwargs)
+    def __init__(self) -> None:
+        self._catalogue: Catalogue | None = None
+        self._open_lock: asyncio.Lock | None = None
 
-        return await asyncio.to_thread(locked)
+    async def _cat(self) -> Catalogue:
+        if self._catalogue is not None:
+            return self._catalogue
+        if self._open_lock is None:
+            self._open_lock = asyncio.Lock()
+        async with self._open_lock:
+            if self._catalogue is None:
+                catalogue = Catalogue()
+                await catalogue.__aenter__()
+                self._catalogue = catalogue
+        return self._catalogue
 
-    async def _search_raw(self, query: str, limit: int, offset: int) -> dict[str, Any]:
-        song, lock = _shared("song")
-        return await self._run(
-            song.query_songs,
-            query,
-            limit=max(10, min(limit, 100)),
-            offset=offset,
-            lock=lock,
-        )
+    async def close(self) -> None:
+        catalogue, self._catalogue = self._catalogue, None
+        if catalogue is not None:
+            await catalogue.close()
 
     @staticmethod
     def _artists_from_raw(raw: dict[str, Any]) -> list[dict[str, Any]]:
@@ -346,19 +350,24 @@ class SpotApiClient:
     async def search_all(
         self, query: str, limit: int = 20
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        """Artists, albums, tracks and playlists for one query in a single upstream request.
-
-        Spotify's searchDesktop GraphQL endpoint returns tracks, artists, albums,
-        and playlists in a single response, avoiding multiple concurrent upstream
-        requests and reducing rate limit pressure.
-        """
-        raw = await self._search_raw(query, limit, 0)
+        """Artists, albums, tracks and playlists for one query in a single upstream request."""
+        cat = await self._cat()
+        results = await cat.search(
+            query,
+            types=("track", "artist", "album", "playlist"),
+            limit=max(1, min(limit, 100)),
+        )
+        raw = _search_raw(
+            tracks=[_plain(item) for item in results.tracks],
+            artists=[_plain(item) for item in results.artists],
+            albums=[_plain(item) for item in results.albums],
+            playlists=[_plain(item) for item in results.playlists],
+        )
         artists = self._artists_from_raw(raw)[:limit]
         tracks = [_track_item(item) for item in _search_items(raw, "tracks")][:limit]
         albums = self._albums_from_raw(raw)[:limit]
-        playlists_raw = _search_items(raw, "playlists")[:limit]
         playlists = []
-        for item in playlists_raw:
+        for item in _search_items(raw, "playlists")[:limit]:
             p = _unwrap_data(item)
             pid = _spotify_id(p, "playlist")
             if pid:
@@ -367,7 +376,7 @@ class SpotApiClient:
                     "name": p.get("name", "Spotify Playlist"),
                     "description": p.get("description", ""),
                     "images": _images(p.get("images") or p.get("coverArt") or p.get("visuals")),
-                    "owner": _mapping(p.get("owner")).get("name", "Spotify"),
+                    "owner": _mapping(_mapping(p.get("ownerV2")).get("data")).get("name", "Spotify"),
                 })
         return artists, albums, tracks, playlists
 
@@ -391,84 +400,61 @@ class SpotApiClient:
     async def search_tracks(
         self, query: str, limit: int = 10, offset: int = 0, market: str = "VN"
     ) -> tuple[list[dict[str, Any]], bool]:
-        raw = await self._search_raw(query, limit, offset)
-        items = [_track_item(item) for item in _search_items(raw, "tracks")]
-        search = _mapping(_mapping(raw.get("data")).get("searchV2"))
-        total = int(_mapping(search.get("tracksV2")).get("totalCount") or len(items))
-        return items[:limit], offset + len(items) < total
+        cat = await self._cat()
+        page = max(10, min(offset + limit + 1, 100))
+        models = await _collect(cat.search_tracks(query, limit=page), offset + limit + 1)
+        items = [_track_item(_plain(item)) for item in models]
+        return items[offset:offset + limit], len(models) > offset + limit
 
     async def search_artists(
         self, query: str, limit: int = 10, offset: int = 0
     ) -> tuple[list[dict[str, Any]], bool]:
-        artist, lock = _shared("artist")
-        raw = await self._run(
-            artist.query_artists,
-            query,
-            limit=max(10, min(limit, 100)),
-            offset=offset,
-            lock=lock,
-        )
+        cat = await self._cat()
+        page = max(10, min(offset + limit + 1, 100))
+        models = await _collect(cat.search_artists(query, limit=page), offset + limit + 1)
+        raw = _search_raw(artists=[_plain(item) for item in models])
         result = self._artists_from_raw(raw)
-        search = _mapping(_mapping(raw.get("data")).get("searchV2"))
-        total = int(_mapping(search.get("artists")).get("totalCount") or len(result))
-        return result[:limit], offset + len(result) < total
+        return result[offset:offset + limit], len(models) > offset + limit
 
     async def search_albums(
         self, query: str, limit: int = 10, offset: int = 0, market: str = "VN"
     ) -> tuple[list[dict[str, Any]], bool]:
-        raw = await self._search_raw(query, limit, offset)
+        cat = await self._cat()
+        page = max(10, min(offset + limit + 1, 100))
+        models = await _collect(cat.search_albums(query, limit=page), offset + limit + 1)
+        raw = _search_raw(albums=[_plain(item) for item in models])
         result = self._albums_from_raw(raw)
-        search = _mapping(_mapping(raw.get("data")).get("searchV2"))
-        albums = _mapping(search.get("albumsV2"))
-        total = int(albums.get("totalCount") or len(result))
-        return result[:limit], offset + len(result) < total
+        return result[offset:offset + limit], len(models) > offset + limit
 
     async def get_track(self, track_id: str) -> dict[str, Any]:
-        song, lock = _shared("song")
-        raw = await self._run(song.get_track_info, track_id, lock=lock)
-        return _track_item(_mapping(_mapping(raw.get("data")).get("trackUnion")))
+        cat = await self._cat()
+        return _track_item(_plain(await cat.get_track(track_id)))
 
     async def get_playlist(self, playlist_id: str) -> dict[str, Any]:
-        from spotapi import PublicPlaylist
-
-        def fetch() -> dict[str, Any]:
-            playlist = PublicPlaylist(playlist_id)
-            first_response = playlist.get_playlist_info(limit=343)
-            first = _mapping(_mapping(first_response.get("data")).get("playlistV2"))
-            if not first:
-                raise ValueError("Spotify playlist is empty or unavailable")
-            content = _mapping(first.get("content"))
-            tracks = _playlist_tracks(content)
-            total = int(content.get("totalCount") or len(tracks))
-            offset = len(tracks)
-            while offset < total:
-                response = playlist.get_playlist_info(limit=343, offset=offset)
-                page = _mapping(_mapping(response.get("data")).get("playlistV2"))
-                page_tracks = _playlist_tracks(_mapping(page.get("content")))
-                if not page_tracks:
-                    break
-                tracks.extend(page_tracks)
-                offset += len(page_tracks)
-            metadata = first
-            return {
-                "id": playlist_id,
-                "name": metadata.get("name") or "Spotify Playlist",
-                "description": metadata.get("description") or "",
-                "images": _images(metadata.get("images") or metadata.get("coverArt")),
-                "tracks": {"total": len(tracks)},
-                "_tracks": tracks,
-            }
-
-        return await self._run(fetch)
+        cat = await self._cat()
+        metadata = _plain(await cat.get_playlist(playlist_id))
+        if not metadata:
+            raise ValueError("Spotify playlist is empty or unavailable")
+        tracks: list[dict[str, Any]] = []
+        async with aclosing(cat.get_playlist_tracks(playlist_id, limit=100)) as pages:
+            async for page in pages:
+                tracks.extend(_track_item(_plain(item)) for item in page)
+        return {
+            "id": playlist_id,
+            "name": metadata.get("name") or "Spotify Playlist",
+            "description": metadata.get("description") or "",
+            "images": _images(metadata.get("images") or metadata.get("coverArt")),
+            "tracks": {"total": len(tracks)},
+            "_tracks": tracks,
+        }
 
     async def get_playlist_tracks(self, playlist_id: str) -> list[dict[str, Any]]:
         playlist = await self.get_playlist(playlist_id)
         return playlist.pop("_tracks", [])
 
     async def get_artist(self, artist_id: str) -> dict[str, Any]:
-        artist_client, lock = _shared("artist")
-        raw = await self._run(artist_client.get_artist, artist_id, lock=lock)
-        item = _mapping(_mapping(raw.get("data")).get("artistUnion"))
+        cat = await self._cat()
+        item = _plain(await cat.get_artist(artist_id))
         artist = {
             "id": _spotify_id(item, "artist"),
             "name": _mapping(item.get("profile")).get("name") or item.get("name", ""),
@@ -489,53 +475,29 @@ class SpotApiClient:
         offset: int = 0,
         market: str = "VN",
     ) -> tuple[list[dict[str, Any]], bool, int | None]:
-        artist_client, lock = _shared("artist")
-        raw = await self._run(
-            artist_client.get_artist_discography,
-            artist_id,
-            section="all",
-            offset=offset,
-            limit=min(limit, 50),
-            lock=lock,
+        cat = await self._cat()
+        page = max(10, min(offset + limit + 1, 50))
+        models = await _collect(
+            cat.get_artist_releases(artist_id, kind="all", limit=page), offset + limit + 1
         )
-        artist_union = _mapping(_mapping(raw.get("data")).get("artistUnion"))
-        artist_name = str(_mapping(artist_union.get("profile")).get("name") or "")
-        discography = _mapping(_mapping(artist_union.get("discography")).get("all"))
+        artist_name = ""
+        if models:
+            artist_name = str(
+                _mapping(_plain(await cat.get_artist(artist_id)).get("profile")).get("name") or ""
+            )
         result: list[dict[str, Any]] = []
-        for entry in _items(discography):
-            releases = _items(entry.get("releases"))
-            album = releases[0] if releases else _mapping(entry.get("album"))
-            if not album and (entry.get("uri") or entry.get("name")):
-                album = entry
-            if album:
-                parsed = _album_item(album)
-                if not parsed.get("artists") and artist_name:
-                    parsed["artists"] = [{"id": artist_id, "name": artist_name}]
-                result.append(parsed)
-        total = int(discography.get("totalCount") or len(result))
-        return result[:limit], offset + len(result) < total, total
+        for release in models[offset:offset + limit]:
+            parsed = _album_item(_plain(release))
+            if not parsed.get("artists") and artist_name:
+                parsed["artists"] = [{"id": artist_id, "name": artist_name}]
+            result.append(parsed)
+        return result, len(models) > offset + limit, None
 
     async def get_album(self, album_id: str, market: str = "VN") -> dict[str, Any]:
-        from spotapi import PublicAlbum
-
-        def fetch() -> dict[str, Any]:
-            album = PublicAlbum(album_id)
-            # Reuse the warm session instead of bootstrapping a new one (5-10s).
-            album.base = _album_base()
-            first = _mapping(album.get_album_info(limit=343))
-            union = _mapping(_mapping(first.get("data")).get("albumUnion"))
-            tracks_data = _mapping(union.get("tracksV2"))
-            tracks = _items(tracks_data)
-            total = int(tracks_data.get("totalCount") or len(tracks))
-            offset = len(tracks)
-            while offset < total:
-                page = _mapping(album.get_album_info(limit=343, offset=offset))
-                page_union = _mapping(_mapping(page.get("data")).get("albumUnion"))
-                page_tracks = _items(_mapping(page_union.get("tracksV2")))
-                if not page_tracks:
-                    break
-                tracks.extend(page_tracks)
-                offset += len(page_tracks)
-            return _album_item(union, tracks)
-
-        return await self._run(fetch, lock=_album_lock)
+        cat = await self._cat()
+        union = _plain(await cat.get_album(album_id))
+        tracks: list[Any] = []
+        async with aclosing(cat.get_album_tracks(album_id, limit=50)) as pages:
+            async for page in pages:
+                tracks.extend(page)
+        return _album_item(union, [_plain(item) for item in tracks])

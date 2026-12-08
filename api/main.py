@@ -82,6 +82,7 @@ async def lifespan(app: FastAPI):
     finally:
         await karaoke.close()
         await auto_mix.close()
+        await spotify.close()
         await flac_http.aclose()
         await http.aclose()
 
