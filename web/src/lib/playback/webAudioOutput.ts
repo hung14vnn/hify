@@ -342,8 +342,23 @@ export class WebAudioOutput {
 			this.kickAudioDevice();
 			return;
 		}
-		if (this.ctx.state !== 'running' && this.ctx.state !== 'closed' && this.wantsSound()) this.resume();
+		// With every element paused there is nothing to render; iOS answers
+		// InvalidStateError ("Failed to start the audio device") and the log fills
+		// with noise. play() resumes the context when the next track begins.
+		if (
+			this.ctx.state !== 'running' &&
+			this.ctx.state !== 'closed' &&
+			this.wantsSound() &&
+			this.anyElementPlaying()
+		)
+			this.resume();
 	};
+
+	/** At least one attached element is actually playing. */
+	private anyElementPlaying(): boolean {
+		for (const el of this.elements) if (!el.paused) return true;
+		return false;
+	}
 
 	private applySettings() {
 		this.applyKaraoke();

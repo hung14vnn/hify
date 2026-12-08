@@ -147,6 +147,12 @@ const STALL_TIMEOUT_MS = 15_000;
 /** Shortest wait between two stall checks (also the re-check while system-paused). */
 const STALL_CHECK_MS = 2_000;
 /**
+ * A load that hasn't even reached metadata by this point is waiting on a request
+ * that died (a network blip as the page wakes), not on slow data: ask for the
+ * source again instead of waiting out the whole stall timeout.
+ */
+const NO_DATA_RETRY_MS = 6_000;
+/**
  * A stall check that fires this much later than due was held by the OS (iOS releases
  * timers held in the background the moment the page is shown again), so its idea of
  * "no progress" is meaningless and it must not act on it.
@@ -417,6 +423,8 @@ class Player {
 	private stallDueAt = 0;
 	private lastProgressAt = 0;
 	private lastProgressTime = -1;
+	/** The no-metadata retry was already made for the loaded source. */
+	private noDataRetried = false;
 	/** 5 s slot of the last MediaSession position sync (see onTime). */
 	private lastPositionSlot = -1;
 	private saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1130,6 +1138,9 @@ class Player {
 		this.index = i;
 		this.androidStartTime = null;
 		this.error = null;
+		// A reload (new quality, resumed stream) serves different media: re-learn it.
+		this.learnedId = null;
+		this.noDataRetried = false;
 		this.scrobbled = false;
 		this.durationCap = 0;
 		this.setTime(startAt);
@@ -1753,7 +1764,10 @@ class Player {
 			if (this.playRequested && this.androidStartTime !== null) this.armStallCheck();
 			return;
 		}
-		this.output?.resume();
+		// Revive the graph only while sound should come out of it: a paused page
+		// that resumes its context just holds the audio device and CPU awake, and
+		// iOS refuses the resume anyway (InvalidStateError).
+		if (!this.audio.paused) this.output?.resume();
 		this.currentTime = this.time; // the UI copy was frozen while hidden
 		if (!this.current) return;
 		// "Playing" with no progress for a while: frozen since a call, or WebKit just held
@@ -1943,7 +1957,18 @@ class Player {
 	private armStallCheck() {
 		this.lastProgressAt = performance.now();
 		if (document.hidden && this.androidStartTime === null) return;
-		if (this.stallTimer === undefined) this.scheduleStallCheck(STALL_TIMEOUT_MS);
+		const due = this.stallCheckIn();
+		if (this.stallTimer !== undefined) {
+			// A source change can call for an earlier look than the pending one.
+			if (this.stallDueAt - performance.now() <= due) return;
+			this.disarmStallCheck();
+		}
+		this.scheduleStallCheck(due);
+	}
+
+	/** When the watchdog next looks: the no-data retry comes before the stall timeout. */
+	private stallCheckIn() {
+		return this.audio.readyState < 1 && !this.noDataRetried ? NO_DATA_RETRY_MS : STALL_TIMEOUT_MS;
 	}
 
 	private scheduleStallCheck(ms: number) {
@@ -1985,6 +2010,22 @@ class Player {
 		// Keep the old 2 s cadence so a stall right after it resumes is still caught.
 		if (this.audio.paused && !this.buffering) return this.scheduleStallCheck(STALL_CHECK_MS);
 		const quiet = performance.now() - this.lastProgressAt;
+		// Nothing has arrived at all (no metadata): the request is dead, so ask for
+		// the same source again before the stall timeout. The server shares an
+		// in-flight resolve between the two requests, so this costs nothing and the
+		// error flow keeps its one retry for real failures.
+		if (
+			!this.audio.paused &&
+			this.audio.readyState < 1 &&
+			!this.noDataRetried &&
+			!this.switching &&
+			quiet >= NO_DATA_RETRY_MS
+		) {
+			this.noDataRetried = true;
+			logPlayback('stall-retry', `t=${this.time.toFixed(1)} no data after ${Math.round(quiet)}ms`);
+			this.reissueSource();
+			return;
+		}
 		// Still progressing: check again when the timeout could next be reached.
 		if (quiet < STALL_TIMEOUT_MS) return this.scheduleStallCheck(STALL_TIMEOUT_MS - quiet);
 		// Stop the dead request and let the higher-level error flow retry once,
@@ -1999,6 +2040,20 @@ class Player {
 		if (this.errorHandledToken === this.loadToken) return this.giveUp();
 		this.onError();
 	};
+
+	/**
+	 * Ask for the same source again from the current position after its first
+	 * request delivered nothing. A request whose connection died can hang for
+	 * good even once the network is back; the element never recovers it alone.
+	 */
+	private reissueSource() {
+		if (!this.audio.src) return;
+		// load() resets the default start position: re-apply the seek target.
+		if (this.streamOffset <= 0) this.pendingSeek = this.time;
+		this.audio.autoplay = true;
+		this.audio.load();
+		this.play();
+	}
 
 	/**
 	 * The source failed (often the server couldn't resolve a YouTube track). Reload it

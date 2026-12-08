@@ -969,7 +969,7 @@ describe('Player platform fixes', () => {
 		const nativeSetTimeout = globalThis.setTimeout;
 		const stalledCallbacks: (() => void)[] = [];
 		const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
-			if (delay === 15_000 && typeof callback === 'function') stalledCallbacks.push(callback as () => void);
+			if ((delay === 6_000 || delay === 15_000) && typeof callback === 'function') stalledCallbacks.push(callback as () => void);
 			return nativeSetTimeout(callback, delay, ...args);
 		}) as typeof setTimeout);
 		try {
@@ -996,7 +996,7 @@ describe('Player platform fixes', () => {
 		}
 	});
 
-	it('reloads a next track that never reaches canplay', async () => {
+	it('reissues a next track that delivers nothing, before the stall timeout', async () => {
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] });
 		try {
 			const { player, audio } = await freshPlayer();
@@ -1006,11 +1006,16 @@ describe('Player platform fixes', () => {
 			audio.fire('ended');
 			await vi.advanceTimersByTimeAsync(0);
 			audio.load.mockClear();
-			await vi.advanceTimersByTimeAsync(10_000);
+			await vi.advanceTimersByTimeAsync(5_000);
 			expect(audio.load).not.toHaveBeenCalled();
-			await vi.advanceTimersByTimeAsync(15_000);
-			expect(player.current?.id).toBe('b');
+			// No metadata after 6 s: ask for the same source again right away.
+			await vi.advanceTimersByTimeAsync(1_500);
 			expect(audio.load).toHaveBeenCalled();
+			expect(player.current?.id).toBe('b');
+			// The reissued source then plays normally.
+			audio.ready();
+			audio.fire('playing');
+			expect(player.playing).toBe(true);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -1033,7 +1038,8 @@ describe('Player platform fixes', () => {
 			player.playList([song('a')]);
 			await vi.advanceTimersByTimeAsync(0);
 			audio.load.mockClear();
-			await vi.advanceTimersByTimeAsync(15_100);
+			// 6 s without any data reissues the source, then the 15 s stall timeout.
+			await vi.advanceTimersByTimeAsync(21_100);
 			expect(audio.pause).toHaveBeenCalled();
 			// The aborted play() must not cancel the reload queued for the 2 s error delay.
 			await vi.advanceTimersByTimeAsync(2_100);
@@ -1051,8 +1057,9 @@ describe('Player platform fixes', () => {
 			// A dead stream: never reaches canplay, and (unlike a decode error) no audio.error.
 			player.playList([song('a')]);
 			await vi.advanceTimersByTimeAsync(0);
-			// Stall → retry once (2 s later) → stall again → nothing to skip to: give up.
-			await vi.advanceTimersByTimeAsync(15_100 + 2_100 + 15_100);
+			// Stall (after its 6 s no-data reissue) → retry once (2 s later) → stall
+			// again → nothing to skip to: give up.
+			await vi.advanceTimersByTimeAsync(45_000);
 			expect(player.error).toBeTruthy();
 			expect(player.buffering).toBe(false);
 			expect(audio.error).toBeNull();

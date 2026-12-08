@@ -53,9 +53,6 @@
 		queueShuffle: 'M4 6.8a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zm0 5a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zm0 5a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4zM8 7h3.5a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2zm0 5h12a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2zm0 5h12a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2z',
 		// Smart Discover: a full-size magnifying glass (stroked part below) with a sparkle in it.
 		discover: 'M10 6.4l.9 2.7 2.7.9-2.7.9-.9 2.7-.9-2.7-2.7-.9 2.7-.9.9-2.7z',
-		// Sound Enhancer: sparkles around a magic wand (stroked part below).
-		wand: 'M4.5 1.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1zM12 1.7l.7 1.6 1.6.7-1.6.7-.7 1.6-.7-1.6-1.6-.7 1.6-.7.7-1.6zM17.5 8.2l.55 1.25 1.25.55-1.25.55-.55 1.25-.55-1.25-1.25-.55 1.25-.55.55-1.25zM4 10.2l.55 1.25 1.25.55-1.25.55-.55 1.25-.55-1.25-1.25-.55 1.25-.55.55-1.25z',
-		sparkles:'M12 2.5l1.5 5.2L18.5 9l-5 1.5L12 16l-1.5-5.5L5.5 9l5-1.3L12 2.5zm7 10 1 3.5 3.5 1-3.5 1-1 3.5-1-3.5-3.5-1 3.5-1 1-3.5zM5 14l.7 2.3L8 17l-2.3.7L5 20l-.7-2.3L2 17l2.3-.7L5 14z',
 		info: 'M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm-1-5h2v-5h-2zm0-7h2V6h-2z',
 		waveform: 'M4 9h2v6H4zm5-4h2v14H9zm5 2h2v10h-2zm5 4h2v2h-2z',
 		// AutoMix: solid right disc with center hole; left ring is stroked below.

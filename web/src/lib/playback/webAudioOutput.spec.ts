@@ -144,22 +144,6 @@ describe('WebAudioOutput', () => {
 		output.dispose();
 	});
 
-	it('adds the Sound Enhancer between the EQ and the volume', async () => {
-		const { audioSettings, output, ctx, path } = await load();
-		audioSettings.setEnhancer(true);
-		expect(path().some((n) => n.kind === 'shaper')).toBe(true);
-		expect(path().some((n) => n.kind === 'biquad' && n.type === 'peaking')).toBe(false);
-		expect(path()).toContain(ctx.destination);
-
-		audioSettings.setPreset('Rock');
-		expect(path().some((n) => n.kind === 'shaper')).toBe(true);
-		expect(path().some((n) => n.type === 'peaking')).toBe(true);
-
-		audioSettings.setEnhancer(false);
-		expect(path().some((n) => n.kind === 'shaper')).toBe(false);
-		output.dispose();
-	});
-
 	it('controls volume with a gain node and mutes to zero', async () => {
 		const { output, volume } = await load();
 		output.setVolume(0.4, false);
@@ -190,8 +174,8 @@ describe('WebAudioOutput', () => {
 		const b = document.createElement('audio');
 		output.attach(a);
 		output.attach(b);
-		// source → trim → fade, per element
-		const fadeOf = (i: number) => [...ctx.sources[i].targets][0].targets.values().next().value!;
+		// source → fade → bus, per element
+		const fadeOf = (i: number) => [...ctx.sources[i].targets][0];
 		const [fadeA, fadeB] = [fadeOf(1), fadeOf(2)];
 		output.crossfade(a, b, 4);
 		expect(fadeA.gain.curve![0]).toBeCloseTo(1);
@@ -242,6 +226,21 @@ describe('WebAudioOutput', () => {
 		expect(ctx.suspend).not.toHaveBeenCalled();
 		output.dispose();
 		vi.useRealTimers();
+	});
+
+	it('does not resume a suspended context while every element is paused', async () => {
+		const { output, ctx } = await load(() => true);
+		const el = document.createElement('audio');
+		output.attach(el);
+		ctx.resume.mockClear();
+		// Not one element is playing: iOS would just throw InvalidStateError.
+		ctx.dispatchEvent(new Event('statechange'));
+		expect(ctx.resume).not.toHaveBeenCalled();
+		// A playing element brings the graph back.
+		Object.defineProperty(el, 'paused', { value: false });
+		ctx.dispatchEvent(new Event('statechange'));
+		expect(ctx.resume).toHaveBeenCalled();
+		output.dispose();
 	});
 
 	it('resumes the suspended context on the first tap', async () => {
