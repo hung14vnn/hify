@@ -189,6 +189,7 @@ async def stream(request: Request, user=Depends(current_user)):
         user_agent=user_agent,
         format=format_param,
         recording=recording,
+        fast_start=request.query_params.get("fast") == "1",
     )
     if recording is not None:
         services["auto_mix"].observe(user["user_id"], song_id, token, recording, response, range_header)

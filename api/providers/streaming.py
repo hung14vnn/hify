@@ -72,6 +72,10 @@ _STREAM_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ra
 _MAX_REDIRECTS = 3
 _FLAC_HEAD_START_S = 1.5
 _FLAC_MAX_WAIT_S = 8.0
+# A request the user is waiting on (`fast=1`, the player's own stream) gets only this
+# much of the lossless window: a never-resolved track otherwise stays silent for the
+# full 8 s whenever the add-on is slow. Prefetched next tracks keep the long window.
+_FLAC_QUICK_WAIT_S = 2.5
 
 
 def _content_disposition(artist: str, title: str, content_type: str) -> str:
@@ -565,6 +569,7 @@ class StreamService:
         format: str | None = None,
         recording: PlaybackRecording | None = None,
         quality_override: str | None = None,
+        fast_start: bool = False,
     ) -> StreamingResponse:
         effective_fmt = _effective_fmt(format, user_agent)
         yt_kwargs: dict[str, Any] = {}
@@ -646,6 +651,7 @@ class StreamService:
         flac_task = asyncio.create_task(resolve_flac())
         yt_task: asyncio.Task[Any] | None = None
         flac = None
+        flac_wait_s = _FLAC_QUICK_WAIT_S if fast_start else _FLAC_MAX_WAIT_S
         try:
             done, _ = await asyncio.wait({flac_task}, timeout=_FLAC_HEAD_START_S)
             if not done:
@@ -656,7 +662,7 @@ class StreamService:
                         )
                     )
                 done, _ = await asyncio.wait(
-                    {flac_task}, timeout=max(0.0, _FLAC_MAX_WAIT_S - _FLAC_HEAD_START_S)
+                    {flac_task}, timeout=max(0.0, flac_wait_s - _FLAC_HEAD_START_S)
                 )
             if done:
                 flac = flac_task.result()
@@ -664,7 +670,7 @@ class StreamService:
                 flac_task.cancel()
                 logger.warning(
                     "flac_bridge: lookup timed out after %.1fs for %s, falling back to YT",
-                    _FLAC_MAX_WAIT_S,
+                    flac_wait_s,
                     song_id,
                 )
         except asyncio.CancelledError:

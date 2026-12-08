@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -116,6 +118,28 @@ class FlacStartupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stream.content_type, "audio/flac")
                 self.assertEqual(self.calls["/manifest.json"], 1)
                 self.assertEqual(self.calls["/api/addon-access/token"], 1)
+
+    async def test_a_fast_request_stops_waiting_for_a_slow_addon(self):
+        class FakeYTMusic:
+            async def search(self, *args, **kwargs):
+                return SimpleNamespace(video_id="yt-video")
+
+            async def proxy_stream(self, video_id, range_header=None, **kwargs):
+                async def body():
+                    yield b"audio"
+
+                return body(), {"Content-Type": "audio/webm"}, 200
+
+        self.service._ytmusic = FakeYTMusic()
+        self.held_path = "/resolve"
+        started = time.monotonic()
+        request = asyncio.create_task(self.service.stream("st-tone", None, fast_start=True))
+        await asyncio.wait_for(self.entered.wait(), timeout=5)
+        response = await asyncio.wait_for(request, timeout=6)
+        # Fallen back while the lossless lookup is still pending, i.e. not the 8 s window.
+        self.assertFalse(self.release.is_set())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(response.headers["Content-Type"], "audio/webm")
 
     async def test_cancelled_probe_does_not_restart_or_cancel_the_players_lookup(self):
         self.held_path = "/resolve"

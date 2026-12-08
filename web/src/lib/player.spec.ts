@@ -13,8 +13,8 @@ vi.mock('./api', () => ({
 	getPlayQueue: vi.fn(async () => null),
 	savePlayQueue: vi.fn(),
 	scrobble: vi.fn(),
-	streamUrl: (id: string, _bust?: number, _offset?: number, _format?: string, token?: string) =>
-		`https://music.test/rest/stream?id=${id}${token ? `&autoMix=1&mixToken=${token}` : ''}`,
+	streamUrl: (id: string, _bust?: number, _offset?: number, _format?: string, token?: string, fast?: boolean) =>
+		`https://music.test/rest/stream?id=${id}${token ? `&autoMix=1&mixToken=${token}` : ''}${fast ? '&fast=1' : ''}`,
 	coverUrl: () => undefined,
 	getAutoMixInfo,
 	getSession
@@ -157,6 +157,26 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+describe('Player startup', () => {
+	it('asks the server to resolve the restored track as soon as the app opens', async () => {
+		getSession.mockReturnValue({ username: 'listener' });
+		localStorage.setItem('music.queue', JSON.stringify({
+			queue: [song('a'), song('b')], index: 1, time: 42, shuffle: false, repeat: 'off', unshuffled: null
+		}));
+		const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(new Uint8Array(20_000)));
+		vi.stubGlobal('fetch', fetchMock);
+		const { player } = await freshPlayer();
+		await flush();
+		expect(player.current?.id).toBe('b');
+		expect(fetchMock).toHaveBeenCalledOnce();
+		const url = new URL(fetchMock.mock.calls[0][0]);
+		expect(url.searchParams.get('id')).toBe('b');
+		// Fast: the user is about to press play, so the resolved stream must be cached.
+		expect(url.searchParams.get('fast')).toBe('1');
+		expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Range: 'bytes=0-1' });
+	});
+});
+
 describe('Player track changes', () => {
 	it.each([200, 400])('gives a cold %i-second stream the first request, then prepares its successor', async (duration) => {
 		getSession.mockReturnValue({ username: 'listener' });
@@ -185,6 +205,8 @@ describe('Player track changes', () => {
 			['st-selected', { Range: 'bytes=0-1' }],
 			['yt-next', duration > 300 ? { Range: 'bytes=0-1' } : undefined]
 		]);
+		// Background work keeps the lossless-first window; only the awaited stream is fast.
+		expect(fetchMock.mock.calls.some(([url]) => new URL(url).searchParams.has('fast'))).toBe(false);
 		player.pause();
 		player.resume();
 		audio.fire('playing');
@@ -239,14 +261,19 @@ describe('Player track changes', () => {
 		await flush();
 		expect(player.current?.id).toBe('b');
 		expect(audio.src).toContain('id=b');
+		// The user is waiting on this one: ask the server to skip the lossless wait.
+		expect(audio.src).toContain('fast=1');
 		expect(audio.load).toHaveBeenCalled();
 		// play() at once keeps the audio session alive while the source loads.
 		expect(audio.play).toHaveBeenCalledTimes(1);
 		expect(player.buffering).toBe(true);
 		expect(player.active).toBe(true);
 		audio.ready();
-		expect(player.playing).toBe(true);
+		// Bytes arrived but nothing is audible yet: only `playing` may claim playback.
+		expect(player.playing).toBe(false);
 		expect(player.buffering).toBe(false);
+		audio.fire('playing');
+		expect(player.playing).toBe(true);
 	});
 
 	it('plays on canplay when the early play() did not stick', async () => {

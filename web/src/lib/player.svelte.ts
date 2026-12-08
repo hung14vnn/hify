@@ -509,7 +509,12 @@ class Player {
 	private bindElement(a: HTMLAudioElement) {
 		a.addEventListener('play', () => {
 			if (this.audio !== a) return;
-			this.playing = true;
+			// `play` only means playback was asked for: a cold stream has no audio yet and
+			// iOS delivers it seconds later. Reporting it as playing here left the UI
+			// (equalizer, buttons) claiming playback over silence; `playing` marks the
+			// audible start and `buffering` covers the gap.
+			if (a.readyState >= HAVE_FUTURE_DATA) this.playing = true;
+			else this.buffering = true;
 			this.resumeWhenVisible = false;
 			this.singleTab.announcePlaying();
 		});
@@ -546,8 +551,14 @@ class Player {
 			}
 			if (this.playRequested && a.readyState >= HAVE_FUTURE_DATA) this.play();
 		});
+		a.addEventListener('stalled', () => {
+			if (this.audio !== a) return;
+			// The fetch has stopped delivering: still loading, even if `canplay` ran earlier.
+			if (this.playRequested) this.buffering = true;
+		});
 		a.addEventListener('playing', () => {
 			if (this.audio !== a) return;
+			this.playing = true;
 			this.playingSince = performance.now();
 			// Starting to play is progress: a slow start (the clock still at the load
 			// position) must not be taken for a stall the moment it finally plays.
@@ -560,6 +571,8 @@ class Player {
 		});
 		a.addEventListener('canplay', () => {
 			if (this.audio !== a) return;
+			// The long silence is over, but playback itself is marked by `playing` (see the
+			// `play` listener), so data arriving never claims the button is playing.
 			this.buffering = false;
 			if (this.playRequested && a.paused) this.play();
 			this.prepareNextStream();
@@ -827,7 +840,7 @@ class Player {
 		// A fresh request: its own failure must reach onError even if an earlier
 		// one of this load was already handled.
 		this.errorHandledToken = -1;
-		const source = this.fullStream(song, ++this.streamBust, seconds);
+		const source = this.fullStream(song, ++this.streamBust, seconds, this.playRequested);
 		this.playingSource = source;
 		if (source.mixToken) {
 			this.startedSource?.abort();
@@ -1188,7 +1201,7 @@ class Player {
 			: this.standbyStream?.id === song.id ? this.standbyStream : null;
 		const handoff = wantsPlayback && startAt === 0 && !!prepared && this.standbyHolds(prepared.url);
 		const source = prepared && (handoff || offline) ? prepared
-			: this.fullStream(song, song.karaokeOf ? this.karaokeBust : 0, this.streamOffset);
+			: this.fullStream(song, song.karaokeOf ? this.karaokeBust : 0, this.streamOffset, wantsPlayback);
 		this.playingSource = source;
 
 		logPlayback(
@@ -1233,12 +1246,12 @@ class Player {
 		return !!this.output && audioSettings.crossfade && audioSettings.autoMix;
 	}
 
-	private fullStream(song: Song, bust = 0, offset = 0) {
+	private fullStream(song: Song, bust = 0, offset = 0, fast = false) {
 		// The same song ID can resolve to different media. Bind analysis to this request.
 		const mixToken = this.autoMixEnabled && !song.karaokeOf && !offset
 			? Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('')
 			: undefined;
-		return { id: song.id, url: streamUrl(song.id, bust, offset, undefined, mixToken), mixToken };
+		return { id: song.id, url: streamUrl(song.id, bust, offset, undefined, mixToken, fast), mixToken };
 	}
 
 	private prepareMix() {
@@ -1513,11 +1526,11 @@ class Player {
 	 * while audio is playing and the page is still running, means the later whole-track
 	 * download or stream request is answered from the server's cache.
 	 */
-	private async warmNext(next: Song, signal: AbortSignal) {
+	private async warmNext(next: Song, signal: AbortSignal, fast = false) {
 		const started = performance.now();
 		logPlayback('warm-start', `id=${next.id}`);
 		try {
-			const res = await fetch(streamUrl(next.id), { headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal });
+			const res = await fetch(streamUrl(next.id, undefined, undefined, undefined, undefined, fast), { headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal });
 			void res.body?.cancel();
 			if (signal.aborted) return;
 			const target = this.nextSong;
@@ -1687,12 +1700,17 @@ class Player {
 		const token = this.loadToken;
 		this.audio.play().then(() => {
 			// A resolved promise means playback was accepted; reflect that immediately
-			// in the controls even if no new canplay/playing event follows.
+			// in the controls once the element actually holds audio. A cold stream can
+			// accept play() while it still has nothing to decode.
 			if (token === this.loadToken && !this.audio.paused) {
+				if (this.audio.readyState < HAVE_FUTURE_DATA) {
+					this.buffering = true;
+					return;
+				}
 				this.playing = true;
 				this.buffering = false;
 				// A standby element that already played under a crossfade may not emit playing again.
-				if (this.audio.readyState >= HAVE_FUTURE_DATA) this.onPlaybackStarted();
+				this.onPlaybackStarted();
 			}
 		}).catch((e: unknown) => {
 			logPlayback('play-rejected', e instanceof DOMException ? `${e.name}: ${e.message}` : String(e));
@@ -2197,7 +2215,10 @@ class Player {
 			this.repeat = saved.repeat;
 			this.unshuffled = saved.unshuffled?.filter((s) => !s.karaokeOf) ?? null;
 			setMediaMetadata(this.current);
-			if (this.queue.length) return;
+			if (this.queue.length) {
+				this.warmRestored();
+				return;
+			}
 		}
 		const remote = await getPlayQueue();
 		if (remote && !this.queue.length) {
@@ -2206,7 +2227,20 @@ class Player {
 			this.setTime(remote.position / 1000);
 			this.duration = this.current?.duration ?? 0;
 			setMediaMetadata(this.current);
+			this.warmRestored();
 		}
+	}
+
+	/**
+	 * Resolve the restored track while the user is still looking at the app, so the
+	 * first press of play starts at once. A never-played track can cost the server
+	 * several seconds (lossless lookup, then YouTube); paying that now hides it.
+	 * Marked fast so the YouTube URL is cached early too, not just the lossless lookup.
+	 */
+	private warmRestored() {
+		const song = this.current;
+		if (!song || this.destroyed || !getSession() || document.hidden || !navigator.onLine) return;
+		void this.warmNext(song, new AbortController().signal, true);
 	}
 
 	// ---- lifecycle -----------------------------------------------------------

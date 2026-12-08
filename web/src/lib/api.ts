@@ -373,7 +373,11 @@ function isIOS(): boolean {
 	);
 }
 
-export function streamUrl(id: string, bust?: number, timeOffset?: number, format?: string, mixToken?: string) {
+/**
+ * `fast`: the user is waiting for this to start. The server then cuts the lossless
+ * lookup short and streams YouTube instead, rather than holding a new track silent.
+ */
+export function streamUrl(id: string, bust?: number, timeOffset?: number, format?: string, mixToken?: string, fast = false) {
 	if (!session) return '';
 	const params: Record<string, string | number> = { id };
 	if (bust) params._ = bust;
@@ -382,6 +386,7 @@ export function streamUrl(id: string, bust?: number, timeOffset?: number, format
 		params.autoMix = 1;
 		params.mixToken = mixToken;
 	}
+	if (fast) params.fast = 1;
 	const fmt = format ?? (isIOS() ? 'm4a' : undefined);
 	if (fmt) params.format = fmt;
 	return buildUrl(session, 'stream', params);
