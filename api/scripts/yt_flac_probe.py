@@ -16,8 +16,8 @@ def main() -> int:
         params = {"apiKey": token, "v": "1.16.1", "c": "yt-probe", "f": "json"}
         song_id = SONG
         if not song_id:
-            hits = client.get("/rest/getTodaysHits", params={**params, "count": 1})
-            songs = hits.json()["subsonic-response"]["todaysHits"]["song"]
+            hits = client.get("/rest/getTop50", params={**params, "region": "vn", "count": 1})
+            songs = hits.json()["subsonic-response"]["top50"]["song"]
             if not songs:
                 print("no yt songs")
                 return 1

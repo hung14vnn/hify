@@ -17,7 +17,6 @@ import db
 import recommend
 from providers import PlaybackRecording
 from auth import current_user
-from config import settings
 from errors import SubsonicError
 from models import album_from_spotify, artist_from_spotify, song_from_spotify, song_from_yt
 from providers.meta import remember_library_songs
@@ -430,6 +429,14 @@ async def get_top_songs(request: Request, user=Depends(current_user)) -> JSONRes
 
 _TODAYS_TOP_HITS = "37i9dQZF1DXcBWIGoYBM5M"
 _NEW_MUSIC_FRIDAY = "37i9dQZF1DX4JAvHpjipBk"
+_TOP50_PLAYLISTS = {
+    "vn": "37i9dQZEVXbLdGSmz6xilI",
+    "global": "37i9dQZEVXbMDoHDwVN2tF",
+}
+_NEW_RELEASE_PLAYLISTS = {
+    "vn": "37i9dQZF1DX5G3iiHaIzdf",
+    "global": _NEW_MUSIC_FRIDAY,
+}
 _POPULAR_PLAYLISTS = (
     "37i9dQZEVXbMDoHDwVN2tF",
     "37i9dQZEVXbLdGSmz6xilI",
@@ -440,7 +447,12 @@ _POPULAR_PLAYLISTS = (
     "37i9dQZF1DWUa8ZRTfalHk",
     "37i9dQZF1DWWQRwui0ExPn",
 )
-_DISCOVERY_IDS = (*_POPULAR_PLAYLISTS, _NEW_MUSIC_FRIDAY)
+_DISCOVERY_IDS = (
+    *_POPULAR_PLAYLISTS,
+    _NEW_MUSIC_FRIDAY,
+    *_TOP50_PLAYLISTS.values(),
+    *_NEW_RELEASE_PLAYLISTS.values(),
+)
 _DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _DISCOVERY_LOCKS = {playlist_id: asyncio.Lock() for playlist_id in _DISCOVERY_IDS}
 
@@ -507,35 +519,40 @@ def _spotify_playlist_json(playlist: dict[str, Any], *, with_songs: bool = False
     return result
 
 
-async def _chart_songs(services: dict[str, Any], count: int, country: str | None = None) -> list[dict[str, Any]]:
-    ytmusic: YTMusicStreamService = services["ytmusic"]
+async def _playlist_songs(services: dict[str, Any], playlist_id: str, count: int) -> list[dict[str, Any]]:
     try:
-        tracks = await ytmusic.get_chart_songs(country or settings.yt_country, limit=count)
-    except Exception as exc:  # noqa: BLE001 - a dead chart never breaks Home
-        logger.warning("chart songs failed: %s", exc)
+        playlist = await _discovery_playlist(services["spotify"], playlist_id)
+    except Exception as exc:  # noqa: BLE001 - a dead playlist never breaks Home
+        logger.warning("discovery playlist %s failed: %s", playlist_id, exc)
         return []
-    return [song_from_yt(item) for item in tracks]
+    songs = [song_from_spotify(track) for track in playlist.get("_tracks") or [] if track.get("id")]
+    return songs[:count]
 
 
-@router.get("/getTodaysHits")
-async def todays_hits(request: Request, user=Depends(current_user)) -> JSONResponse:
+@router.get("/getTop50")
+async def top_50(request: Request, user=Depends(current_user)) -> JSONResponse:
+    """Spotify's daily Top 50 chart for Vietnam or the world."""
+    count = max(1, min(_int(request.query_params.get("count"), 20), 50))
+    region = (request.query_params.get("region") or "vn").strip().lower()
+    playlist_id = _TOP50_PLAYLISTS.get(region, _TOP50_PLAYLISTS["vn"])
+    return _ok(top50={"song": await _playlist_songs(_services(request), playlist_id, count)})
+
+
+@router.get("/getNewReleaseSongs")
+async def new_release_songs(request: Request, user=Depends(current_user)) -> JSONResponse:
+    """New Music Friday songs for Vietnam or the world."""
     count = max(1, min(_int(request.query_params.get("count"), 20), 100))
-    try:
-        playlist = await _discovery_playlist(_services(request)["spotify"], _TODAYS_TOP_HITS)
-        songs = [song_from_spotify(track) for track in playlist.get("_tracks") or [] if track.get("id")]
-    except Exception as exc:
-        logger.warning("Today's Top Hits failed: %s", exc)
-        songs = []
-    return _ok(todaysHits={"song": songs[:count]})
+    scope = (request.query_params.get("scope") or "vn").strip().lower()
+    playlist_id = _NEW_RELEASE_PLAYLISTS.get(scope, _NEW_RELEASE_PLAYLISTS["vn"])
+    return _ok(newReleaseSongs={"song": await _playlist_songs(_services(request), playlist_id, count)})
 
 
-@router.get("/getTrendingSongs")
-async def trending_songs(request: Request, user=Depends(current_user)) -> JSONResponse:
-    count = max(1, min(_int(request.query_params.get("count"), 20), 100))
-    country = (request.query_params.get("country") or settings.yt_country).strip().upper()
-    if not re.fullmatch(r"[A-Z]{2}", country):
-        country = settings.yt_country
-    return _ok(trendingSongs={"song": await _chart_songs(_services(request), count, country)})
+@router.get("/getNewFromArtists")
+async def new_from_artists(request: Request, user=Depends(current_user)) -> JSONResponse:
+    """The newest release from each artist this user plays most, rebuilt daily."""
+    count = max(1, min(_int(request.query_params.get("count"), 12), 30))
+    albums = await recommend.new_from_artists(_services(request), user["user_id"], count)
+    return _ok(newFromArtists={"album": albums})
 
 
 @router.get("/getRandomSongs")
@@ -543,7 +560,7 @@ async def random_songs(request: Request, user=Depends(current_user)) -> JSONResp
     size = max(1, min(_int(request.query_params.get("size"), 50), 100))
     services = _services(request)
     spotify: SpotApiClient = services["spotify"]
-    # Sample across multiple discovery playlists so Top Picks doesn't mirror Trending Songs.
+    # Sample across discovery playlists so a shuffle never mirrors one chart.
     pool_ids = [pid for pid in _DISCOVERY_IDS if pid != _TODAYS_TOP_HITS]
     chosen_ids = random.sample(pool_ids, min(3, len(pool_ids)))
     playlists = await asyncio.gather(
@@ -563,7 +580,7 @@ async def random_songs(request: Request, user=Depends(current_user)) -> JSONResp
                 seen.add(song["id"])
                 songs.append(song)
     if not songs:
-        songs = await _chart_songs(services, max(size, 20))
+        songs = await _playlist_songs(services, _TOP50_PLAYLISTS["global"], max(size, 20))
     random.shuffle(songs)
     return _ok(randomSongs={"song": songs[:size]})
 
@@ -635,31 +652,14 @@ async def trending_playlists(request: Request, user=Depends(current_user)) -> JS
             logger.warning("Popular playlist %s failed: %s", playlist_id, exc)
             return None
 
-    playlists = await asyncio.gather(*(fetch(playlist_id) for playlist_id in _POPULAR_PLAYLISTS))
+    # Charts and NMF have their own Home rows now; this shelf is editorial-only.
+    charts = {*_TOP50_PLAYLISTS.values(), *_NEW_RELEASE_PLAYLISTS.values(), _TODAYS_TOP_HITS}
+    ids = [playlist_id for playlist_id in _POPULAR_PLAYLISTS if playlist_id not in charts]
+    playlists = await asyncio.gather(*(fetch(playlist_id) for playlist_id in ids))
     return _ok(playlists={"playlist": [playlist for playlist in playlists if playlist]})
 
 
-@router.get("/getYtMusicNewReleases")
-async def yt_new_releases(request: Request, user=Depends(current_user)) -> JSONResponse:
-    count = max(1, min(_int(request.query_params.get("count"), 20), 100))
-    try:
-        playlist = await _discovery_playlist(_services(request)["spotify"], _NEW_MUSIC_FRIDAY)
-    except Exception as exc:
-        logger.warning("New Music Friday failed: %s", exc)
-        return _ok(albumList2={"album": []})
-    albums = {}
-    for track in playlist.get("_tracks") or []:
-        album = track.get("album") or {}
-        album_id = album.get("id")
-        if album_id and album_id not in albums:
-            albums[album_id] = album_from_spotify(album)
-        if len(albums) >= count:
-            break
-    return _ok(albumList2={"album": list(albums.values())})
-
-
 _RADIO_CACHE: tuple[float, list[dict[str, Any]]] | None = None
-_RADIO_LOCK = asyncio.Lock()
 _MIX_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
@@ -681,13 +681,6 @@ async def _global_radios(spotify: SpotApiClient, limit: int = 12) -> list[dict[s
     if radios:
         _RADIO_CACHE = (time.monotonic(), radios)
     return radios
-
-
-@router.get("/getRandomRadioMix")
-async def random_radio_mix(request: Request, user=Depends(current_user)) -> JSONResponse:
-    async with _RADIO_LOCK:
-        radios = await _global_radios(_services(request)["spotify"])
-    return _ok(playlists={"playlist": radios})
 
 
 @router.get("/getForYouRadios")

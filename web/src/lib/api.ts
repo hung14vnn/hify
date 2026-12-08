@@ -459,11 +459,6 @@ export async function getAlbumList(type: AlbumListType, size = 30, offset = 0, e
 	return (r.albumList2?.album ?? []) as Album[];
 }
 
-export async function getYtMusicNewReleases(count = 20) {
-	const r = await call('getYtMusicNewReleases', { count });
-	return (r.albumList2?.album ?? []) as Album[];
-}
-
 // Album requests are kept briefly so a press on a card can start the fetch before
 // the album page opens (see AlbumCard), and opening it again is instant.
 const ALBUM_MEMO_MS = 2 * 60_000;
@@ -528,36 +523,34 @@ export async function getSmartDiscover(seeds: { artist: string; title: string }[
 	return (r.similarSongs2?.song ?? []) as Song[];
 }
 
-// Hify extensions: YouTube Music trending chart and Spotify's "Today's Top Hits".
-export async function getTrendingSongs(count = 20, country?: string) {
-	const r = await call('getTrendingSongs', { count, country });
-	return (r.trendingSongs?.song ?? []) as Song[];
-}
-
+// Hify extensions: Spotify editorial charts and new-release playlists.
 export async function getTrendingPlaylists() {
 	const r = await call('getTrendingPlaylists');
 	return (r.playlists?.playlist ?? []) as Playlist[];
 }
 
-export async function getPopularRadios() {
-	const r = await call('getRandomRadioMix');
-	return (r.playlists?.playlist ?? []) as Playlist[];
+/** Spotify's daily Top 50 for Vietnam or the world. */
+export async function getTop50(region: 'vn' | 'global' = 'vn', count = 20) {
+	const r = await call('getTop50', { region, count });
+	return (r.top50?.song ?? []) as Song[];
+}
+
+/** New Music Friday songs for Vietnam or the world. */
+export async function getNewReleaseSongs(scope: 'vn' | 'global' = 'vn', count = 20) {
+	const r = await call('getNewReleaseSongs', { scope, count });
+	return (r.newReleaseSongs?.song ?? []) as Song[];
+}
+
+/** Newest release from each artist this user plays most (empty before any history). */
+export async function getNewFromArtists(count = 12) {
+	const r = await call('getNewFromArtists', { count });
+	return (r.newFromArtists?.album ?? []) as Album[];
 }
 
 /** Radio mixes for the artists this user plays most (empty before any history). */
 export async function getForYouRadios() {
 	const r = await call('getForYouRadios');
 	return (r.playlists?.playlist ?? []) as Playlist[];
-}
-
-export async function getTodaysHits(count = 20) {
-	const r = await call('getTodaysHits', { count });
-	return (r.todaysHits?.song ?? []) as Song[];
-}
-
-export async function getRandomSongs(size = 50, extra: Params = {}) {
-	const r = await call('getRandomSongs', { size, ...extra });
-	return (r.randomSongs?.song ?? []) as Song[];
 }
 
 export async function getRecentlyPlayedSongs(count = 30, offset = 0) {

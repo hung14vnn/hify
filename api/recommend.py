@@ -494,6 +494,58 @@ async def discover_songs(
     return songs
 
 
+_NEW_FROM_ARTISTS_CACHE: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+
+
+async def new_from_artists(
+    services: dict[str, Any], user_id: str, limit: int = 12
+) -> list[dict[str, Any]]:
+    """The newest release from each artist this user plays most, rebuilt daily."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    cached = _NEW_FROM_ARTISTS_CACHE.get(user_id)
+    if cached and cached[0] == day:
+        return cached[1][:limit]
+
+    names = await top_artists(user_id, limit=6)
+    if not names:
+        return []
+    spotify: SpotApiClient = services["spotify"]
+
+    async def newest(name: str) -> tuple[str, dict[str, Any]] | None:
+        try:
+            found, _ = await spotify.search_artists(name, limit=1)
+            if not found:
+                return None
+            artist = found[0]
+            albums, _, _ = await spotify.get_artist_albums(str(artist.get("id") or ""), limit=8)
+        except Exception as exc:  # noqa: BLE001 - one artist never sinks the row
+            logger.debug("new release lookup failed for %s: %s", name, exc)
+            return None
+        dated = [album for album in albums if album.get("release_date") and album.get("id")]
+        if not dated:
+            return None
+        album = max(dated, key=lambda item: str(item.get("release_date")))
+        return str(album.get("release_date")), album_from_spotify(album)
+
+    found = await asyncio.gather(*(newest(name) for name in names), return_exceptions=True)
+    pairs = sorted(
+        (pair for pair in found if isinstance(pair, tuple)),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+    albums: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _, album in pairs:
+        album_id = str(album.get("id") or "")
+        if not album_id or album_id in seen:
+            continue
+        seen.add(album_id)
+        albums.append(album)
+    if albums:
+        _NEW_FROM_ARTISTS_CACHE[user_id] = (day, albums)
+    return albums[:limit]
+
+
 async def shelves(services: dict[str, Any], user_id: str, refresh: bool = False) -> list[dict[str, Any]]:
     """Cached recommendation shelves for Home; empty when there is no history yet."""
     cached = _CACHE.get(user_id)
