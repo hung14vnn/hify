@@ -87,7 +87,51 @@ async def lifespan(app: FastAPI):
         await http.aclose()
 
 
+class InternalErrorGuard:
+    """Answer unhandled errors with a JSON 500 *inside* the CORS layer.
+
+    Starlette raises its own 500 from ServerErrorMiddleware, which sits outside
+    CORSMiddleware: the browser then reports a CORS failure and hides the real
+    status. Sitting inside CORS keeps the headers on the error response.
+    """
+
+    def __init__(self, application) -> None:
+        self.application = application
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.application(scope, receive, send)
+            return
+        started = False
+
+        async def tracked(message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.application(scope, receive, tracked)
+        except Exception:
+            logger.exception("unhandled error on %s", scope.get("path"))
+            if started:
+                raise
+            body = (
+                b'{"subsonic-response":{"status":"failed","version":"1.16.1",'
+                b'"error":{"code":0,"message":"Internal error"}}}'
+            )
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+
+
 app = FastAPI(title="hify", version="1.0.0", lifespan=lifespan)
+app.add_middleware(InternalErrorGuard)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin for origin in settings.cors_origins if origin != "*"],

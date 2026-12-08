@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from collections.abc import Mapping
 from contextlib import aclosing
 from enum import Enum
 from typing import Any
 
 from spotapi import Catalogue
+from spotapi.operations import Operations
+
+logger = logging.getLogger(__name__)
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -432,13 +436,22 @@ class SpotApiClient:
 
     async def get_playlist(self, playlist_id: str) -> dict[str, Any]:
         cat = await self._cat()
-        metadata = _plain(await cat.get_playlist(playlist_id))
+        try:
+            metadata = _plain(await cat.get_playlist(playlist_id))
+        except Exception as exc:  # noqa: BLE001 - spotapi's decoder is not total
+            logger.warning("spotapi playlist decode failed for %s: %s", playlist_id, exc)
+            raw = await cat.get_resource(playlist_id, Operations.FETCH_PLAYLIST_METADATA, None)
+            payload = _mapping(_mapping(raw).get("data")) or _mapping(raw)
+            metadata = _mapping(payload.get("playlistV2"))
         if not metadata:
             raise ValueError("Spotify playlist is empty or unavailable")
         tracks: list[dict[str, Any]] = []
-        async with aclosing(cat.get_playlist_tracks(playlist_id, limit=100)) as pages:
-            async for page in pages:
-                tracks.extend(_track_item(_plain(item)) for item in page)
+        try:
+            async with aclosing(cat.get_playlist_tracks(playlist_id, limit=100)) as pages:
+                async for page in pages:
+                    tracks.extend(_track_item(_plain(item)) for item in page)
+        except Exception as exc:  # noqa: BLE001 - keep the pages that decoded
+            logger.warning("spotapi playlist tracks failed for %s: %s", playlist_id, exc)
         return {
             "id": playlist_id,
             "name": metadata.get("name") or "Spotify Playlist",
@@ -452,9 +465,29 @@ class SpotApiClient:
         playlist = await self.get_playlist(playlist_id)
         return playlist.pop("_tracks", [])
 
+    async def _raw_artist(self, artist_id: str) -> dict[str, Any]:
+        """Spotify's artistUnion without spotapi's typed decoding.
+
+        The 2.x decoder rejects some real biographies (``profile.biography``
+        unions), which would fail the whole artist page; the raw payload still
+        carries name, images and so on.
+        """
+        cat = await self._cat()
+        uri = artist_id if ":" in artist_id else f"spotify:artist:{artist_id}"
+        raw = await cat.queries.query(
+            Operations.QUERY_ARTIST_OVERVIEW.value,
+            {"uri": uri, "locale": "", "preReleaseV2": False, "includeMusicVideoPreviews": False},
+        )
+        payload = _mapping(_mapping(raw).get("data")) or _mapping(raw)
+        return _mapping(payload.get("artistUnion"))
+
     async def get_artist(self, artist_id: str) -> dict[str, Any]:
         cat = await self._cat()
-        item = _plain(await cat.get_artist(artist_id))
+        try:
+            item = _plain(await cat.get_artist(artist_id))
+        except Exception as exc:  # noqa: BLE001 - spotapi's decoder is not total
+            logger.warning("spotapi artist decode failed for %s: %s", artist_id, exc)
+            item = await self._raw_artist(artist_id)
         artist = {
             "id": _spotify_id(item, "artist"),
             "name": _mapping(item.get("profile")).get("name") or item.get("name", ""),
@@ -477,14 +510,20 @@ class SpotApiClient:
     ) -> tuple[list[dict[str, Any]], bool, int | None]:
         cat = await self._cat()
         page = max(10, min(offset + limit + 1, 50))
-        models = await _collect(
-            cat.get_artist_releases(artist_id, kind="all", limit=page), offset + limit + 1
-        )
+        try:
+            models = await _collect(
+                cat.get_artist_releases(artist_id, kind="all", limit=page), offset + limit + 1
+            )
+        except Exception as exc:  # noqa: BLE001 - an artist page without albums still opens
+            logger.warning("spotapi releases decode failed for %s: %s", artist_id, exc)
+            models = []
         artist_name = ""
         if models:
-            artist_name = str(
-                _mapping(_plain(await cat.get_artist(artist_id)).get("profile")).get("name") or ""
-            )
+            try:
+                profile = _plain(await cat.get_artist(artist_id)).get("profile")
+            except Exception:  # noqa: BLE001 - fall back to the raw artist payload
+                profile = (await self._raw_artist(artist_id)).get("profile")
+            artist_name = str(_mapping(profile).get("name") or "")
         result: list[dict[str, Any]] = []
         for release in models[offset:offset + limit]:
             parsed = _album_item(_plain(release))
@@ -495,9 +534,20 @@ class SpotApiClient:
 
     async def get_album(self, album_id: str, market: str = "VN") -> dict[str, Any]:
         cat = await self._cat()
-        union = _plain(await cat.get_album(album_id))
-        tracks: list[Any] = []
-        async with aclosing(cat.get_album_tracks(album_id, limit=50)) as pages:
-            async for page in pages:
-                tracks.extend(page)
-        return _album_item(union, [_plain(item) for item in tracks])
+        try:
+            union = _plain(await cat.get_album(album_id))
+        except Exception as exc:  # noqa: BLE001 - spotapi's decoder is not total
+            logger.warning("spotapi album decode failed for %s: %s", album_id, exc)
+            raw = await cat.get_resource(album_id, Operations.GET_ALBUM, None)
+            payload = _mapping(_mapping(raw).get("data")) or _mapping(raw)
+            union = _mapping(payload.get("albumUnion"))
+        try:
+            tracks: list[Any] = []
+            async with aclosing(cat.get_album_tracks(album_id, limit=50)) as pages:
+                async for page in pages:
+                    tracks.extend(page)
+            track_values = [_plain(item) for item in tracks]
+        except Exception as exc:  # noqa: BLE001 - the album's first page still shows
+            logger.warning("spotapi album tracks failed for %s: %s", album_id, exc)
+            track_values = _items(_mapping(union.get("tracksV2")))
+        return _album_item(union, track_values)
