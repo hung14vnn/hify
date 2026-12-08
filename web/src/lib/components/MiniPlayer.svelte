@@ -166,7 +166,7 @@
 				</span>
 				{#key song.id}
 					<span class="meta" data-flip="meta" in:textSwap={{ dx: 5, duration: 220 }}>
-						<span class="title" data-np-title><MarqueeText text={song.title} /></span>
+						<span class="title" data-np-title><MarqueeText text={song.title} syncKey="np-title" /></span>
 						<span class="artist ellipsis" data-np-artist>{artistName(song)}</span>
 					</span>
 				{/key}

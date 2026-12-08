@@ -1769,6 +1769,7 @@
 										<MarqueeText
 											class="title"
 											text={track.title}
+											syncKey="np-title"
 										/>
 										<ArtistLinks
 											class="artist ellipsis"

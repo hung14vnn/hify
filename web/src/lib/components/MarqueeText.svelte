@@ -1,3 +1,20 @@
+<script module lang="ts">
+	interface MarqueeSnapshot {
+		text: string;
+		progress: number;
+		inDelay: boolean;
+		delayRemaining: number;
+	}
+
+	const syncListeners = new Map<string, Set<(snap: MarqueeSnapshot) => void>>();
+
+	function publishSync(key: string, snap: MarqueeSnapshot) {
+		const listeners = syncListeners.get(key);
+		if (!listeners) return;
+		for (const fn of listeners) fn(snap);
+	}
+</script>
+
 <script lang="ts">
 	import { untrack } from "svelte";
 
@@ -7,12 +24,14 @@
 		delayMs = 2500,
 		speed = 34,
 		gap = 48,
+		syncKey = "",
 	}: {
 		text: string;
 		class?: string;
 		delayMs?: number;
 		speed?: number;
 		gap?: number;
+		syncKey?: string;
 	} = $props();
 
 	let containerEl = $state<HTMLElement | null>(null);
@@ -74,36 +93,83 @@
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let anim: Animation | undefined;
+		let delayStartedAt = 0;
+		const duration = Math.max(2500, (dist / speed) * 1000);
 
-		const runCycle = () => {
+		const startAnim = (offsetMs = 0) => {
+			if (cancelled || !track) return;
+			clearTimeout(timer);
+			anim?.cancel();
+			scrolling = true;
+			anim = track.animate(
+				[
+					{ transform: "translate3d(0, 0, 0)" },
+					{ transform: `translate3d(-${dist}px, 0, 0)` },
+				],
+				{ duration, easing: "linear" },
+			);
+			if (offsetMs > 0 && offsetMs < duration) {
+				anim.currentTime = offsetMs;
+			}
+			anim.finished
+				.then(() => {
+					if (!cancelled) runCycle();
+				})
+				.catch(() => {
+					// Cancelled during teardown or resize.
+				});
+		};
+
+		const runCycle = (waitMs = delayMs) => {
 			if (cancelled) return;
+			clearTimeout(timer);
+			anim?.cancel();
+			anim = undefined;
 			scrolling = false;
-			timer = setTimeout(() => {
-				if (cancelled || !track) return;
-				const duration = Math.max(2500, (dist / speed) * 1000);
-				scrolling = true;
-				anim = track.animate(
-					[
-						{ transform: "translate3d(0, 0, 0)" },
-						{ transform: `translate3d(-${dist}px, 0, 0)` },
-					],
-					{ duration, easing: "linear" },
-				);
-				anim.finished
-					.then(() => {
-						if (!cancelled) runCycle();
-					})
-					.catch(() => {
-						// Cancelled during teardown or resize.
-					});
-			}, delayMs);
+			delayStartedAt = performance.now();
+			timer = setTimeout(() => startAnim(0), waitMs);
 		};
 
 		// Start fresh on text/size change without tracking `scrolling`.
-		untrack(runCycle);
+		untrack(() => runCycle());
+
+		const onSync = (snap: MarqueeSnapshot) => {
+			if (cancelled || snap.text !== text) return;
+			if (snap.inDelay) {
+				runCycle(Math.max(0, snap.delayRemaining));
+			} else {
+				startAnim(snap.progress * duration);
+			}
+		};
+
+		if (syncKey) {
+			let set = syncListeners.get(syncKey);
+			if (!set) {
+				set = new Set();
+				syncListeners.set(syncKey, set);
+			}
+			set.add(onSync);
+		}
 
 		return () => {
 			cancelled = true;
+			if (syncKey) {
+				syncListeners.get(syncKey)?.delete(onSync);
+				const ct =
+					anim && typeof anim.currentTime === "number"
+						? anim.currentTime
+						: 0;
+				const inDelay = !anim || !scrolling;
+				const delayRemaining = inDelay
+					? Math.max(0, delayMs - (performance.now() - delayStartedAt))
+					: 0;
+				publishSync(syncKey, {
+					text,
+					progress: inDelay ? 0 : Math.min(1, Math.max(0, ct / duration)),
+					inDelay,
+					delayRemaining,
+				});
+			}
 			clearTimeout(timer);
 			anim?.cancel();
 			scrolling = false;
