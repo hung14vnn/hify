@@ -6,7 +6,10 @@
 	import WordSyncedLyrics from "./WordSyncedLyrics.svelte";
 
 	const player = getPlayer();
-	let { onavailability = () => {} }: { onavailability?: (has: boolean) => void } = $props();
+	let {
+		visible = true,
+		onavailability = () => {},
+	}: { visible?: boolean; onavailability?: (has: boolean) => void } = $props();
 	let lyrics = $state<Lyrics | null>(null);
 	let loading = $state(false);
 	let container: HTMLDivElement | undefined = $state();
@@ -57,7 +60,9 @@
 	});
 
 	$effect(() => {
-		if (active < 0 || !container) return;
+		// Hidden behind the queue: no scrolling work. Re-runs on reveal and re-centres
+		// the current line, which is what you want after coming back.
+		if (!visible || active < 0 || !container) return;
 		// Don't yank the view while the user is reading ahead.
 		if (Date.now() - userScrolledAt < 3000) return;
 		const el = container.querySelector<HTMLElement>(`[data-i="${active}"]`);
@@ -83,6 +88,7 @@
 						0}
 					currentTimeSeconds={player.currentTime}
 					isPlaying={player.playing && !player.buffering}
+					active={visible}
 					isrc={song.isrc?.[0] ?? ""}
 					onseek={(s) => player.seek(s)}
 					onunavailable={() => (wordSynced = false)}

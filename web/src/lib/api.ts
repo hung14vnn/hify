@@ -79,7 +79,24 @@ export function clearSession() {
 const CACHE_PREFIX = 'music.cache:';
 // Bump when cached API shapes/content change so old empty or stale entries are ignored.
 const CACHE_VERSION = 'v3';
-type CacheEntry = { at: number; data: unknown };
+type CacheEntry = { at: number; data: unknown; hash?: string };
+
+/**
+ * Cheap ~64-bit fingerprint of a JSON payload. Revalidation used to stringify the cached
+ * copy a second time just to compare it with the fresh one; on a big library that is
+ * noticeable main-thread work at page open, so compare fingerprints instead (the fresh
+ * payload is still stringified once, which the write path needs anyway).
+ */
+function fingerprint(text: string): string {
+	let a = 0x811c9dc5;
+	let b = 0x9e3779b9;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		a = Math.imul(a ^ c, 0x01000193);
+		b = Math.imul(b ^ c, 0x85ebca6b);
+	}
+	return `${text.length}:${a >>> 0}:${b >>> 0}`;
+}
 const memo = new Map<string, CacheEntry>();
 // IndexedDB rather than localStorage: async, and big libraries (getArtists, getStarred2)
 // blow past the ~5 MB localStorage quota. Missing in jsdom/private mode → memory only.
@@ -151,9 +168,12 @@ export async function cached<T>(
 	const req = fetcher().then((data) => {
 		// An unchanged answer only bumps the timestamp: no IndexedDB write (structured-cloning
 		// a big getArtists payload to disk on every visit is the kind of work that warms phones)
-		// and no re-render for the caller. The stringify compare is far cheaper than that write.
-		const changed = !hit || JSON.stringify(data) !== JSON.stringify(hit.data);
-		const entry = { at: Date.now(), data: changed ? data : hit!.data };
+		// and no re-render for the caller. Fingerprints keep that check to one stringify.
+		const raw = JSON.stringify(data);
+		const hash = fingerprint(raw);
+		const changed =
+			!hit || (hit.hash !== undefined ? hit.hash !== hash : JSON.stringify(hit.data) !== raw);
+		const entry: CacheEntry = { at: Date.now(), data: changed ? data : hit!.data, hash };
 		remember(k, entry);
 		if (store && changed) void idbSet(k, entry, store).catch(() => {});
 		return { data, changed };
@@ -343,7 +363,10 @@ export function coverUrl(id: string | undefined, size = 300) {
 	if (!id) return undefined;
 	if (id.startsWith('http://') || id.startsWith('https://')) {
 		if (id.includes('googleusercontent.com') || id.includes('ggpht.com')) {
-			const target = Math.max(size, 800);
+			// Request what the slot actually shows (the caller already multiplies by DPR).
+			// The old 800px floor made every 42px list thumbnail download and decode an
+			// 800×800 JPEG.
+			const target = Math.min(Math.max(Math.round(size), 64), 1200);
 			if (/=w\d+-h\d+/.test(id)) {
 				return id.replace(/=w\d+-h\d+[^?#]*/, `=w${target}-h${target}-l90-rj`);
 			}

@@ -18,6 +18,7 @@
 		durationSeconds?: number;
 		currentTimeSeconds?: number;
 		isPlaying?: boolean;
+		active?: boolean;
 		isrc?: string;
 		maxFps?: number;
 		onseek?: (seconds: number) => void;
@@ -79,6 +80,8 @@
 		durationSeconds = 0,
 		currentTimeSeconds = 0,
 		isPlaying = false,
+		/** False while the panel is hidden behind the queue: stop publishing time. */
+		active = true,
 		isrc = "",
 		maxFps = 60,
 		onseek = () => {},
@@ -345,6 +348,12 @@
 		const playing = isPlaying;
 		const timeMs = Math.max(0, currentTimeSeconds) * 1000;
 		if (!ready || !target) return;
+		if (!active) {
+			// Hidden: stop the interval so a hidden panel doesn't keep a 15 Hz
+			// setInterval alive on the main thread.
+			stopClock();
+			return;
+		}
 
 		untrack(() => anchorClock(timeMs, playing));
 	});

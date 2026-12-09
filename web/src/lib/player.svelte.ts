@@ -428,6 +428,7 @@ class Player {
 	/** 5 s slot of the last MediaSession position sync (see onTime). */
 	private lastPositionSlot = -1;
 	private saveTimer: ReturnType<typeof setTimeout> | undefined;
+	private saveServerTimer: ReturnType<typeof setTimeout> | undefined;
 	private destroyed = false;
 	private singleTab: SingleTab;
 	private interruptions: InterruptionGuard;
@@ -2225,6 +2226,12 @@ class Player {
 	private readonly onPageHide = (e: PageTransitionEvent) => {
 		logPlayback('pagehide', `persisted=${e.persisted}`);
 		if (e.persisted) return;
+		// Flush a paused queue edit that is still waiting out its debounce.
+		if (this.saveServerTimer) {
+			clearTimeout(this.saveServerTimer);
+			this.saveServerTimer = undefined;
+			this.pushQueueToServer();
+		}
 		this.saveSnapshot();
 		clearMediaSession();
 	};
@@ -2248,13 +2255,29 @@ class Player {
 		if (this.destroyed) return;
 		clearTimeout(this.saveTimer);
 		this.saveTimer = setTimeout(() => this.saveSnapshot(), 300);
-		if (toServer || !this.playing) {
-			savePlayQueue(
-				this.queue.map((s) => s.id),
-				this.current?.id,
-				Math.floor(this.time * 1000)
-			);
+		if (toServer) {
+			// Pause / track change: the server copy should be current right away.
+			clearTimeout(this.saveServerTimer);
+			this.saveServerTimer = undefined;
+			this.pushQueueToServer();
+		} else if (!this.playing) {
+			// Paused queue edits (remove, reorder, Play Next) arrive in bursts; posting one
+			// request per tap used to hit the server on every interaction.
+			clearTimeout(this.saveServerTimer);
+			this.saveServerTimer = setTimeout(() => {
+				this.saveServerTimer = undefined;
+				this.pushQueueToServer();
+			}, 1_000);
 		}
+	}
+
+	private pushQueueToServer() {
+		if (this.destroyed) return;
+		savePlayQueue(
+			this.queue.map((s) => s.id),
+			this.current?.id,
+			Math.floor(this.time * 1000)
+		);
 	}
 
 	private async restore() {
@@ -2319,6 +2342,7 @@ class Player {
 		window.removeEventListener('pagehide', this.onPageHide);
 		document.removeEventListener('visibilitychange', this.onVisibilityChange);
 		clearTimeout(this.saveTimer);
+		clearTimeout(this.saveServerTimer);
 	}
 
 	/** Called on sign-out. */

@@ -6,12 +6,26 @@
 	import { audioSettings } from "../playback/audioSettings.svelte";
 	import Artwork from "./Artwork.svelte";
 	import Icon from "./Icon.svelte";
+	import { onMount, tick } from "svelte";
 	import { flip } from "svelte/animate";
-	import { onMount } from "svelte";
 
 	const player = getPlayer();
-	let { oncontrols }: { oncontrols?: (visible: boolean) => void } = $props();
+	let {
+		visible = true,
+		oncontrols,
+	}: { visible?: boolean; oncontrols?: (visible: boolean) => void } = $props();
+	/** Older history is rarely wanted, and every row is an image plus handlers. */
+	const HISTORY_LIMIT = 50;
+	const shownHistory = $derived(
+		player.history.length > HISTORY_LIMIT
+			? player.history.slice(-HISTORY_LIMIT)
+			: player.history,
+	);
+	const historyOffset = $derived(player.history.length - shownHistory.length);
+	/** Native row dragging is a mouse affordance; on touch it just adds work per row. */
+	let finePointer = $state(false);
 	let queueContent: HTMLDivElement;
+	let listEl = $state<HTMLOListElement | null>(null);
 	let playingNextHeader: HTMLElement;
 	let lastScrollTop = 0;
 	let scrollAccum = 0;
@@ -22,6 +36,49 @@
 	let clearingQueue = $state(false);
 	let clearTimers: ReturnType<typeof setTimeout>[] = [];
 	let touchDrag = $state<{ pointerId: number; from: number } | null>(null);
+	let dragFrame = 0;
+	let dragX = 0;
+	let dragY = 0;
+	const reducedMotion =
+		typeof matchMedia === "function" &&
+		matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+	/**
+	 * FLIP only the rows currently on screen. Svelte's `animate:flip` measured and
+	 * animated every row in the queue — with a long queue that is hundreds of
+	 * promoted layers per mutation, which stutters on phones. Jumps below the fold
+	 * are invisible, so those rows can simply snap.
+	 */
+	async function withVisibleFlip(mutate: () => void) {
+		const view = queueContent?.getBoundingClientRect();
+		const first = new Map<HTMLElement, DOMRect>();
+		if (listEl && view) {
+			for (const row of listEl.children as HTMLCollectionOf<HTMLElement>) {
+				const box = row.getBoundingClientRect();
+				if (box.bottom <= view.top || box.top >= view.bottom) continue;
+				first.set(row, box);
+			}
+		}
+
+		mutate();
+		if (!first.size || reducedMotion) return;
+		await tick();
+
+		for (const [row, box] of first) {
+			if (!row.isConnected) continue;
+			const now = row.getBoundingClientRect();
+			const dx = box.left - now.left;
+			const dy = box.top - now.top;
+			if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+			row.animate(
+				[
+					{ transform: `translate3d(${dx}px, ${dy}px, 0)` },
+					{ transform: "translate3d(0, 0, 0)" },
+				],
+				{ duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+			);
+		}
+	}
 
 	function scrollToPlayingNext(behavior: ScrollBehavior = "smooth") {
 		if (!queueContent || !playingNextHeader) return;
@@ -63,22 +120,48 @@
 		requestAnimationFrame(() => scrollToPlayingNext("auto"));
 	});
 
-	function moveTouchDrag(event: PointerEvent) {
-		if (!touchDrag || event.pointerId !== touchDrag.pointerId) return;
+	$effect(() => {
+		const mq = window.matchMedia("(hover: hover) and (pointer: fine)");
+		const update = () => (finePointer = mq.matches);
+		update();
+		mq.addEventListener("change", update);
+		return () => mq.removeEventListener("change", update);
+	});
+
+	const rowAt = (x: number, y: number) => {
 		const row = document
-			.elementFromPoint(event.clientX, event.clientY)
+			.elementFromPoint(x, y)
 			?.closest<HTMLElement>("li[data-queue-index]");
 		const index = Number(row?.dataset.queueIndex);
-		dragOver = Number.isNaN(index) ? null : index;
+		return Number.isNaN(index) ? null : index;
+	};
+
+	function moveTouchDrag(event: PointerEvent) {
+		if (!touchDrag || event.pointerId !== touchDrag.pointerId) return;
+		dragX = event.clientX;
+		dragY = event.clientY;
+		// Hit-testing forces a layout, so do it at most once per frame.
+		if (dragFrame) return;
+		dragFrame = requestAnimationFrame(() => {
+			dragFrame = 0;
+			if (!touchDrag) return;
+			const next = rowAt(dragX, dragY);
+			if (next !== dragOver) dragOver = next;
+		});
 	}
 
 	function finishTouchDrag(event: PointerEvent) {
 		if (!touchDrag || event.pointerId !== touchDrag.pointerId) return;
-		moveTouchDrag(event);
-		if (dragOver !== null && dragOver !== touchDrag.from)
-			player.moveUpNext(touchDrag.from, dragOver);
+		if (dragFrame) {
+			cancelAnimationFrame(dragFrame);
+			dragFrame = 0;
+		}
+		const from = touchDrag.from;
+		const to = rowAt(event.clientX, event.clientY);
 		touchDrag = null;
 		dragOver = null;
+		if (to !== null && to !== from)
+			void withVisibleFlip(() => player.moveUpNext(from, to));
 	}
 
 	function toggleShuffle() {
@@ -197,16 +280,17 @@
 		<section class="history" aria-label="Playback history">
 			<h3>History</h3>
 			<ol>
-				{#each player.history as song, i (song)}
+				{#each shownHistory as song, i (song)}
+					{@const index = historyOffset + i}
 					<li class="history-item">
-						<button class="item" onclick={() => jumpToTrack(i)}>
+						<button class="item" onclick={() => jumpToTrack(index)}>
 							<span class="art"><Artwork id={song.coverArt} size={64} seed={song.album ?? song.title} /></span>
 							<span class="text">
 								<span class="title ellipsis">{song.title}</span>
 								<span class="artist ellipsis">{artistName(song)}</span>
 							</span>
 						</button>
-						<button class="remove" aria-label="Remove {song.title} from history" onclick={() => player.removeAt(i)}>
+						<button class="remove" aria-label="Remove {song.title} from history" onclick={() => void withVisibleFlip(() => player.removeAt(index))}>
 							<Icon name="close" size={16} />
 						</button>
 					</li>
@@ -234,7 +318,7 @@
 						</div>
 					{/key}
 				</div>
-				<div class="now-playing-bars" class:paused={!player.playing} aria-label="Playing">
+				<div class="now-playing-bars" class:paused={!player.playing || !visible} aria-label="Playing">
 					<span class="bar bar-1"></span>
 					<span class="bar bar-2"></span>
 					<span class="bar bar-3"></span>
@@ -269,9 +353,14 @@
 				Nothing up next. Use “Play Next” on any song to add it here.
 			</p>
 		{/if}
-		<ol>
+		<ol bind:this={listEl}>
 			{#each player.upNext as song, j (song)}
 				{@const i = player.index + 1 + j}
+				<!-- Zero duration on purpose: Svelte's FLIP still measures rows and takes
+				     removed ones out of flow, so the queue reflows at once and the
+				     outgoing row can animate out — but without building a keyframe
+				     animation for every row in the list (which is what made long queues
+				     stutter). withVisibleFlip glides the rows you can actually see. -->
 				<li
 					data-queue-index={i}
 					in:queueItem={{
@@ -288,8 +377,8 @@
 								? Math.min(j, 8) * 45
 								: 0,
 					}}
-					animate:flip={{ duration: clearingQueue ? 0 : 500 }}
-					draggable="true"
+					draggable={finePointer}
+					animate:flip={{ duration: 0 }}
 					class:over={dragOver === i}
 					ondragstart={() => (dragFrom = i)}
 					ondragover={(e) => {
@@ -299,8 +388,11 @@
 					ondragleave={() => dragOver === i && (dragOver = null)}
 					ondrop={(e) => {
 						e.preventDefault();
-						if (dragFrom !== null && dragFrom !== i)
-							player.moveUpNext(dragFrom, i);
+						const from = dragFrom;
+						if (from !== null && from !== i)
+							void withVisibleFlip(() =>
+								player.moveUpNext(from, i),
+							);
 						dragFrom = dragOver = null;
 					}}
 					ondragend={() => (dragFrom = dragOver = null)}
@@ -323,7 +415,8 @@
 					<button
 						class="remove"
 						aria-label="Remove {song.title}"
-						onclick={() => player.removeAt(i)}
+						onclick={() =>
+							void withVisibleFlip(() => player.removeAt(i))}
 					>
 						<Icon name="close" size={16} />
 					</button>
@@ -544,6 +637,10 @@
 		padding: 0;
 	}
 	li {
+		/* Long queues: skip layout/paint of rows outside the viewport. Rows are a
+		   uniform 56px, so the intrinsic size is exact enough for scroll + FLIP. */
+		content-visibility: auto;
+		contain-intrinsic-size: auto 56px;
 		display: flex;
 		align-items: center;
 		border-radius: 10px;
@@ -552,8 +649,14 @@
 	li.over {
 		border-top-color: rgb(255 255 255 / 0.7);
 	}
-	li:hover {
-		background: rgb(255 255 255 / 0.08);
+	/* Row hover is mouse-only: on touch it stuck on the last-tapped row. */
+	@media (hover: hover) {
+		li:hover {
+			background: rgb(255 255 255 / 0.08);
+		}
+		li:hover .remove {
+			opacity: 1;
+		}
 	}
 	.item {
 		flex: 1;
@@ -601,7 +704,6 @@
 		font-size: 15px;
 		touch-action: none;
 	}
-	li:hover .remove,
 	.remove:focus-visible {
 		opacity: 1;
 	}
@@ -679,8 +781,10 @@
 				transparent
 			);
 		}
-		:global(.np:not(.video-on)) li:hover {
-			background: var(--np-hover, rgb(0 0 0 / 0.045));
+		@media (hover: hover) {
+			:global(.np:not(.video-on)) li:hover {
+				background: var(--np-hover, rgb(0 0 0 / 0.045));
+			}
 		}
 		:global(.np:not(.video-on)) .spin {
 			border-color: color-mix(

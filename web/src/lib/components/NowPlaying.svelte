@@ -208,7 +208,13 @@
 		} else player.seek(v);
 	}
 	function onSeekInput(v: number | null) {
-		if (v === null) return;
+		if (v === null) {
+			// Slider released: drop the preview so the clock follows playback again.
+			// (Ignoring this left `scrub` pinned at the seek position forever: the bar
+			// kept moving while the time labels stayed frozen there.)
+			scrub = null;
+			return;
+		}
 		if (videoMode) {
 			if (mvVideoEl) mvVideoEl.currentTime = v;
 			if (mvAudioEl) mvAudioEl.currentTime = v;
@@ -612,10 +618,17 @@
 	// ---- mobile panel + FLIP ---------------------------------------------------
 	// Track the mobile breakpoint (matches the 900px CSS media query).
 	let isMobile = $state(false);
-	/** Panel content mounts one frame after the animation starts, so a heavy
-		Queue/Lyrics mount can't delay the first frames on slow (Android) devices. */
-	let panelReady = $state(true);
+	/** Panel content mounts only once a panel's first open animation has landed, so
+		a heavy Queue/Lyrics mount can't delay the first frames on slow (Android)
+		devices. After that the panel stays mounted: switching between lyrics and
+		queue is a compositor crossfade instead of a teardown, a remount and (for
+		lyrics) a whole fresh am-lyrics fetch. */
+	let panelReady = $state<Record<Panel, boolean>>({
+		lyrics: false,
+		queue: false,
+	});
 	type Panel = "lyrics" | "queue";
+	const PANELS: Panel[] = ["lyrics", "queue"];
 	// Single source of truth: is a panel open on mobile?
 	const mobileOpen = $derived(isMobile && !!ui.panel);
 
@@ -627,6 +640,15 @@
 		width: number;
 		height: number;
 	} | null = null;
+
+	$effect(() => {
+		// The panel's DOM is gone (closed by the toggle, by video mode, …): drop the
+		// cached layers so the next open mounts them behind the FLIP, not on it.
+		if (!panelEl) {
+			panelReady.lyrics = false;
+			panelReady.queue = false;
+		}
+	});
 
 	$effect(() => {
 		const mq = window.matchMedia("(max-width: 899px)");
@@ -740,18 +762,35 @@
 	function toggleMobilePanel(panel: Panel) {
 		if (!isMobile) return ui.togglePanel(panel);
 		clearTimeout(panelReadyTimer);
-		// Opening: mount the panel's content only once the FLIP has (nearly) landed.
-		// Mounting Queue/Lyrics (am-lyrics especially) mid-flight blocks the main
-		// thread and rasterises new layers, which is what made Android stutter.
-		const opening = !ui.panel;
-		if (opening) panelReady = false;
-		flip(() => ui.togglePanel(panel)).finally(() => {
-			if (!opening) return void (panelReady = true);
-			panelReadyTimer = setTimeout(
-				() => (panelReady = true),
-				FLIP_MS_OPEN - 60,
-			);
-		});
+
+		if (ui.panel === panel) {
+			// Closing: the layers leave with the panel's own outro (panelOut), then
+			// the effect above drops them once the container is gone.
+			flip(() => ui.togglePanel(panel));
+			return;
+		}
+
+		if (!ui.panel) {
+			// Opening: mount the panel's content only once the FLIP has (nearly)
+			// landed. Mounting Queue/Lyrics (am-lyrics especially) mid-flight blocks
+			// the main thread and rasterises new layers, which made Android stutter.
+			panelReady[panel] = false;
+			flip(() => ui.togglePanel(panel)).finally(() => {
+				panelReadyTimer = setTimeout(
+					() => (panelReady[panel] = true),
+					FLIP_MS_OPEN - 60,
+				);
+			});
+			return;
+		}
+
+		// Switching between two open panels: no layout changes, so no FLIP — the
+		// layers crossfade in CSS. A never-seen panel mounts one frame in, behind
+		// the fade, so its mount cost can't stall the first animation frame.
+		ui.togglePanel(panel);
+		if (!panelReady[panel]) {
+			requestAnimationFrame(() => (panelReady[panel] = true));
+		}
 	}
 
 	// Swipe-down-to-dismiss & edge-swipe-back-to-dismiss with morph transition.
@@ -1425,33 +1464,42 @@
 				<Icon name="chevronDown" size={16} />
 			</button>
 		{/if}
-		{#snippet panelBody(panel: Panel)}
-			{#key panel}
-				<!-- Any touch or scroll here only brings the controls back; it is not a control itself. -->
-				<div
-					class="panel-view"
-					role="presentation"
-					in:textSwap={{ dx: 40, duration: 320 }}
-					out:textSwap={{ dx: -40, duration: 240 }}
-					onwheel={panel === "lyrics" ? showControls : undefined}
-					ontouchmove={panel === "lyrics" ? showControls : undefined}
-					onpointerdown={panel === "lyrics"
-						? showControls
-						: undefined}
-				>
-					{#if panelReady}
-						<div class="panel-fill" in:fadeOnly={{ duration: 220 }}>
-							{#if panel === "lyrics"}<Lyrics
-									onavailability={(has) =>
-										(lyricsHasContent = has)}
-								/>{:else}<Queue
-									oncontrols={(visible) =>
-										(controlsVisible = visible)}
-								/>{/if}
-						</div>
-					{/if}
-				</div>
-			{/key}
+		{#snippet panelBody(active: Panel)}
+			{#each PANELS as p (p)}
+				{@const on = p === active}
+				{#if on || panelReady[p]}
+					<!-- Any touch or scroll here only brings the controls back; it is not a control itself. -->
+					<div
+						class="panel-view"
+						class:on
+						role="presentation"
+						inert={on ? undefined : true}
+						aria-hidden={!on}
+						out:fadeOnly={{ duration: 150 }}
+						onwheel={on && p === "lyrics" ? showControls : undefined}
+						ontouchmove={on && p === "lyrics"
+							? showControls
+							: undefined}
+						onpointerdown={on && p === "lyrics"
+							? showControls
+							: undefined}
+					>
+						{#if panelReady[p] || !isMobile}
+							<div class="panel-fill" in:fadeOnly={{ duration: 220 }}>
+								{#if p === "lyrics"}<Lyrics
+										visible={on}
+										onavailability={(has) =>
+											(lyricsHasContent = has)}
+									/>{:else}<Queue
+										visible={on}
+										oncontrols={(visible) =>
+											(controlsVisible = visible)}
+									/>{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			{/each}
 		{/snippet}
 
 		<div class="layout" class:mobile-panel={mobileOpen}>
@@ -2932,6 +2980,27 @@
 		inset: 0;
 		width: 100%;
 		height: 100%;
+		/* Inactive layers stay mounted (keeps am-lyrics loaded and the queue's scroll
+		   position) but stop painting; switching is a plain opacity crossfade.
+		   `visibility` flips at the end of the fade on the way out and immediately
+		   on the way in, so only compositor work happens per frame. */
+		opacity: 0;
+		visibility: hidden;
+		pointer-events: none;
+		transition:
+			opacity 0.22s ease,
+			visibility 0.22s;
+	}
+	.panel-view.on {
+		opacity: 1;
+		visibility: visible;
+		pointer-events: auto;
+		z-index: 1;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.panel-view {
+			transition: none;
+		}
 	}
 	.panel-fill {
 		position: absolute;
