@@ -396,12 +396,12 @@ async def get_album(request: Request, user=Depends(current_user)) -> JSONRespons
 
 @router.get("/getAlbumList2")
 async def get_album_list2(request: Request, user=Depends(current_user)) -> JSONResponse:
-    albums = await db.list_stars("album", user["user_id"])
-    kind = request.query_params.get("type") or "starred"
-    if kind == "alphabeticalByName":
-        albums.sort(key=lambda item: str(item.get("name") or "").lower())
-    elif kind == "alphabeticalByArtist":
-        albums.sort(key=lambda item: str(item.get("artist") or "").lower())
+    params = request.query_params
+    size = max(0, min(_int(params.get("size"), 10), 500))
+    offset = max(0, min(_int(params.get("offset")), 2**63 - 1))
+    albums = await db.album_page(
+        user["user_id"], params.get("type") or "starred", size, offset, params.get("genre") or "",
+    )
     return _ok(albumList2={"album": albums})
 
 
@@ -737,24 +737,31 @@ async def for_you_radios(request: Request, user=Depends(current_user)) -> JSONRe
 # --- playlists --------------------------------------------------------------
 
 
-def _playlist_json(row: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+def _playlist_json(row: dict[str, Any], entries: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    result = {
         "id": row["id"],
         "name": row["name"],
         "comment": row.get("comment") or "",
         "owner": row.get("owner") or "",
         "public": bool(row.get("public", 1)),
-        "songCount": len(entries),
-        "duration": sum(int(item.get("duration") or 0) for item in entries),
-        "coverArt": entries[0].get("coverArt") if entries else None,
         "created": dt.datetime.fromtimestamp(row["created_at"], dt.UTC).isoformat(),
         "changed": dt.datetime.fromtimestamp(row["updated_at"], dt.UTC).isoformat(),
-        "entry": entries,
     }
+    if entries is None:
+        result.update(songCount=row["songCount"], duration=row["duration"], coverArt=row["coverArt"])
+    else:
+        result.update(
+            songCount=len(entries), duration=sum(int(item.get("duration") or 0) for item in entries),
+            coverArt=entries[0].get("coverArt") if entries else None, entry=entries,
+        )
+    return result
 
 
 @router.get("/getPlaylists")
 async def get_playlists(request: Request, user=Depends(current_user)) -> JSONResponse:
+    if _truthy(request.query_params.get("summary")):
+        rows = await db.playlist_summaries(user["user_id"])
+        return _ok(playlists={"playlist": [_playlist_json(row) for row in rows]})
     rows = await db.playlists_for(user["user_id"])
     # Each card has a Play button for its first song. Detail loads the selected list.
     for row in rows:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 import unittest
@@ -37,6 +38,18 @@ class AffinityTests(unittest.IsolatedAsyncioTestCase):
             patch.object(recommend.db, "list_stars", list_stars),
         ):
             return await recommend._affinity("owner")
+
+    async def test_concurrent_shelves_share_reads_only_within_one_account(self):
+        history = AsyncMock(return_value=[])
+        stars = AsyncMock(return_value=[])
+        with patch.object(recommend.db, "history_plays", history), patch.object(recommend.db, "list_stars", stars):
+            profiles = await asyncio.gather(*(recommend._affinity("owner") for _ in range(5)), recommend._affinity("other"))
+            self.assertEqual(history.await_count, 2)
+            self.assertEqual(stars.await_count, 6)
+            self.assertTrue(all(profile is profiles[0] for profile in profiles[:5]))
+            self.assertIsNot(profiles[0], profiles[5])
+            await recommend._affinity("owner")
+            self.assertEqual(history.await_count, 3)
 
     async def test_recent_plays_outrank_older_ones(self):
         now = int(time.time())

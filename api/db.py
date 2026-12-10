@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS saved_albums (
     starred_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, album_id)
 );
+CREATE INDEX IF NOT EXISTS idx_saved_albums_starred
+    ON saved_albums(user_id, starred_at DESC, album_id);
 
 CREATE TABLE IF NOT EXISTS playlists (
     id         TEXT PRIMARY KEY,
@@ -415,6 +417,10 @@ def _list_stars(kind: str, user_id: str) -> list[dict[str, Any]]:
             " WHERE user_id = ? ORDER BY starred_at DESC",
             (user_id,),
         ).fetchall()
+    return _starred_payloads(rows)
+
+
+def _starred_payloads(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
     result = []
     for row in rows:
         item = json.loads(row["payload"])
@@ -425,6 +431,35 @@ def _list_stars(kind: str, user_id: str) -> list[dict[str, Any]]:
 
 async def list_stars(kind: str, user_id: str) -> list[dict[str, Any]]:
     return await _run(lambda: _list_stars(kind, user_id))
+
+
+def _album_page(
+    user_id: str, kind: str, size: int, offset: int, genre: str
+) -> list[dict[str, Any]]:
+    order = "starred_at DESC, album_id"
+    if kind == "alphabeticalByName":
+        order = f"album_sort_key(json_extract(payload, '$.name')), {order}"
+    elif kind == "alphabeticalByArtist":
+        order = f"album_sort_key(json_extract(payload, '$.artist')), {order}"
+    where = "user_id = ?"
+    params: list[Any] = [user_id]
+    if kind == "byGenre" and genre:
+        where += " AND album_sort_key(json_extract(payload, '$.genre')) = ?"
+        params.append(genre.lower())
+    with _connect() as conn:
+        # SQLite's built-in lower() only handles ASCII.
+        conn.create_function("album_sort_key", 1, lambda value: str(value or "").lower())
+        rows = conn.execute(
+            f"SELECT payload, starred_at FROM saved_albums WHERE {where}"
+            f" ORDER BY {order} LIMIT ? OFFSET ?", (*params, size, offset),
+        ).fetchall()
+    return _starred_payloads(rows)
+
+
+async def album_page(
+    user_id: str, kind: str, size: int, offset: int, genre: str
+) -> list[dict[str, Any]]:
+    return await _run(lambda: _album_page(user_id, kind, size, offset, genre))
 
 
 # --- playlists --------------------------------------------------------------
@@ -475,7 +510,7 @@ def _playlists_for(user_id: str) -> list[dict[str, Any]]:
         # Keep metadata and entries in the same snapshot during concurrent edits.
         conn.execute("BEGIN")
         rows = conn.execute(
-            "SELECT * FROM playlists WHERE user_id = ? ORDER BY updated_at DESC", (user_id,)
+            "SELECT * FROM playlists WHERE user_id = ? ORDER BY updated_at DESC, rowid", (user_id,)
         )
         playlists = {row["id"]: dict(row, entry=[]) for row in rows}
         if playlists:
@@ -492,6 +527,27 @@ def _playlists_for(user_id: str) -> list[dict[str, Any]]:
 
 async def playlists_for(user_id: str) -> list[dict[str, Any]]:
     return await _run(lambda: _playlists_for(user_id))
+
+
+def _playlist_summaries(user_id: str) -> list[dict[str, Any]]:
+    with _connect() as conn:
+        # Preserve the full response's int(value or 0) treatment of legacy durations.
+        conn.create_function("duration_seconds", 1, lambda value: int(value or 0))
+        rows = conn.execute(
+            """SELECT p.*, COUNT(i.position) AS songCount,
+                      SUM(duration_seconds(json_extract(i.payload, '$.duration'))) AS duration,
+                      (SELECT first.payload -> '$.coverArt' FROM playlist_items first
+                       WHERE first.playlist_id = p.id ORDER BY first.position LIMIT 1) AS cover_json
+               FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id = p.id
+               WHERE p.user_id = ? GROUP BY p.id ORDER BY p.updated_at DESC, p.rowid""",
+            (user_id,),
+        )
+        return [dict(row, coverArt=json.loads(row["cover_json"]) if row["cover_json"] else None)
+                for row in rows]
+
+
+async def playlist_summaries(user_id: str) -> list[dict[str, Any]]:
+    return await _run(lambda: _playlist_summaries(user_id))
 
 
 def _playlist_items(playlist_id: str) -> list[dict[str, Any]]:
@@ -537,20 +593,22 @@ def _update_playlist(
             return
         if remove_indexes:
             removed = set(remove_indexes)
-            items = conn.execute(
-                "SELECT track_id, payload FROM playlist_items WHERE playlist_id = ? ORDER BY position",
+            positions = [row[0] for row in conn.execute(
+                "SELECT position FROM playlist_items WHERE playlist_id = ? ORDER BY position",
                 (playlist_id,),
-            )
-            remaining = [item for index, item in enumerate(items) if index not in removed]
-            conn.execute("DELETE FROM playlist_items WHERE playlist_id = ?", (playlist_id,))
+            )]
             conn.executemany(
-                "INSERT INTO playlist_items (playlist_id, position, track_id, payload)"
-                " VALUES (?, ?, ?, ?)",
-                (
-                    (playlist_id, position, item["track_id"], item["payload"])
-                    for position, item in enumerate(remaining)
-                ),
+                "DELETE FROM playlist_items WHERE playlist_id = ? AND position = ?",
+                ((playlist_id, positions[index]) for index in removed if 0 <= index < len(positions)),
             )
+            # Compact only moved keys. Left shifts run in ascending order so
+            # each destination has been vacated before its unique key is reused.
+            remaining = (pos for index, pos in enumerate(positions) if index not in removed)
+            shifts = [(new, playlist_id, old) for new, old in enumerate(remaining) if new != old]
+            move = "UPDATE playlist_items SET position = ? WHERE playlist_id = ? AND position = ?"
+            conn.executemany(move, (shift for shift in shifts if shift[0] < shift[2]))
+            # Imported negative positions can also require right shifts.
+            conn.executemany(move, (shift for shift in reversed(shifts) if shift[0] > shift[2]))
         if add_ids:
             position = conn.execute(
                 "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?",

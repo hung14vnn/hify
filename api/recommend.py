@@ -16,6 +16,7 @@ from typing import Any
 
 import db
 from models import album_from_spotify, artist_from_spotify, song_from_yt
+from providers import start_lookup
 from providers.spotapi_client import SpotApiClient
 from providers.ytmusic_stream_service import YTMusicStreamService
 
@@ -100,7 +101,18 @@ class Affinity:
     known_artists: set[str] = field(default_factory=set)
 
 
+_pending_affinity: dict[str, asyncio.Task[Affinity]] = {}
+
+
 async def _affinity(user_id: str) -> Affinity:
+    # Concurrent Home shelves share a read. A later request sees new plays and likes.
+    task = _pending_affinity.get(user_id)
+    if task is None:
+        task = start_lookup(_pending_affinity, user_id, _build_affinity(user_id))
+    return await asyncio.shield(task)
+
+
+async def _build_affinity(user_id: str) -> Affinity:
     now = int(time.time())
     plays = await db.history_plays(user_id, now - HISTORY_DAYS * 86400)
     liked_songs = await db.list_stars("song", user_id)
