@@ -166,7 +166,7 @@
 				</span>
 				{#key song.id}
 					<span class="meta" data-flip="meta" in:textSwap={{ dx: 5, duration: 220 }}>
-						<span class="title" data-np-title><MarqueeText text={song.title} syncKey="np-title" /></span>
+						<span class="title" data-np-title><MarqueeText text={song.title} syncKey="np-title" active={!ui.nowPlaying} /></span>
 						<span class="artist ellipsis" data-np-artist>{artistName(song)}</span>
 					</span>
 				{/key}
@@ -206,7 +206,6 @@
 		height: 56px;
 		touch-action: pan-y;
 		user-select: none;
-		will-change: transform;
 		transition: transform var(--dur, 0.5s) var(--ease, ease);
 	}
 	.mini.compact {
@@ -223,7 +222,6 @@
 		box-shadow:
 			0 6px 24px rgb(0 0 0 / 0.16),
 			inset 0 0 0 0.5px var(--hairline);
-		will-change: transform;
 		transition: transform var(--dur, 0.5s) var(--ease, ease);
 	}
 	.mini.compact .bg {

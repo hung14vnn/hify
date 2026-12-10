@@ -106,6 +106,7 @@ interface NextPreparation {
 
 interface BlobJob {
 	id: string;
+	attempt: number;
 	abort: AbortController;
 	/** Aborted by our own timeout (a failure), as opposed to superseded or unloaded. */
 	timedOut: boolean;
@@ -160,11 +161,12 @@ const NO_DATA_RETRY_MS = 6_000;
 const STALL_LATE_MS = 5_000;
 
 /**
- * Download the whole next track into RAM this early. Non-YouTube tracks on high-bitrate
- * formats can be 10 MB+; in iOS background networking is throttled, so give them ample
- * time (up to 5 min) before the current track ends.
+ * Download the whole next track into RAM once this many seconds remain. Non-YouTube
+ * tracks on high-bitrate formats can be 10 MB+; 90 s covers a typical track even on a
+ * slow link. Must stay above STREAM_STANDBY_LEAD_S: below it, the standby stream would
+ * preempt and abort the download on every track.
  */
-const BLOB_LEAD_S = 300;
+const BLOB_LEAD_S = 90;
 /**
  * Same, for YouTube tracks (`yt-` ids), whose cold resolve is slow and whose first
  * attempt may fail at a proxy timeout (~80 s observed), so they need room for retries.
@@ -403,6 +405,8 @@ class Player {
 	private durationCap = 0;
 	/** Playback is wanted: set by a play request, cleared by a pause that isn't a track change. */
 	private playRequested = false;
+	/** Superseded play promises must not change a newer transport decision on the same track. */
+	private playAttempt = 0;
 	/** Playback failed while the page was hidden: retry once it is visible again. */
 	private resumeWhenVisible = false;
 	/** Track already reloaded once after a media error. */
@@ -517,7 +521,14 @@ class Player {
 	 */
 	private bindElement(a: HTMLAudioElement) {
 		a.addEventListener('play', () => {
-			if (this.audio !== a) return;
+			if (this.audio !== a || a.paused || this.switching) return;
+			// WebKit can restart the element directly when headphones reconnect.
+			if (!this.interruptions.acceptPlay(this.playRequested)) return;
+			if (!this.playRequested) {
+				this.playAttempt++;
+				this.playRequested = true;
+				this.armStallCheck();
+			}
 			// `play` only means playback was asked for: a cold stream has no audio yet and
 			// iOS delivers it seconds later. Reporting it as playing here left the UI
 			// (equalizer, buttons) claiming playback over silence; `playing` marks the
@@ -528,7 +539,7 @@ class Player {
 			this.singleTab.announcePlaying();
 		});
 		a.addEventListener('pause', () => {
-			if (this.audio !== a) return;
+			if (this.audio !== a || !a.paused) return;
 			this.playing = false;
 			// Paused by the system right after a track started in the background, not by
 			// us (our pauses clear playRequested first) and not a natural end: Android
@@ -554,8 +565,10 @@ class Player {
 			// If the active track is streaming and starving for data, cancel the next track's
 			// background blob download so the active stream gets all available bandwidth.
 			if (!this.playingOffline && this.blobJob) {
-				logPlayback('blob-cancel', `id=${this.blobJob.id} active stream waiting`);
-				this.blobJob.abort.abort();
+				const job = this.blobJob;
+				logPlayback('blob-cancel', `id=${job.id} active stream waiting`);
+				this.blobFailure = { id: job.id, count: job.attempt, at: performance.now(), final: false };
+				job.abort.abort();
 				this.blobJob = null;
 			}
 			if (this.playRequested && a.readyState >= HAVE_FUTURE_DATA) this.play();
@@ -566,7 +579,7 @@ class Player {
 			if (this.playRequested) this.buffering = true;
 		});
 		a.addEventListener('playing', () => {
-			if (this.audio !== a) return;
+			if (this.audio !== a || a.paused) return;
 			this.playing = true;
 			this.playingSince = performance.now();
 			// Starting to play is progress: a slow start (the clock still at the load
@@ -745,8 +758,9 @@ class Player {
 		if (!this.audio.src || this.audio.error || this.errorHandledToken === this.loadToken) {
 			this.errorRetriedFor = null;
 			this.errorSkips = 0;
+			this.output?.resume(true);
 			this.load(this.index, true, this.time);
-		} else this.play();
+		} else this.play(true);
 	}
 
 	/** Re-resolve the current track at the same position (e.g. new quality). */
@@ -759,6 +773,7 @@ class Player {
 
 	pause() {
 		logPlayback('pause-request');
+		this.playAttempt++;
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
 		this.buffering = false;
@@ -1636,13 +1651,13 @@ class Player {
 		}
 
 		prep.warm?.abort();
-		const job: BlobJob = { id: next.id, abort: new AbortController(), timedOut: false };
+		const attempt = (failure?.count ?? 0) + 1;
+		const job: BlobJob = { id: next.id, attempt, abort: new AbortController(), timedOut: false };
 		this.blobJob = job;
 		const timeout = setTimeout(() => {
 			job.timedOut = true;
 			job.abort.abort();
 		}, BLOB_FETCH_TIMEOUT_MS);
-		const attempt = (failure?.count ?? 0) + 1;
 		logPlayback('blob-start', `id=${next.id} "${next.title}" attempt=${attempt}`);
 		try {
 			const source = this.fullStream(next);
@@ -1705,16 +1720,17 @@ class Player {
 		}
 	}
 
-	private play() {
+	private play(fromTransport = false) {
+		const attempt = ++this.playAttempt;
 		this.playRequested = true;
-		this.output?.resume();
+		this.output?.resume(fromTransport);
 		this.armStallCheck();
 		const token = this.loadToken;
 		this.audio.play().then(() => {
 			// A resolved promise means playback was accepted; reflect that immediately
 			// in the controls once the element actually holds audio. A cold stream can
 			// accept play() while it still has nothing to decode.
-			if (token === this.loadToken && !this.audio.paused) {
+			if (token === this.loadToken && attempt === this.playAttempt && !this.audio.paused) {
 				if (this.audio.readyState < HAVE_FUTURE_DATA) {
 					this.buffering = true;
 					return;
@@ -1726,8 +1742,8 @@ class Player {
 			}
 		}).catch((e: unknown) => {
 			logPlayback('play-rejected', e instanceof DOMException ? `${e.name}: ${e.message}` : String(e));
-			// A track change interrupted this play(); the new source's `canplay` owns it now.
-			if (token !== this.loadToken) return;
+			// A pause, newer play, or track change has superseded this request.
+			if (token !== this.loadToken || attempt !== this.playAttempt) return;
 			// The source itself is unplayable: that is a track error, not a refused
 			// autoplay. Send it through the retry/skip flow so a queue left playing with
 			// the screen off keeps going.
@@ -1747,12 +1763,13 @@ class Player {
 		});
 	}
 
-	/** iOS may end another app's audio interruption while this page is hidden. */
+	/**
+	 * iOS may end another app's audio interruption (or bring AirPods back) while this
+	 * page is hidden. Play right away even then: a backgrounded page may not get
+	 * another visibility change until the user comes back, which is exactly when the
+	 * music seems lost. play() itself falls back to resumeWhenVisible if refused.
+	 */
 	private resumeAfterInterruption() {
-		if (document.hidden) {
-			this.resumeWhenVisible = true;
-			return;
-		}
 		this.play();
 	}
 
@@ -2202,6 +2219,7 @@ class Player {
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
 		this.buffering = false;
+		this.interruptions.userPause();
 		this.audio.pause();
 		this.audio.removeAttribute('src');
 		this.audio.load();

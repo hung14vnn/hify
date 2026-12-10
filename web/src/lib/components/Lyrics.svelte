@@ -1,8 +1,9 @@
 <script lang="ts">
+	import { onMount } from "svelte";
 	import { getLyrics } from "../api";
 	import { getPlayer } from "../player.svelte";
 	import { artistName } from "../format";
-	import type { Lyrics } from "../types";
+	import type { Lyrics, Song } from "../types";
 	import WordSyncedLyrics from "./WordSyncedLyrics.svelte";
 
 	const player = getPlayer();
@@ -10,46 +11,69 @@
 		visible = true,
 		onavailability = () => {},
 	}: { visible?: boolean; onavailability?: (has: boolean) => void } = $props();
-	let lyrics = $state<Lyrics | null>(null);
-	let loading = $state(false);
+	// undefined while pending, null when the server has no lyrics for this track.
+	let lyrics = $state<Lyrics | null>();
 	let container: HTMLDivElement | undefined = $state();
 	let userScrolledAt = 0;
 	/** null = still trying am-lyrics, true = showing it, false = use the server's lyrics. */
 	let wordSynced = $state<boolean | null>(null);
 	/** True while actual lyric content is on screen (drives the player's auto-hide). */
-	let available = $state(false);
+	const available = $derived(wordSynced === true || !!lyrics?.lines.length);
+	const showFallback = $derived(wordSynced === false || (wordSynced === null && lyrics !== undefined));
+	let pageVisible = $state(true);
+	const activePanel = $derived(visible && pageVisible);
+	onMount(() => {
+		const update = () => (pageVisible = !document.hidden);
+		update();
+		document.addEventListener("visibilitychange", update);
+		return () => document.removeEventListener("visibilitychange", update);
+	});
 	// While a karaoke version plays, the lyrics are still the original's (and don't
 	// reload when it swaps in).
-	const song = $derived(player.lyricsSong);
-
-	// Reset per track; am-lyrics gets the first try.
+	let song = $state.raw<Song | null>(null);
 	$effect(() => {
-		void song?.id;
-		lyrics = null;
+		const current = player.lyricsSong;
+		if (activePanel) song = current ?? null;
+		else if (song?.id !== current?.id) song = null;
+	});
+
+	// Give quick word lyrics first choice, then request server lyrics once for this track.
+	let fallbackSong = $state.raw<Song | null>(null);
+	const songId = $derived(song?.id);
+	$effect(() => {
+		void songId;
+		lyrics = undefined;
 		wordSynced = null;
-		available = false;
+		fallbackSong = null;
 	});
 
 	$effect(() => {
-		onavailability(available);
+		if (visible) onavailability(available);
 	});
 
-	// Only ask the server once am-lyrics has reported it has nothing for this track.
 	$effect(() => {
-		if (!song || wordSynced !== false) return;
+		const track = song;
+		if (!activePanel || !track || wordSynced === true || fallbackSong) return;
+		if (wordSynced === false) {
+			fallbackSong = track;
+			return;
+		}
+		const timer = setTimeout(() => (fallbackSong = track), 1000);
+		return () => clearTimeout(timer);
+	});
+
+	$effect(() => {
+		if (!fallbackSong) return;
 		let cancelled = false;
-		loading = true;
-		getLyrics(song).then((l) => {
+		getLyrics(fallbackSong).then((l) => {
 			if (cancelled) return;
 			lyrics = l;
-			available = !!l?.lines.length;
-			loading = false;
 		});
 		return () => (cancelled = true);
 	});
 
 	const active = $derived.by(() => {
-		if (!lyrics?.synced) return -1;
+		if (!activePanel || !showFallback || !lyrics?.synced) return -1;
 		const ms = player.currentTime * 1000 + 250;
 		let idx = -1;
 		for (let i = 0; i < lyrics.lines.length; i++) {
@@ -69,7 +93,7 @@
 		if (!el) return;
 		container.scrollTo({
 			top: el.offsetTop - container.clientHeight * 0.3,
-			behavior: "smooth",
+			behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
 		});
 	});
 </script>
@@ -77,7 +101,7 @@
 <div class="lyrics-root">
 	{#if song && wordSynced !== false}
 		{#key song.id}
-			<div class="word-synced">
+			<div class="word-synced" hidden={showFallback}>
 				<WordSyncedLyrics
 					title={song.title}
 					artist={artistName(song)}
@@ -88,16 +112,17 @@
 						0}
 					currentTimeSeconds={player.currentTime}
 					isPlaying={player.playing && !player.buffering}
-					active={visible}
+					active={activePanel}
 					isrc={song.isrc?.[0] ?? ""}
 					onseek={(s) => player.seek(s)}
 					onunavailable={() => (wordSynced = false)}
-					onavailable={() => (available = true)}
+					onavailable={() => (wordSynced = true)}
 					maxFps={15}
 				/>
 			</div>
 		{/key}
-	{:else}
+	{/if}
+	{#if !song || showFallback}
 		<div
 			class="lyrics"
 			role="region"
@@ -106,9 +131,9 @@
 			onwheel={() => (userScrolledAt = Date.now())}
 			ontouchmove={() => (userScrolledAt = Date.now())}
 		>
-			{#if loading}
+			{#if song && lyrics === undefined}
 				<p class="status">Loading lyrics…</p>
-			{:else if !lyrics}
+			{:else if !lyrics?.lines.length}
 				<p class="status">Lyrics aren’t available for this song.</p>
 			{:else if lyrics.synced}
 				{#each lyrics.lines as line, i}

@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { untrack } from "svelte";
+	import { onMount } from "svelte";
 	import {
-		allNow,
 		APPLE_MUSIC_GENRES,
+		PLAYLIST_SUMMARIES,
 		cachedNow,
 		getAlbumList,
 		getDailyMixes,
@@ -23,7 +23,6 @@
 	import AlbumCard from "../components/AlbumCard.svelte";
 	import ArtistCard from "../components/ArtistCard.svelte";
 	import MixCard from "../components/MixCard.svelte";
-	import ErrorState from "../components/ErrorState.svelte";
 	import Icon from "../components/Icon.svelte";
 	import ProfileButton from "../components/ProfileButton.svelte";
 	import PlaylistCard from "../components/PlaylistCard.svelte";
@@ -54,17 +53,8 @@
 	// frequent shares Browse's cache key; random gets its own so the two tabs differ.
 	// Revisited in the same session, everything below is a plain value, so the page paints
 	// its last state in the same frame and only re-renders where the server differs.
-	type Shelves = { frequent: Album[]; random: Album[] };
-	function load(): Maybe<Shelves> {
-		const shelves = allNow([
-			optional(cachedNow("browse:frequent", () => getAlbumList("frequent", 20))),
-			optional(cachedNow("home:random", () => getAlbumList("random", 20))),
-		]);
-		const assemble = ([frequent, random]: [Album[], Album[]]) => ({ frequent, random });
-		return shelves instanceof Promise ? shelves.then(assemble) : assemble(shelves);
-	}
-
-	let data = $state(load());
+	const frequent = optional(cachedNow("browse:frequent", () => getAlbumList("frequent", 20)));
+	const random = optional(cachedNow("home:random", () => getAlbumList("random", 20)));
 
 	// Recently played and favorites change often: shown from the cached copy at once and
 	// swapped when the server differs. Picks are meant to be random every visit. None of
@@ -86,14 +76,14 @@
 		),
 	);
 	let starredAll = $state<Maybe<{ artists: Artist[]; albums: Album[]; songs: Song[] }>>(
-		cachedNow("home:starred-all", () => getStarred().catch(() => ({ artists: [], albums: [], songs: [] })), {
+		cachedNow("library:starred", getStarred, {
 			fresh: 0,
 			refresh: (res) => (starredAll = res),
 		}),
 	);
 	let myPlaylists = $state(
 		optional(
-			cachedNow("home:my-playlists", () => getPlaylists(), {
+			cachedNow(PLAYLIST_SUMMARIES, getPlaylists, {
 				fresh: 0,
 				refresh: (list) => (myPlaylists = list),
 			}),
@@ -204,6 +194,8 @@
 	);
 
 	const ready = $state<{
+		frequent?: Album[];
+		random?: Album[];
 		recent?: Song[];
 		starred?: Album[];
 		starredAll?: { songs: Song[]; albums: Album[]; artists: Artist[] };
@@ -238,6 +230,8 @@
 			} else ready[key] = source;
 		});
 	}
+	follow("frequent", () => frequent);
+	follow("random", () => random);
 	follow("recent", () => recent);
 	follow("starred", () => starred);
 	follow("starredAll", () => starredAll);
@@ -254,24 +248,6 @@
 	follow("todayMixes", () => todayMixes);
 	follow("forYou", () => forYou);
 
-	const firstData = untrack(() => data);
-	let shelves = $state<Shelves | null>(firstData instanceof Promise ? null : firstData);
-	let shelvesError = $state<unknown>(null);
-	$effect(() => {
-		const source = data;
-		shelvesError = null;
-		if (source instanceof Promise) {
-			source.then(
-				(value) => {
-					if (data === source) shelves = value;
-				},
-				(error) => {
-					if (data === source) shelvesError = error;
-				},
-			);
-		} else shelves = source;
-	});
-
 	function forYouSection(kind: RecommendationShelf["kind"]): Section | null {
 		const shelf = ready.forYou?.find((s) => s.kind === kind);
 		if (!shelf) return null;
@@ -287,14 +263,13 @@
 		return a.every((x) => ids.has(x.id));
 	}
 
-	function plan(d: Shelves | null): Section[] {
+	function plan(): Section[] {
 		const list = (key: string, title: string, songs?: Song[], subtitle?: string, seeAll?: string): Section | null =>
 			songs?.length ? { key, title, subtitle, kind: "list", songs, seeAll } : null;
 		const albums = (key: string, title: string, items?: Album[], seeAll?: string): Section | null =>
 			items?.length ? { key, title, kind: "albums", albums: items, seeAll } : null;
 		// Show the local-library shelves only when they actually differ from starred
 		// albums (on hify without a local library they mirror starred).
-		const hasDistinctLibrary = !!d?.frequent.length && !sameAlbumSet(d.frequent, ready.starred);
 		const forYouSongs = forYouSection("song");
 		const forYouArtists = forYouSection("artist");
 		const forYouAlbums = forYouSection("album");
@@ -361,15 +336,25 @@
 					}
 				: null,
 			albums("starred", "Favorite Albums", ready.starred, "#/albums"),
-			...(hasDistinctLibrary
-				? [albums("frequent", "Heavy Rotation", d!.frequent), albums("random", "Rediscover", d!.random, "#/albums")]
-				: []),
+			sameAlbumSet(ready.frequent, ready.starred) ? null : albums("frequent", "Heavy Rotation", ready.frequent),
+			sameAlbumSet(ready.random, ready.starred) ? null : albums("random", "Rediscover", ready.random, "#/albums"),
 			ready.popularPlaylists?.length
 				? { key: "playlists", title: "Popular Playlists", kind: "playlists", playlists: ready.popularPlaylists }
 				: null,
 		];
 		return candidates.filter((s): s is Section => !!s);
 	}
+
+	// Swipe pages follow the primary input even when a mouse window is narrow.
+	const hoverQuery = typeof matchMedia === "function" ? matchMedia("(hover: none)") : null;
+	let touchPicks = $state(hoverQuery?.matches ?? false);
+	onMount(() => {
+		if (!hoverQuery) return;
+		const update = () => (touchPicks = hoverQuery.matches);
+		update();
+		hoverQuery.addEventListener("change", update);
+		return () => hoverQuery.removeEventListener("change", update);
+	});
 
 	function mobilePages(list: Song[]): Song[][] {
 		const pages: Song[][] = [];
@@ -398,18 +383,22 @@
 					><Icon name="play" size={14} />Play</button
 				>
 			</div>
-			<div class="pad picks-list desktop-picks">
-				<TrackList songs={list} showAlbum={false} />
-			</div>
-			<div class="pad mobile-picks">
-				<div class="mobile-picks-scroller">
-					{#each mobilePages(list) as page, i}
-						<div class="mobile-picks-page" class:last={i === mobilePages(list).length - 1}>
-							<TrackList songs={page} showAlbum={false} />
-						</div>
-					{/each}
+			{#if touchPicks}
+				{@const pages = mobilePages(list)}
+				<div class="pad mobile-picks">
+					<div class="mobile-picks-scroller">
+						{#each pages as page, i}
+							<div class="mobile-picks-page" class:last={i === pages.length - 1}>
+								<TrackList songs={page} showAlbum={false} />
+							</div>
+						{/each}
+					</div>
 				</div>
-			</div>
+			{:else}
+				<div class="pad picks-list desktop-picks">
+					<TrackList songs={list} showAlbum={false} />
+				</div>
+			{/if}
 		</section>
 	{/if}
 {/snippet}
@@ -493,16 +482,9 @@
 	</div>
 	<p class="greet muted"></p>
 
-	{#if shelvesError}
-		<ErrorState error={shelvesError} retry={() => (data = load())} />
-	{:else if !shelves}
-		<div class="spinner"></div>
-	{/if}
-	{#if shelves || shelvesError}
-		{#each plan(shelves) as s (s.key)}
-			{@render section(s)}
-		{/each}
-	{/if}
+	{#each plan() as s (s.key)}
+		{@render section(s)}
+	{/each}
 </div>
 
 <style>
@@ -622,22 +604,7 @@
 		font-size: 13px;
 	}
 	.mobile-picks {
-		display: none;
 		overflow: hidden;
-	}
-	/*
-	 * Sideways paging is for touch (swipe). A narrow desktop window has no swipe
-	 * and the scroller hides its scrollbar, so pointer devices keep the vertical
-	 * list instead of a row they cannot move.
-	 */
-	@media (hover: none) {
-		.desktop-picks {
-			display: none;
-		}
-
-		.mobile-picks {
-			display: block;
-		}
 	}
 	/* two columns of rows on wide screens, like Apple Music's song shelves */
 	@media (min-width: 1100px) {
@@ -667,6 +634,10 @@
 		scroll-snap-align: start;
 	}
 
+	/* Swipe pages beyond the first are already offscreen when the shelf mounts. */
+	.mobile-picks-page:not(:first-child) :global(.tracks > .row) {
+		animation: none;
+	}
 	.mobile-picks-page.last {
 		flex-basis: 100%;
 	}

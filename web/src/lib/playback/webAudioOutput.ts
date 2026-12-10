@@ -22,6 +22,8 @@ const FADE_SHAPE = 1.5;
  * nonstop, keeping the audio hardware open and the CPU out of deep sleep.
  */
 const IDLE_SUSPEND_MS = 10_000;
+// The element can restart before iOS finishes restoring the headphone route.
+const DEVICE_RETRY_MS = [250, 500, 1000, 2000, 4000];
 
 type AudioContextCtor = typeof AudioContext;
 
@@ -122,6 +124,10 @@ export class WebAudioOutput {
 	private readonly unlockEvents = ['pointerdown', 'touchend', 'keydown'] as const;
 	private readonly elements = new Set<HTMLMediaElement>();
 	private idleTimer: ReturnType<typeof setTimeout> | undefined;
+	private retryTimer: ReturnType<typeof setTimeout> | undefined;
+	private retryIndex = 0;
+	private pendingResume?: { explicit: boolean };
+	private disposed = false;
 
 	/**
 	 * `wantsSound()`: the player means to be playing, so a suspended context is resumed.
@@ -283,22 +289,55 @@ export class WebAudioOutput {
 	}
 
 	/** Called next to every `audio.play()`; inside a tap this is what unlocks the context. */
-	resume() {
+	resume(fromTransport = false) {
+		void this.tryResume(fromTransport ? 'user' : 'play');
+	}
+
+	private async tryResume(trigger: 'automatic' | 'play' | 'user' = 'automatic') {
+		if (this.disposed || this.ctx.state === 'closed') return;
 		clearTimeout(this.idleTimer);
+		// Safari may leave a resume pending until activation. A fresh transport Play
+		// or DOM gesture must call resume() itself, even after the player tried.
+		if (this.pendingResume && (trigger === 'automatic' || (trigger === 'play' && this.pendingResume.explicit))) return;
+		if (trigger !== 'automatic') this.clearDeviceRetry();
 		this.kickAudioDevice();
 		if (this.ctx.state === 'running') return;
-		this.ctx
-			.resume()
-			.then(() => {
-				this.kickAudioDevice();
-			})
-			.catch((e: unknown) => {
-				logPlayback('webaudio-resume-failed', String(e));
-				this.armUnlock();
-			});
+		const attempt = { explicit: trigger !== 'automatic' };
+		this.pendingResume = attempt;
+		this.armUnlock();
+		try {
+			await this.ctx.resume();
+			if (this.pendingResume === attempt) this.kickAudioDevice();
+		} catch (e) {
+			if (this.pendingResume !== attempt) return;
+			logPlayback('webaudio-resume-failed', String(e));
+			if (!(e instanceof DOMException && e.name === 'InvalidStateError')) {
+				// For autoplay refusals, wait for the next explicit play or gesture.
+				this.retryIndex = DEVICE_RETRY_MS.length;
+				return;
+			}
+			const delay = DEVICE_RETRY_MS[this.retryIndex];
+			if (delay === undefined || !this.wantsSound() || !this.anyElementPlaying()) return;
+			this.retryIndex++;
+			this.retryTimer = setTimeout(() => {
+				this.retryTimer = undefined;
+				if (this.wantsSound() && this.anyElementPlaying()) void this.tryResume();
+			}, delay);
+		} finally {
+			if (this.pendingResume === attempt) this.pendingResume = undefined;
+		}
+	}
+
+	private clearDeviceRetry() {
+		clearTimeout(this.retryTimer);
+		this.retryTimer = undefined;
+		this.retryIndex = 0;
 	}
 
 	dispose() {
+		this.disposed = true;
+		this.pendingResume = undefined;
+		this.clearDeviceRetry();
 		clearTimeout(this.idleTimer);
 		for (const el of this.elements) {
 			el.removeEventListener('play', this.onElementPlay);
@@ -311,7 +350,7 @@ export class WebAudioOutput {
 	}
 
 	private unlock = () => {
-		this.resume();
+		void this.tryResume('user');
 		if (this.ctx.state === 'running') {
 			for (const type of this.unlockEvents) document.removeEventListener(type, this.unlock, true);
 		}
@@ -319,10 +358,15 @@ export class WebAudioOutput {
 
 	// iOS suspends (or 'interrupts') the context for calls, Siri and sometimes the
 	// lock screen; the element keeps "playing" in silence. Ask for it back.
-	private onElementPlay = () => this.resume();
+	private onElementPlay = () => {
+		if (this.retryTimer !== undefined) return;
+		this.clearDeviceRetry();
+		void this.tryResume();
+	};
 
 	/** An element stopped: once none plays for a while, let the context sleep. */
 	private onElementIdle = () => {
+		if (!this.anyElementPlaying()) this.clearDeviceRetry();
 		clearTimeout(this.idleTimer);
 		this.idleTimer = setTimeout(() => {
 			const silent = [...this.elements].every((el) => el.paused);
@@ -338,20 +382,22 @@ export class WebAudioOutput {
 
 	private onStateChange = () => {
 		logPlayback('webaudio-state', this.ctx.state);
-		if (this.ctx.state === 'running' && this.wantsSound()) {
-			this.kickAudioDevice();
+		if (this.ctx.state === 'running') {
+			this.pendingResume = undefined;
+			this.clearDeviceRetry();
+			if (this.wantsSound()) this.kickAudioDevice();
 			return;
 		}
 		// With every element paused there is nothing to render; iOS answers
 		// InvalidStateError ("Failed to start the audio device") and the log fills
 		// with noise. play() resumes the context when the next track begins.
 		if (
-			this.ctx.state !== 'running' &&
+			this.retryIndex === 0 &&
 			this.ctx.state !== 'closed' &&
 			this.wantsSound() &&
 			this.anyElementPlaying()
 		)
-			this.resume();
+			void this.tryResume();
 	};
 
 	/** At least one attached element is actually playing. */

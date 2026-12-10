@@ -1,5 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity';
-import { addToPlaylist, cached, createPlaylist, getPlaylists, getStarred, getUser, rememberUsername, setStarred, type UserInfo } from './api';
+import { addToPlaylist, cached, createPlaylist, getPlaylists, getSession, getStarred, getUser, PLAYLIST_SUMMARIES, rememberUsername, setStarred, type UserInfo } from './api';
 import type { Album, Artist, Playlist, Song } from './types';
 
 export interface MenuItem {
@@ -100,8 +100,18 @@ class UI {
 		return this.loved[item.id] ?? (this.starredIds.has(item.id) || (!this.starredLoaded && !!item.starred));
 	}
 
+	resetLibrary() {
+		this.me = null;
+		this.playlists = [];
+		this.loved = {};
+		this.starredIds.clear();
+		this.starredLoaded = false;
+	}
+
 	async refreshStarred() {
+		const owner = getSession();
 		const apply = (s: Awaited<ReturnType<typeof getStarred>>) => {
+			if (owner !== getSession()) return;
 			this.starredIds.clear();
 			for (const item of [...s.songs, ...s.albums, ...s.artists]) this.starredIds.add(item.id);
 			this.starredLoaded = true;
@@ -115,59 +125,72 @@ class UI {
 	}
 
 	async toggleLove(kind: 'song' | 'album' | 'artist', item: Song | Album | Artist) {
+		const owner = getSession();
 		const next = !this.isLoved(item);
 		this.loved[item.id] = next;
 		try {
 			await setStarred(kind, item.id, next);
+			if (owner !== getSession()) return;
 			if (next) this.starredIds.add(item.id);
 			else this.starredIds.delete(item.id);
 			this.showToast(next ? 'Added to Favorites' : 'Removed from Favorites');
 		} catch {
+			if (owner !== getSession()) return;
 			this.loved[item.id] = !next;
 			this.showToast('Couldn’t update Favorites');
 		}
 	}
 
 	async loadMe() {
+		const owner = getSession();
 		try {
-			this.me = await getUser();
+			const me = await getUser();
+			if (owner !== getSession()) return;
+			this.me = me;
 			// Sessions signed in before usernames were kept: offline storage needs one.
-			rememberUsername(this.me?.username);
+			rememberUsername(me?.username);
 		} catch {
 			/* profile info is non-essential */
 		}
 	}
 
 	async refreshPlaylists() {
+		const owner = getSession();
+		const apply = (playlists: Playlist[]) => {
+			if (owner === getSession()) this.playlists = playlists;
+		};
 		try {
-			this.playlists = await cached('playlists', getPlaylists, {
-				fresh: 0,
-				refresh: (p) => (this.playlists = p)
-			});
+			apply(await cached(PLAYLIST_SUMMARIES, getPlaylists, { fresh: 0, refresh: apply }));
 		} catch {
 			/* keep previous list */
 		}
 	}
 
 	async addSongsToPlaylist(playlist: Playlist, songs: Song[]) {
+		const owner = getSession();
 		try {
 			await addToPlaylist(playlist.id, songs);
+			if (owner !== getSession()) return;
 			this.showToast(`Added to “${playlist.name}”`);
 			this.refreshPlaylists();
 		} catch {
+			if (owner !== getSession()) return;
 			this.showToast('Couldn’t add to playlist');
 		}
 	}
 
 	async createPlaylistWith(name: string, songs: Song[]) {
+		const owner = getSession();
 		try {
 			await createPlaylist(
 				name,
 				songs.map((s) => s.id)
 			);
+			if (owner !== getSession()) return;
 			this.showToast(`Created “${name}”`);
 			await this.refreshPlaylists();
 		} catch {
+			if (owner !== getSession()) return;
 			this.showToast('Couldn’t create playlist');
 		}
 	}

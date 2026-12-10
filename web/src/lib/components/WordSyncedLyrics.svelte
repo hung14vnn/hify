@@ -1,3 +1,40 @@
+<script module lang="ts">
+	const AM_LYRICS_CDN_URL =
+		"https://cdn.jsdelivr.net/npm/@uimaxbai/am-lyrics/dist/src/am-lyrics.min.js";
+
+	let cdnPromise: Promise<void> | null = null;
+
+	function loadAmLyrics(): Promise<void> {
+		if (typeof window === "undefined") return Promise.resolve();
+		if (customElements.get("am-lyrics")) return Promise.resolve();
+		if (cdnPromise) return cdnPromise;
+
+		cdnPromise = new Promise<void>((resolve, reject) => {
+			const whenDefined = () =>
+				customElements
+					.whenDefined("am-lyrics")
+					.then(() => resolve(), reject);
+
+			const script = document.createElement("script");
+			script.type = "module";
+			script.src = AM_LYRICS_CDN_URL;
+			script.crossOrigin = "anonymous";
+			script.dataset.amLyricsCdn = "true";
+
+			script.onload = whenDefined;
+			script.onerror = () => {
+				cdnPromise = null;
+				script.remove();
+				reject(new Error("Failed to load am-lyrics from jsDelivr"));
+			};
+
+			document.head.appendChild(script);
+		});
+
+		return cdnPromise;
+	}
+</script>
+
 <script lang="ts">
 	import { onMount, untrack } from "svelte";
 
@@ -28,46 +65,6 @@
 		onavailable?: () => void;
 	}
 
-	const AM_LYRICS_CDN_URL =
-		"https://cdn.jsdelivr.net/npm/@uimaxbai/am-lyrics/dist/src/am-lyrics.min.js";
-
-
-	let cdnPromise: Promise<void> | null = null;
-
-	function loadAmLyrics(): Promise<void> {
-		if (typeof window === "undefined") return Promise.resolve();
-		if (customElements.get("am-lyrics")) return Promise.resolve();
-		if (cdnPromise) return cdnPromise;
-
-		cdnPromise = new Promise<void>((resolve, reject) => {
-			const whenDefined = () =>
-				customElements
-					.whenDefined("am-lyrics")
-					.then(() => resolve(), reject);
-
-			if (document.querySelector("script[data-am-lyrics-cdn]")) {
-				whenDefined();
-				return;
-			}
-
-			const script = document.createElement("script");
-			script.type = "module";
-			script.src = AM_LYRICS_CDN_URL;
-			script.crossOrigin = "anonymous";
-			script.dataset.amLyricsCdn = "true";
-
-			script.onload = whenDefined;
-			script.onerror = () => {
-				cdnPromise = null;
-				script.remove();
-				reject(new Error("Failed to load am-lyrics from jsDelivr"));
-			};
-
-			document.head.appendChild(script);
-		});
-
-		return cdnPromise;
-	}
 
 	// ---------------------------------------------------------------------------
 	// Props & state
@@ -99,6 +96,12 @@
 	let element = $state<AmLyricsElement | null>(null);
 	let ready = $state(false);
 	let isPhone = $state(false);
+	let mountElement = $state(false);
+	$effect(() => {
+		// The module can finish loading behind Queue. Construct its element on reveal.
+		if (ready && active) mountElement = true;
+	});
+
 
 	const durationMs = $derived(
 		durationSeconds > 0 ? Math.round(durationSeconds * 1000) : 0,
@@ -239,34 +242,6 @@
 		root.appendChild(style);
 	}
 
-	/**
-	 * am-lyrics fetches on its own whenever the song attributes change (its
-	 * `updated()` calls `fetchLyrics()`). Calling `fetchLyrics()` here as well
-	 * aborts that fetch and makes it resolve empty, which used to trip the
-	 * "unavailable" fallback while the real request was still in flight.
-	 * So: let Lit process the attributes, only fetch manually if it skipped,
-	 * then wait for whichever request is running to settle before deciding.
-	 */
-	async function fetchForSong(target: AmLyricsElement, key: string) {
-		try {
-			await target.updateComplete;
-		} catch {
-			/* the element can be torn down while updating */
-		}
-		if (disposed || key !== songKey) return;
-
-		if (!target.isLoading && !target.lyrics?.length) target.fetchLyrics?.();
-
-		const deadline = Date.now() + 30_000;
-		while (!disposed && key === songKey && target.isLoading) {
-			if (Date.now() >= deadline) break;
-			await new Promise((resolve) => setTimeout(resolve, 80));
-		}
-		if (disposed || key !== songKey) return;
-		if (!target.lyrics?.length) onunavailable();
-		else onavailable();
-	}
-
 	// ---------------------------------------------------------------------------
 	// Lifecycle
 	// ---------------------------------------------------------------------------
@@ -283,7 +258,7 @@
 
 		// Hiện lại → publish ngay thời gian hiện tại và chạy lại clock nếu đang phát.
 		const onVisibilityChange = () => {
-			if (document.hidden) stopClock();
+			if (document.hidden || !active || settledKey !== songKey) stopClock();
 			else if (ready && element)
 				anchorClock(Math.max(0, currentTimeSeconds) * 1000, isPlaying);
 		};
@@ -329,32 +304,80 @@
 		return () => target.removeEventListener("line-click", handleLineClick);
 	});
 
-	// Đổi bài → cập nhật attribute; am-lyrics tự fetch, ta chỉ chờ kết quả.
+	// Lit normally starts the fetch when song attributes change. Resume observation on
+	// reveal without reapplying them or starting another request.
+	let appliedKey: string | undefined;
+	let checkedKey: string | undefined;
+	let settledKey = $state<string>();
 	$effect(() => {
 		const target = element;
-		songKey; // dependency
-		if (!ready || !target) return;
+		if (!active || !ready || !target) return;
+		const key = songKey;
+		if (key === appliedKey && key === settledKey) return;
+		if (key !== appliedKey) {
+			appliedKey = key;
+			checkedKey = undefined;
+			untrack(() => applyAttributes(target));
+		}
 
-		untrack(() => {
-			const key = songKey;
-			applyAttributes(target);
-			void fetchForSong(target, key).catch(() => {});
-		});
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout>;
+		let observer: MutationObserver | undefined;
+		const pollUntil = performance.now() + 2000;
+		function check() {
+			if (cancelled || !target) return;
+			if (!target.isLoading) {
+				settledKey = key;
+				if (target.lyrics?.length) onavailable();
+				else onunavailable();
+				return;
+			}
+
+			if (performance.now() < pollUntil) {
+				timer = setTimeout(check, 250);
+			} else if (!observer) {
+				// Once the initial window has passed, let Lit's next render wake us.
+				// A stalled request then costs no recurring timer or time updates.
+				observer = new MutationObserver(check);
+				observer.observe(target.shadowRoot ?? target, {
+					childList: true, subtree: true, characterData: true,
+				});
+			}
+		}
+
+		async function observe(target: AmLyricsElement) {
+			try {
+				await target.updateComplete;
+				if (cancelled) return;
+				if (checkedKey !== key) {
+					checkedKey = key;
+					if (!target.isLoading && !target.lyrics?.length) await target.fetchLyrics?.();
+				}
+			} catch {
+				// A failed request can still leave lyrics from another source on the element.
+			}
+			check();
+		}
+		void observe(target);
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+			observer?.disconnect();
+		};
 	});
 
 	// Play/pause hoặc seek/timeupdate từ player → re-anchor clock
 	$effect(() => {
-		const target = element;
-		const playing = isPlaying;
-		const timeMs = Math.max(0, currentTimeSeconds) * 1000;
-		if (!ready || !target) return;
-		if (!active) {
+		if (!ready || !element) return;
+		if (!active || settledKey !== songKey) {
 			// Hidden: stop the interval so a hidden panel doesn't keep a 15 Hz
 			// setInterval alive on the main thread.
 			stopClock();
 			return;
 		}
 
+		const playing = isPlaying;
+		const timeMs = Math.max(0, currentTimeSeconds) * 1000;
 		untrack(() => anchorClock(timeMs, playing));
 	});
 </script>
@@ -362,8 +385,12 @@
 {#if typeof window !== "undefined"}
 	<div class="word-synced-shell">
 		<div class="word-synced-host" aria-label="Word-synced lyrics">
-			<am-lyrics bind:this={element} class="word-synced-element"
-			></am-lyrics>
+			{#if mountElement}
+				<am-lyrics bind:this={element} class="word-synced-element"
+					></am-lyrics>
+			{:else}
+				<p class="loading" role="status">Loading lyrics…</p>
+			{/if}
 		</div>
 	</div>
 {/if}
@@ -375,6 +402,11 @@
 		width: 100%;
 		height: 100%;
 		min-height: 0;
+	}
+
+	.loading {
+		padding: 24px 12px;
+		color: var(--np-ink-2, currentColor);
 	}
 
 	.word-synced-host :global(.word-synced-element) {

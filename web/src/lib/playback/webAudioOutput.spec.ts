@@ -243,6 +243,150 @@ describe('WebAudioOutput', () => {
 		output.dispose();
 	});
 
+	describe('audio device recovery', () => {
+		beforeEach(() => vi.useFakeTimers());
+		afterEach(() => vi.useRealTimers());
+
+		async function playingOutput(wantsSound = () => true) {
+			const { output, ctx } = await load(wantsSound);
+			const el = document.createElement('audio');
+			const paused = vi.spyOn(el, 'paused', 'get').mockReturnValue(false);
+			output.attach(el);
+			return { output, ctx, el, paused };
+		}
+
+		const deviceError = new DOMException('Failed to start the audio device', 'InvalidStateError');
+
+		it('recovers a playing element after iOS releases the device, without another event or tap', async () => {
+			const { output, ctx, el } = await playingOutput();
+			ctx.resume.mockRejectedValueOnce(deviceError).mockRejectedValueOnce(deviceError);
+			el.dispatchEvent(new Event('play'));
+			ctx.dispatchEvent(new Event('statechange'));
+			expect(ctx.resume).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1);
+			ctx.dispatchEvent(new Event('statechange'));
+			expect(ctx.resume).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(ctx.resume).toHaveBeenCalledTimes(3);
+			expect(ctx.state).toBe('running');
+			output.dispose();
+		});
+
+		it.each(['gesture', 'explicit play'])('supersedes a pending automatic resume on %s', async (action) => {
+			const { output, ctx, el } = await playingOutput();
+			ctx.state = 'running';
+			document.dispatchEvent(new Event('pointerdown')); // the initial unlock listeners retire
+			ctx.state = 'suspended';
+			let rejectOld!: (reason: unknown) => void;
+			let finishNew!: () => void;
+			ctx.resume
+				.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectOld = reject; }))
+				.mockImplementationOnce(() => new Promise<void>((resolve) => { finishNew = resolve; }));
+
+			el.dispatchEvent(new Event('play'));
+			ctx.dispatchEvent(new Event('statechange'));
+			expect(ctx.resume).toHaveBeenCalledTimes(1);
+			if (action === 'gesture') document.dispatchEvent(new Event('pointerdown'));
+			else output.resume();
+			expect(ctx.resume).toHaveBeenCalledTimes(2);
+
+			rejectOld(deviceError);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(vi.getTimerCount()).toBe(0);
+			ctx.dispatchEvent(new Event('statechange'));
+			expect(ctx.resume).toHaveBeenCalledTimes(2);
+			ctx.state = 'running';
+			finishNew();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(ctx.resume).toHaveBeenCalledTimes(2);
+			output.dispose();
+		});
+
+		it('accepts lock-screen Play while the player is still resuming after a hidden interruption', async () => {
+			localStorage.setItem('music.audio', JSON.stringify({ engine: 'webaudio' }));
+			localStorage.setItem('music.queue', JSON.stringify({ queue: [{ id: 'a', title: 'A' }], index: 0 }));
+			const session = Object.assign(new EventTarget(), { state: 'interrupted' });
+			const setActionHandler = vi.fn<(action: MediaSessionAction, handler: MediaSessionActionHandler) => void>();
+			Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session });
+			Object.defineProperty(navigator, 'mediaSession', { configurable: true, value: { setActionHandler } });
+			vi.stubGlobal('MediaMetadata', class {});
+			const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+			const { getPlayer } = await import('../player.svelte');
+			const player = getPlayer();
+			try {
+				const audio = document.querySelector('audio')!;
+				audio.src = 'blob:interrupted-track';
+				const paused = vi.spyOn(audio, 'paused', 'get').mockReturnValue(true);
+				vi.spyOn(audio, 'load').mockImplementation(() => {});
+				vi.spyOn(audio, 'pause').mockImplementation(() => {});
+				vi.spyOn(audio, 'play').mockImplementation(async () => {
+					paused.mockReturnValue(false);
+					audio.dispatchEvent(new Event('play'));
+				});
+				const ctx = FakeContext.last;
+				let rejectOld!: (reason: unknown) => void;
+				ctx.resume.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectOld = reject; }));
+				audio.dispatchEvent(new Event('pause'));
+				session.dispatchEvent(new Event('statechange'));
+				session.state = 'active';
+				session.dispatchEvent(new Event('statechange'));
+				expect(ctx.resume).toHaveBeenCalledTimes(1);
+				const play = setActionHandler.mock.calls.find(([action]) => action === 'play')![1];
+				play({ action: 'play' });
+				expect(ctx.resume).toHaveBeenCalledTimes(2);
+				expect(ctx.state).toBe('running');
+				rejectOld(deviceError);
+				await vi.advanceTimersByTimeAsync(1_000);
+				expect(ctx.resume).toHaveBeenCalledTimes(2);
+			} finally {
+				player.destroy();
+				delete (globalThis as { __musicPlayer?: unknown }).__musicPlayer;
+				delete (navigator as { audioSession?: unknown }).audioSession;
+				delete (navigator as { mediaSession?: unknown }).mediaSession;
+				hidden.mockRestore();
+			}
+		});
+
+		it('stops after repeated device failures and still accepts a gesture', async () => {
+			const { output, ctx, el } = await playingOutput();
+			ctx.resume.mockRejectedValue(deviceError);
+			el.dispatchEvent(new Event('play'));
+			await vi.advanceTimersByTimeAsync(60_000);
+			const attempts = ctx.resume.mock.calls.length;
+			expect(attempts).toBeGreaterThan(1);
+			expect(attempts).toBeLessThan(10);
+			ctx.dispatchEvent(new Event('statechange'));
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(ctx.resume).toHaveBeenCalledTimes(attempts);
+			ctx.resume.mockImplementationOnce(async () => { ctx.state = 'running'; });
+			document.dispatchEvent(new Event('pointerdown'));
+			expect(ctx.state).toBe('running');
+			output.dispose();
+		});
+
+		it.each(['pause', 'intent', 'dispose', 'policy'])('skips the retry after %s', async (reason) => {
+			let wanted = true;
+			const { output, ctx, el, paused } = await playingOutput(() => wanted);
+			const error = reason === 'policy' ? new DOMException('Gesture required', 'NotAllowedError') : deviceError;
+			ctx.resume.mockRejectedValueOnce(error);
+			el.dispatchEvent(new Event('play'));
+			await vi.advanceTimersByTimeAsync(1);
+			if (reason === 'pause') {
+				paused.mockReturnValue(true);
+				el.dispatchEvent(new Event('pause'));
+			}
+			if (reason === 'intent') wanted = false;
+			if (reason === 'dispose') output.dispose();
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(ctx.resume).toHaveBeenCalledTimes(1);
+			if (reason === 'policy') {
+				document.dispatchEvent(new Event('pointerdown'));
+				expect(ctx.state).toBe('running');
+			}
+			if (reason !== 'dispose') output.dispose();
+		});
+	});
+
 	it('resumes the suspended context on the first tap', async () => {
 		const { output, ctx } = await load();
 		document.dispatchEvent(new Event('pointerdown'));

@@ -10,8 +10,7 @@ class Auth {
 		getPlayer().reset();
 		clearSession();
 		ui.closeNowPlaying();
-		ui.me = null;
-		ui.playlists = [];
+		ui.resetLibrary();
 		this.signedIn = false;
 		router.go('/', true);
 	}

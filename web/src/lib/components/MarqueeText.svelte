@@ -8,9 +8,15 @@
 
 	const syncListeners = new Map<string, Set<(snap: MarqueeSnapshot) => void>>();
 
+	// The receiving title can mount after the outgoing title releases its animation.
+	const pendingSync = new Map<string, MarqueeSnapshot>();
+
 	function publishSync(key: string, snap: MarqueeSnapshot) {
 		const listeners = syncListeners.get(key);
-		if (!listeners) return;
+		if (!listeners?.size) {
+			pendingSync.set(key, snap);
+			return;
+		}
 		for (const fn of listeners) fn(snap);
 	}
 </script>
@@ -25,6 +31,7 @@
 		speed = 34,
 		gap = 48,
 		syncKey = "",
+		active = true,
 	}: {
 		text: string;
 		class?: string;
@@ -32,6 +39,7 @@
 		speed?: number;
 		gap?: number;
 		syncKey?: string;
+		active?: boolean;
 	} = $props();
 
 	let containerEl = $state<HTMLElement | null>(null);
@@ -42,12 +50,20 @@
 	let itemWidth = $state(0);
 	let scrolling = $state(false);
 	let reducedMotion = $state(false);
+	let pageVisible = $state(false);
 
 	const overflowing = $derived(
-		!reducedMotion &&
+		active && pageVisible && !reducedMotion &&
 			containerWidth > 0 &&
 			itemWidth > containerWidth + 1,
 	);
+
+	$effect(() => {
+		const updateVisibility = () => (pageVisible = !document.hidden);
+		updateVisibility();
+		document.addEventListener("visibilitychange", updateVisibility);
+		return () => document.removeEventListener("visibilitychange", updateVisibility);
+	});
 
 	$effect(() => {
 		const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -93,7 +109,9 @@
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let anim: Animation | undefined;
-		let delayStartedAt = 0;
+		const title = text;
+		const key = syncKey;
+		let delayEndsAt = 0;
 		const duration = Math.max(2500, (dist / speed) * 1000);
 
 		const startAnim = (offsetMs = 0) => {
@@ -126,15 +144,12 @@
 			anim?.cancel();
 			anim = undefined;
 			scrolling = false;
-			delayStartedAt = performance.now();
+			delayEndsAt = performance.now() + waitMs;
 			timer = setTimeout(() => startAnim(0), waitMs);
 		};
 
-		// Start fresh on text/size change without tracking `scrolling`.
-		untrack(() => runCycle());
-
 		const onSync = (snap: MarqueeSnapshot) => {
-			if (cancelled || snap.text !== text) return;
+			if (cancelled || snap.text !== title) return;
 			if (snap.inDelay) {
 				runCycle(Math.max(0, snap.delayRemaining));
 			} else {
@@ -142,29 +157,36 @@
 			}
 		};
 
-		if (syncKey) {
-			let set = syncListeners.get(syncKey);
+		const pending = key ? pendingSync.get(key) : undefined;
+		if (pending?.text === title) untrack(() => onSync(pending));
+		else untrack(() => runCycle());
+
+		if (key) {
+			pendingSync.delete(key);
+			let set = syncListeners.get(key);
 			if (!set) {
 				set = new Set();
-				syncListeners.set(syncKey, set);
+				syncListeners.set(key, set);
 			}
 			set.add(onSync);
 		}
 
 		return () => {
 			cancelled = true;
-			if (syncKey) {
-				syncListeners.get(syncKey)?.delete(onSync);
+			if (key) {
+				const listeners = syncListeners.get(key);
+				listeners?.delete(onSync);
+				if (!listeners?.size) syncListeners.delete(key);
 				const ct =
 					anim && typeof anim.currentTime === "number"
 						? anim.currentTime
 						: 0;
 				const inDelay = !anim || !scrolling;
 				const delayRemaining = inDelay
-					? Math.max(0, delayMs - (performance.now() - delayStartedAt))
+					? Math.max(0, delayEndsAt - performance.now())
 					: 0;
-				publishSync(syncKey, {
-					text,
+				publishSync(key, {
+					text: title,
 					progress: inDelay ? 0 : Math.min(1, Math.max(0, ct / duration)),
 					inDelay,
 					delayRemaining,
@@ -236,7 +258,6 @@
 		display: inline-flex;
 		align-items: baseline;
 		gap: var(--marquee-gap, 48px);
-		will-change: transform;
 	}
 	.marquee-item {
 		display: inline-block;

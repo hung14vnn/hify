@@ -98,6 +98,15 @@ class FakeAudioSession extends EventTarget {
 	}
 }
 
+/** iOS 18.x: the object exists and fires `statechange`, but `state` is undefined. */
+class FakeOpaqueSession extends EventTarget {
+	type = 'auto';
+	state: string | undefined = undefined;
+	change() {
+		this.dispatchEvent(new Event('statechange'));
+	}
+}
+
 class FakeWebAudioOutput {
 	attach() {}
 	setVolume() {}
@@ -308,7 +317,7 @@ describe('Player track changes', () => {
 		}
 	});
 
-	it('downloads the next track in the last five minutes and plays it from memory', async () => {
+	it('downloads the next track in its final 90 seconds and plays it from memory', async () => {
 		const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => audioResponse());
 		vi.stubGlobal('fetch', fetchMock);
 		const { player, audio } = await freshPlayer();
@@ -320,7 +329,9 @@ describe('Player track changes', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(fetchMock.mock.calls[0][1]).toMatchObject({ headers: { Range: 'bytes=0-1' } });
 		fetchMock.mockClear();
-		for (const t of [100, 101, 102]) playTo(audio, t);
+		for (const t of [308, 309]) playTo(audio, t);
+		expect(fetchMock).not.toHaveBeenCalled();
+		playTo(audio, 310);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('id=b'), expect.anything());
 		await flush();
@@ -330,6 +341,47 @@ describe('Player track changes', () => {
 		expect(player.current?.id).toBe('b');
 		const active = FakeAudio.all.find((a) => a.src.startsWith('blob:') && !a.paused);
 		expect(active).toBeDefined();
+	});
+
+	it('backs off whole-track downloads when the active stream repeatedly stalls', async () => {
+		const requests: AbortSignal[] = [];
+		vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
+			const signal = init.signal!;
+			requests.push(signal);
+			return new Promise<Response>((_resolve, reject) => {
+				signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+			});
+		}));
+		const { player, audio } = await freshPlayer();
+		let now = 100;
+		const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+		try {
+			player.playList([song('a', 90), song('b', 90), song('c')]);
+			await flush();
+			audio.startPlaying();
+			const stallAndRecover = () => {
+				audio.readyState = 2;
+				audio.fire('waiting');
+				audio.ready();
+			};
+			for (let i = 0; i < 10; i++) stallAndRecover();
+			expect(requests).toHaveLength(1);
+			expect(requests[0].aborted).toBe(true);
+			for (let i = 0; i < 5; i++) {
+				now += 4100;
+				audio.ready();
+				stallAndRecover();
+			}
+			expect(requests).toHaveLength(4);
+			expect(requests.every(signal => signal.aborted)).toBe(true);
+			audio.fire('ended');
+			await flush();
+			expect(player.current?.id).toBe('b');
+			audio.startPlaying();
+			expect(requests).toHaveLength(5);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	it('learns the codec from a complete successor download on retry and keeps it through the blob handoff', async () => {
@@ -543,6 +595,8 @@ describe('AutoMix playback', () => {
 		expect(getAutoMixInfo).not.toHaveBeenCalled();
 		audio.startPlaying();
 		await flush();
+		playTo(audio, 111);
+		await flush();
 		expect(getAutoMixInfo.mock.calls.map(([id]) => id)).toEqual(['a', 'b']);
 		const [outgoing, incoming] = getAutoMixInfo.mock.calls.map(([, token]) => token);
 		expect(new URL(audio.src).searchParams.get('mixToken')).toBe(outgoing);
@@ -566,6 +620,9 @@ describe('AutoMix playback', () => {
 		expect(player.current?.id).toBe('b');
 		standby.startPlaying();
 		await flush();
+		// The successor of 'b' is prepared once 'b' enters its own lead window.
+		playTo(standby, 111);
+		await flush();
 		expect(getAutoMixInfo.mock.calls.filter(([id]) => id === 'b').every(([, token]) => token === incoming)).toBe(true);
 		expect(getAutoMixInfo.mock.calls.at(-1)?.[0]).toBe('c');
 	});
@@ -585,6 +642,8 @@ describe('AutoMix playback', () => {
 			player.playList([song('a'), song('b')]);
 			await flush();
 			audio.startPlaying();
+			await flush();
+			playTo(audio, 111);
 			await flush();
 			const oldSignal = getAutoMixInfo.mock.calls[1][2];
 			player.playNext([song('c')]);
@@ -625,6 +684,8 @@ describe('AutoMix playback', () => {
 		await flush();
 		expect(getAutoMixInfo).not.toHaveBeenCalled();
 		audio.startPlaying();
+		await flush();
+		playTo(audio, 111);
 		await flush();
 		const standby = FakeAudio.all[1];
 		expect(getAutoMixInfo.mock.calls.map(([id]) => id)).toEqual(['a', 'b']);
@@ -722,6 +783,8 @@ describe('AutoMix playback', () => {
 		audio.startPlaying();
 		old.resolve({ introSeconds: 8, outroSeconds: 10 });
 		await flush();
+		playTo(audio, 111);
+		await flush();
 		expect(getAutoMixInfo.mock.calls.filter(([id]) => id === 'a').map(([, token]) => token)).toEqual([first, second]);
 		const standby = FakeAudio.all[1];
 		playTo(audio, 185);
@@ -738,6 +801,8 @@ describe('AutoMix playback', () => {
 		player.playList([song('a'), song('b', 200)]);
 		await flush();
 		audio.startPlaying();
+		await flush();
+		playTo(audio, 111);
 		await flush();
 		const standby = FakeAudio.all[1];
 		standby.duration = decoded;
@@ -762,6 +827,8 @@ describe('AutoMix playback', () => {
 		player.playList([song('a'), song('b')]);
 		await flush();
 		audio.startPlaying();
+		await flush();
+		playTo(audio, 111);
 		await flush();
 		const standby = FakeAudio.all[1];
 		playTo(audio, 193);
@@ -799,6 +866,8 @@ describe('AutoMix playback', () => {
 		await flush();
 		audio.duration = 200;
 		audio.startPlaying();
+		await flush();
+		playTo(audio, 111);
 		await flush();
 		const standby = FakeAudio.all[1];
 		player.cycleRepeat();
@@ -1157,6 +1226,211 @@ describe('Player platform fixes', () => {
 		}
 	});
 
+	it('auto-resumes after AirPods when iOS reports the session change before the pause', async () => {
+		const session = new FakeOpaqueSession();
+		Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+		try {
+			const { player, audio } = await freshPlayer();
+			player.playList([song('a')]);
+			await flush();
+			audio.ready();
+			audio.fire('playing');
+			// iOS 18.x: the change arrives first, then WebKit pauses the element.
+			session.change();
+			audio.pause();
+			expect(audio.paused).toBe(true);
+			audio.play.mockClear();
+			// AirPods back in: the next change is the session coming back.
+			session.change();
+			expect(audio.play).toHaveBeenCalledOnce();
+		} finally {
+			delete (navigator as { audioSession?: unknown }).audioSession;
+		}
+	});
+
+	it('auto-resumes AirPods while the page is hidden instead of waiting for visible', async () => {
+		const session = new FakeOpaqueSession();
+		Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+		const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+		try {
+			const { player, audio } = await freshPlayer();
+			player.playList([song('a')]);
+			await flush();
+			audio.ready();
+			audio.fire('playing');
+			audio.pause();
+			session.change(); // the interruption starting
+			audio.play.mockClear();
+			session.change(); // AirPods back in, phone still in a pocket
+			expect(audio.play).toHaveBeenCalledOnce();
+		} finally {
+			hidden.mockRestore();
+			delete (navigator as { audioSession?: unknown }).audioSession;
+		}
+	});
+
+	it.each(['no further change', 'change before play event', 'change after play event'])(
+		'accepts a native headphone restart without replaying the element (%s)', async (order) => {
+			const session = new FakeOpaqueSession();
+			Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+			try {
+				const { player, audio } = await freshPlayer();
+				player.playList([song('a')]);
+				await flush();
+				audio.startPlaying();
+				audio.pause();
+				session.change();
+				audio.play.mockClear();
+				// WebKit already restarted the element; its play event is queued.
+				audio.paused = false;
+				if (order === 'change before play event') session.change();
+				audio.fire('play');
+				audio.fire('playing');
+				if (order === 'change after play event') session.change();
+				expect(player.playing).toBe(true);
+				player.toggle();
+				expect(audio.paused).toBe(true);
+				expect(audio.play).not.toHaveBeenCalled();
+			} finally {
+				delete (navigator as { audioSession?: unknown }).audioSession;
+			}
+		}
+	);
+
+	it.each(['stay paused', 'play again'])('ignores a late rejection after cancelling hidden restoration (%s)', async (action) => {
+		const session = new FakeOpaqueSession();
+		Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+		const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+		try {
+			const { player, audio } = await freshPlayer();
+			player.playList([song('a')]);
+			await flush();
+			audio.startPlaying();
+			audio.pause();
+			session.change();
+			audio.play.mockClear();
+			const blocked = deferred<void>();
+			audio.play.mockImplementationOnce(() => blocked.promise.then(() => {
+				throw new DOMException('blocked', 'NotAllowedError');
+			}));
+			session.change();
+			expect(audio.play).toHaveBeenCalledOnce();
+			player.pause();
+			if (action === 'play again') player.resume();
+			blocked.resolve();
+			await flush();
+			if (action === 'play again') {
+				player.toggle();
+				expect(audio.paused).toBe(true);
+			}
+			audio.play.mockClear();
+			hidden.mockReturnValue(false);
+			document.dispatchEvent(new Event('visibilitychange'));
+			expect(audio.play).not.toHaveBeenCalled();
+			expect(audio.paused).toBe(true);
+		} finally {
+			hidden.mockRestore();
+			delete (navigator as { audioSession?: unknown }).audioSession;
+		}
+	});
+
+	it.each(['native restart', 'explicit play'])('respects a pause during a known interruption on %s', async (action) => {
+		const session = new FakeOpaqueSession();
+		Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+		try {
+			const { player, audio } = await freshPlayer();
+			player.playList([song('a')]);
+			await flush();
+			audio.startPlaying();
+			audio.pause();
+			session.change();
+			player.pause();
+			session.change();
+			if (action === 'explicit play') player.resume();
+			else {
+				audio.paused = false;
+				audio.fire('play');
+				audio.fire('playing');
+			}
+			expect(audio.paused).toBe(action === 'native restart');
+			expect(player.playing).toBe(action === 'explicit play');
+		} finally {
+			delete (navigator as { audioSession?: unknown }).audioSession;
+		}
+	});
+
+	it.each(['headphone removal', 'ordinary pause', 'system pause without a session change'])(
+		'honors a native Play after Pause according to the session evidence (%s)', async (scenario) => {
+			const session = new FakeOpaqueSession();
+			Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+			try {
+				const { player, audio } = await freshPlayer();
+				player.playList([song('a')]);
+				await flush();
+				audio.startPlaying();
+				if (scenario !== 'ordinary pause') audio.pause();
+				player.pause();
+				if (scenario !== 'system pause without a session change') session.change();
+				audio.paused = false;
+				audio.fire('play');
+				audio.fire('playing');
+				expect(audio.paused).toBe(scenario === 'headphone removal');
+				expect(player.playing).toBe(scenario !== 'headphone removal');
+			} finally {
+				delete (navigator as { audioSession?: unknown }).audioSession;
+			}
+		}
+	);
+
+	it('keeps an explicit pause during headphone removal until a fresh play', async () => {
+		const session = new FakeOpaqueSession();
+		Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+		try {
+			const { player, audio } = await freshPlayer();
+			player.playList([song('a')]);
+			await flush();
+			audio.startPlaying();
+			audio.pause();
+			player.pause(); // Already paused: the browser emits no second pause event.
+			audio.play.mockClear();
+			audio.fire('play'); // A queued event from before the pause.
+			session.change();
+			session.change();
+			audio.ready();
+			expect(audio.play).not.toHaveBeenCalled();
+			expect(audio.paused).toBe(true);
+
+			player.resume();
+			audio.pause();
+			audio.play.mockClear();
+			session.change();
+			expect(audio.play).not.toHaveBeenCalled();
+			session.change();
+			expect(audio.play).toHaveBeenCalledOnce();
+		} finally {
+			delete (navigator as { audioSession?: unknown }).audioSession;
+		}
+	});
+
+	it('stays paused when the user paused before AirPods were reinserted', async () => {
+		const session = new FakeOpaqueSession();
+		Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+		try {
+			const { player, audio } = await freshPlayer();
+			player.playList([song('a')]);
+			await flush();
+			audio.ready();
+			audio.fire('playing');
+			player.pause();
+			audio.play.mockClear();
+			session.change();
+			session.change();
+			expect(audio.play).not.toHaveBeenCalled();
+		} finally {
+			delete (navigator as { audioSession?: unknown }).audioSession;
+		}
+	});
+
 	it('changes track synchronously while hidden instead of awaiting IndexedDB', async () => {
 		const { player, audio } = await freshPlayer();
 		player.playList([song('a'), song('b')]);
@@ -1176,14 +1450,15 @@ describe('Player platform fixes', () => {
 });
 
 describe('Player background track changes', () => {
-	/** Plays 'a' until the next track 'b' is downloaded and loaded into the standby element. */
+	/** Plays 'a' deep enough into the lead window (or shorter than it) that the next
+	 *  track 'b' is downloaded and loaded into the standby element. */
 	async function withStandby(duration = 200) {
 		vi.stubGlobal('fetch', vi.fn(async () => audioResponse()));
 		const { player, audio } = await freshPlayer();
 		player.playList([song('a', duration), song('b'), song('c')]);
 		await flush();
 		audio.startPlaying();
-		playTo(audio, duration / 2);
+		playTo(audio, Math.max(duration / 2, duration - 80));
 		await flush();
 		await flush();
 		return { player, audio };
@@ -1342,7 +1617,7 @@ describe('Player background track changes', () => {
 		try {
 			vi.stubGlobal('fetch', vi.fn(async () => audioResponse()));
 			const { player, audio } = await freshPlayer();
-			player.playList([song('a'), song('b')]);
+			player.playList([song('a', 90), song('b')]);
 			await flush();
 			audio.startPlaying(); // No timeupdate before ended.
 			await flush();
@@ -1511,7 +1786,7 @@ describe('Player background track changes', () => {
 		try {
 			const { player, audio } = await freshPlayer();
 			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] });
-			player.playList([song('a'), song('b')]);
+			player.playList([song('a', 90), song('b')]);
 			await vi.advanceTimersByTimeAsync(0);
 			audio.startPlaying();
 			await vi.advanceTimersByTimeAsync(0);
@@ -1630,7 +1905,7 @@ describe('Player background track changes', () => {
 		player.playList([song('a', 200), song('b')]);
 		await flush();
 		audio.startPlaying();
-		playTo(audio, 100);
+		playTo(audio, 112);
 		expect(signal?.aborted).toBe(false);
 		audio.fire('ended');
 		expect(player.current?.id).toBe('b');
@@ -1846,7 +2121,7 @@ describe('Player queue edits', () => {
 		await flush();
 		audio.startPlaying();
 		expect(requests[0].signal.aborted).toBe(false);
-		playTo(audio, 100);
+		playTo(audio, 312);
 		expect(requests[0].signal.aborted).toBe(true);
 		const first = requests[1];
 		player.addToQueue([song('c')]);
@@ -1893,6 +2168,8 @@ describe('Player queue edits', () => {
 		await flush();
 		audio.startPlaying();
 		await flush();
+		playTo(audio, 111);
+		await flush();
 		const standby = FakeAudio.all[1];
 		const url = standby.src;
 		player.cycleRepeat();
@@ -1920,6 +2197,8 @@ describe('Player queue edits', () => {
 			player.playList([song('a'), song('b'), song('c')]);
 			await flush();
 			audio.startPlaying();
+			await flush();
+			playTo(audio, 111);
 			await flush();
 			playTo(audio, 194);
 			const standby = FakeAudio.all[1];

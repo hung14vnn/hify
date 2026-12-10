@@ -617,18 +617,27 @@
 
 	// ---- mobile panel + FLIP ---------------------------------------------------
 	// Track the mobile breakpoint (matches the 900px CSS media query).
-	let isMobile = $state(false);
-	/** Panel content mounts only once a panel's first open animation has landed, so
-		a heavy Queue/Lyrics mount can't delay the first frames on slow (Android)
-		devices. After that the panel stays mounted: switching between lyrics and
-		queue is a compositor crossfade instead of a teardown, a remount and (for
-		lyrics) a whole fresh am-lyrics fetch. */
+	const mobileQuery =
+		typeof window === "undefined" ? null : window.matchMedia("(max-width: 899px)");
+	let isMobile = $state(mobileQuery?.matches ?? false);
+	const reducedMotionQuery =
+		typeof window === "undefined"
+			? null
+			: window.matchMedia("(prefers-reduced-motion: reduce)");
+	// Keep visited layers mounted for the crossfade until the panel closes.
 	let panelReady = $state<Record<Panel, boolean>>({
 		lyrics: false,
 		queue: false,
 	});
 	type Panel = "lyrics" | "queue";
 	const PANELS: Panel[] = ["lyrics", "queue"];
+	// Desktop keeps the visited lyrics for this song while Queue is in front.
+	let desktopLyricsId = $state<string>();
+	$effect(() => {
+		if (isMobile || !ui.panel) desktopLyricsId = undefined;
+		else if (ui.panel === "lyrics") desktopLyricsId = player.lyricsSong?.id;
+		else if (desktopLyricsId !== player.lyricsSong?.id) desktopLyricsId = undefined;
+	});
 	// Single source of truth: is a panel open on mobile?
 	const mobileOpen = $derived(isMobile && !!ui.panel);
 
@@ -642,24 +651,32 @@
 	} | null = null;
 
 	$effect(() => {
-		// The panel's DOM is gone (closed by the toggle, by video mode, …): drop the
-		// cached layers so the next open mounts them behind the FLIP, not on it.
+		const panel = ui.panel;
 		if (!panelEl) {
 			panelReady.lyrics = false;
 			panelReady.queue = false;
+			return;
 		}
+		if (!panel || !isMobile || panelReady[panel]) return;
+
+		// Give the shell one frame to paint before mounting the selected view.
+		let frame = requestAnimationFrame(() => {
+			frame = requestAnimationFrame(() => (panelReady[panel] = true));
+		});
+		return () => cancelAnimationFrame(frame);
 	});
 
 	$effect(() => {
-		const mq = window.matchMedia("(max-width: 899px)");
-		const update = () => (isMobile = mq.matches);
+		if (!mobileQuery) return;
+		const update = () => (isMobile = mobileQuery.matches);
 		update();
-		mq.addEventListener("change", update);
-		return () => mq.removeEventListener("change", update);
+		mobileQuery.addEventListener("change", update);
+		return () => mobileQuery.removeEventListener("change", update);
 	});
 
 	// Panel only uses opacity + transform, never touches layout.
 	function panelIn(_node: HTMLElement, { duration = 500 } = {}) {
+		if (reducedMotionQuery?.matches) return { duration: 0 };
 		return {
 			duration,
 			easing: cubicOut,
@@ -671,6 +688,7 @@
 	// On leave: pull the panel out of the flow (absolute, keeping its old box) so the
 	// new layout applies immediately and FLIP can animate the rest.
 	function panelOut(node: HTMLElement, { duration = 350 } = {}) {
+		if (reducedMotionQuery?.matches) return { duration: 0 };
 		const comp = getComputedStyle(node);
 		const mask =
 			comp.maskImage ||
@@ -702,7 +720,7 @@
 	const FLIP_MS_OPEN = 550;
 
 	async function flip(mutate: () => void) {
-		if (!mainEl) return mutate();
+		if (!mainEl || reducedMotionQuery?.matches) return mutate();
 
 		const els = () =>
 			Array.from(mainEl!.querySelectorAll<HTMLElement>("[data-flip]"));
@@ -730,10 +748,13 @@
 		const rows = els();
 		rows.forEach((el) => el.getAnimations().forEach((a) => a.cancel()));
 
-		for (const el of rows) {
-			const before = first.get(el.dataset.flip!);
+		const last = rows.map((el) => ({
+			el,
+			before: first.get(el.dataset.flip!),
+			after: el.getBoundingClientRect(),
+		}));
+		for (const { el, before, after } of last) {
 			if (!before) continue;
-			const after = el.getBoundingClientRect();
 			const dx = before.left - after.left;
 			const dy = before.top - after.top;
 			const sx = after.width ? before.width / after.width : 1;
@@ -758,38 +779,11 @@
 		}
 	}
 
-	let panelReadyTimer: ReturnType<typeof setTimeout> | undefined;
 	function toggleMobilePanel(panel: Panel) {
-		if (!isMobile) return ui.togglePanel(panel);
-		clearTimeout(panelReadyTimer);
-
-		if (ui.panel === panel) {
-			// Closing: the layers leave with the panel's own outro (panelOut), then
-			// the effect above drops them once the container is gone.
-			flip(() => ui.togglePanel(panel));
-			return;
-		}
-
-		if (!ui.panel) {
-			// Opening: mount the panel's content only once the FLIP has (nearly)
-			// landed. Mounting Queue/Lyrics (am-lyrics especially) mid-flight blocks
-			// the main thread and rasterises new layers, which made Android stutter.
-			panelReady[panel] = false;
-			flip(() => ui.togglePanel(panel)).finally(() => {
-				panelReadyTimer = setTimeout(
-					() => (panelReady[panel] = true),
-					FLIP_MS_OPEN - 60,
-				);
-			});
-			return;
-		}
-
-		// Switching between two open panels: no layout changes, so no FLIP — the
-		// layers crossfade in CSS. A never-seen panel mounts one frame in, behind
-		// the fade, so its mount cost can't stall the first animation frame.
-		ui.togglePanel(panel);
-		if (!panelReady[panel]) {
-			requestAnimationFrame(() => (panelReady[panel] = true));
+		if (isMobile && (!ui.panel || ui.panel === panel)) {
+			void flip(() => ui.togglePanel(panel));
+		} else {
+			ui.togglePanel(panel);
 		}
 	}
 
@@ -912,6 +906,11 @@
 			// The outward morph must not keep the tinted sheet over the pill: switch
 			// the sheet to the mini player's default colour from its first frame.
 			node.classList.toggle("closing", dir === "out");
+			if (reducedMotionQuery?.matches) {
+				morphAnims.forEach((animation) => animation.cancel());
+				morphAnims = [];
+				return { duration: 0 };
+			}
 
 			// Reversed mid-flight: turn the running animations around so they continue
 			// from where they are and land when Svelte's (shortened) timer does.
@@ -931,10 +930,7 @@
 			const anchorEl =
 				document.querySelector<HTMLElement>("[data-np-anchor]");
 			const anchor = anchorEl?.getBoundingClientRect();
-			if (
-				!anchor?.width ||
-				matchMedia("(prefers-reduced-motion: reduce)").matches
-			)
+			if (!anchor?.width)
 				return sheet(node, { offset: dragY });
 
 			// Frames are written for opening; closing plays them backwards on the same curve.
@@ -1467,7 +1463,7 @@
 		{#snippet panelBody(active: Panel)}
 			{#each PANELS as p (p)}
 				{@const on = p === active}
-				{#if on || panelReady[p]}
+				{#if on || (isMobile ? panelReady[p] : p === "lyrics" && desktopLyricsId !== undefined)}
 					<!-- Any touch or scroll here only brings the controls back; it is not a control itself. -->
 					<div
 						class="panel-view"
@@ -1751,6 +1747,8 @@
 							>
 								<MarqueeText
 									class="c-title"
+									syncKey="np-title"
+									active={mobileOpen && ui.nowPlaying}
 									text={song.title}
 								/>
 								<ArtistLinks
@@ -1818,6 +1816,7 @@
 											class="title"
 											text={track.title}
 											syncKey="np-title"
+											active={ui.nowPlaying}
 										/>
 										<ArtistLinks
 											class="artist ellipsis"
@@ -2467,6 +2466,12 @@
 		opacity: 0;
 		transform: translateY(18px);
 		pointer-events: none;
+	}
+
+	.controls-hidden .fade-notice-text,
+	.controls-hidden .karaoke-spin,
+	.controls-hidden .loading-ring {
+		animation-play-state: paused;
 	}
 
 	/* ---- title row ------------------------------------------------------------ */
@@ -3342,6 +3347,43 @@
 		}
 		.np:not(.video-on) .mesh-aura {
 			opacity: 0.35;
+		}
+		@media (max-width: 899px) {
+			.np:not(.video-on) {
+				background: color-mix(in oklab, var(--np-top, #ffffff) 4%, #ffffff);
+			}
+			.np:not(.video-on) .backdrop {
+				background: color-mix(in oklab, var(--np-top, #ffffff) 4%, #ffffff);
+			}
+			.np:not(.video-on) .backdrop-canvas {
+				opacity: 0.36;
+			}
+			.np:not(.video-on) .tint {
+				background: radial-gradient(
+						120% 70% at 50% 42%,
+						color-mix(in srgb, var(--top) 14%, transparent),
+						transparent 72%
+					),
+					linear-gradient(
+						180deg,
+						color-mix(in oklab, var(--top) 3%, #ffffff) 0,
+						color-mix(in oklab, var(--top) 3%, #ffffff)
+							calc(env(safe-area-inset-top, 0px) + 12px),
+						color-mix(in oklab, var(--top) 4%, #ffffff)
+							calc(env(safe-area-inset-top, 0px) + 104px),
+						color-mix(in oklab, var(--top) 4%, rgb(255 255 255 / 0.82))
+							38%,
+						color-mix(
+								in oklab,
+								var(--bottom) 7%,
+								rgb(255 255 255 / 0.88)
+							)
+							100%
+					);
+			}
+			.np:not(.video-on) .mesh-aura {
+				opacity: 0.25;
+			}
 		}
 		.np:not(.video-on) .backdrop::after {
 			background: none;
