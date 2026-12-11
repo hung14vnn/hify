@@ -542,9 +542,11 @@ class StreamService:
                     video_id, range_header=range_header, fmt=format_name, recording=recording
                 )
                 break
-            except httpx.HTTPStatusError as exc:
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                # TransportError covers the VPN proxy dropping or failing its TLS
+                # tunnel to googlevideo, which an unhandled error would turn into a 500.
                 last_error = exc
-                logger.warning("yt stream attempt %s failed: %s", attempt + 1, exc)
+                logger.warning("yt stream attempt %s failed: %r", attempt + 1, exc)
                 await asyncio.sleep(0.4 * (attempt + 1))
         else:
             raise SubsonicError(70, "YouTube Music is unavailable right now") from last_error

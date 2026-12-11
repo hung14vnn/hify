@@ -871,7 +871,6 @@
 	// The curve is gentler than the dock's so the pill visibly grows instead of
 	// jumping most of the way in the first frames.
 	const MORPH_EASE = "cubic-bezier(0.24, 1.06, 0.38, 1)";
-	const ART_RADIUS = 14;
 	// Title/artist are not in this list: they fly from the mini player instead.
 	const MORPH_FADE =
 		".grab, .art-chrome, .info .round, .progress, .transport .skip:first-child, .volume, .bottom, .panel, .nothing, .art-row.mini .meta-btn";
@@ -890,6 +889,15 @@
 		},
 	];
 	let morphAnims: Animation[] = [];
+	let morphStyles: { el: HTMLElement; property: string; value: string }[] = [];
+
+	function clearMorph() {
+		for (const anim of morphAnims) anim.cancel();
+		for (const { el, property } of morphStyles) el.style.removeProperty(property);
+		morphAnims = [];
+		morphStyles = [];
+	}
+
 	/** Direction the current animations' keyframes were built for. */
 	let morphBuiltFor: "in" | "out" = "in";
 	/** Direction the sheet is heading now (changes when reversed mid-flight). */
@@ -907,8 +915,7 @@
 			// the sheet to the mini player's default colour from its first frame.
 			node.classList.toggle("closing", dir === "out");
 			if (reducedMotionQuery?.matches) {
-				morphAnims.forEach((animation) => animation.cancel());
-				morphAnims = [];
+				clearMorph();
 				return { duration: 0 };
 			}
 
@@ -923,8 +930,7 @@
 				}
 				return { duration };
 			}
-			morphAnims.forEach((a) => a.cancel());
-			morphAnims = [];
+			clearMorph();
 			morphBuiltFor = dir;
 
 			const anchorEl =
@@ -933,31 +939,10 @@
 			if (!anchor?.width)
 				return sheet(node, { offset: dragY });
 
-			// Frames are written for opening; closing plays them backwards on the same curve.
-			const play = (el: Element, frames: Keyframe[]) => {
-				const keyframes =
-					dir === "out"
-						? frames
-								.map((f) => ({
-									...f,
-									offset: 1 - (f.offset as number),
-								}))
-								.reverse()
-						: frames;
-				const anim = el.animate(keyframes, {
-					duration,
-					easing: MORPH_EASE,
-					fill: "both",
-				});
-				// Once fully open, hand the elements back to their normal styles.
-				// (Fully closed needs nothing: Svelte removes the sheet.)
-				anim.onfinish = () => {
-					if (morphDir !== "in") return;
-					morphAnims.forEach((a) => a.cancel());
-					morphAnims = [];
-				};
-				morphAnims.push(anim);
-			};
+			// Measure the whole flight before starting any effects. Starting the artwork
+			// or title early would invalidate styles before the next geometry read.
+			const effects: { el: Element; frames: Keyframe[] }[] = [];
+			const queue = (el: Element, frames: Keyframe[]) => effects.push({ el, frames });
 
 			// Measured against the sheet's own box so a swipe-down offset is respected.
 			const box = node.getBoundingClientRect();
@@ -981,7 +966,7 @@
 				const s = from.width / b.width;
 				const dx = from.left - w.left - s * (b.left - w.left);
 				const dy = from.top - w.top - s * (b.top - w.top);
-				play(wrap, [
+				queue(wrap, [
 					{
 						offset: 0,
 						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
@@ -1002,30 +987,31 @@
 						: 1;
 				const startRadius = miniCssRadius * miniScale;
 				const k = b.width / w.width;
-				const radiusTargets = art.querySelectorAll<HTMLElement>(
-					".art, .art-layers, .art-layer",
-				);
-				if (radiusTargets.length) {
+				const layers = art.querySelector<HTMLElement>(".art-layers");
+				if (layers) {
+					const endRadius = parseFloat(getComputedStyle(layers).borderTopLeftRadius);
 					const frames: Keyframe[] = [];
 					for (let i = 0; i <= 8; i++) {
 						const p = i / 8;
 						const scale = s + (1 - s) * p;
 						const visible =
-							startRadius + (ART_RADIUS * k - startRadius) * p;
+							startRadius + (endRadius * k - startRadius) * p;
 						frames.push({
 							offset: p,
-							borderRadius: `${visible / (k * scale)}px`,
+							clipPath: `inset(0 round ${visible / (k * scale)}px)`,
 						});
 					}
-					for (const el of radiusTargets) play(el, frames);
+					queue(layers, frames);
 				}
 			}
 
 			// The sheet starts as a solid copy of the mini pill (same box, radius and
 			// colour) and grows to full screen; the tinted backdrop fades in over it.
-			const pill = anchorEl
-				? getComputedStyle(anchorEl).backgroundColor
-				: "";
+			if (anchorEl) morphStyles.push({
+				el: node,
+				property: "background-color",
+				value: getComputedStyle(anchorEl).backgroundColor,
+			});
 			// Title and artist: move and scale (by font size) from the mini player's
 			// text onto the big text, so they read as the same line.
 			// The title's flight, so a line with no visible source (the artist, hidden
@@ -1040,6 +1026,7 @@
 				const source = document.querySelector<HTMLElement>(pair.from);
 				const target = node.querySelector<HTMLElement>(pair.to);
 				if (!target) continue;
+				morphStyles.push({ el: target, property: "transform-origin", value: "0 0" });
 				const a = source?.getBoundingClientRect();
 				const visible =
 					source &&
@@ -1048,7 +1035,7 @@
 				const t = target.getBoundingClientRect();
 				if (!visible) {
 					if (!lead) {
-						play(target, [
+						queue(target, [
 							{ offset: 0, opacity: 0 },
 							{ offset: 0.55, opacity: 0 },
 							{ offset: 1, opacity: 1 },
@@ -1060,18 +1047,16 @@
 					const gx =
 						lead.dx + (lead.s - 1) * (t.left - lead.box.left);
 					const gy = lead.dy + (lead.s - 1) * (t.top - lead.box.top);
-					play(target, [
+					queue(target, [
 						{
 							offset: 0,
 							opacity: 0,
-							transformOrigin: "0 0",
 							transform: `translate3d(${gx}px, ${gy}px, 0) scale(${lead.s})`,
 						},
 						{ offset: 0.3, opacity: 0 },
 						{
 							offset: 1,
 							opacity: 1,
-							transformOrigin: "0 0",
 							transform: "translate3d(0, 0, 0) scale(1)",
 						},
 					]);
@@ -1091,36 +1076,20 @@
 						cs.letterSpacing === "normal"
 							? 0
 							: parseFloat(cs.letterSpacing) || 0;
-					const fromType = {
-						fontWeight: src.fontWeight,
-						letterSpacing: `${spacing(src) / s}px`,
-					};
-					const toType = {
-						fontWeight: tgt.fontWeight,
-						letterSpacing: `${spacing(tgt)}px`,
-					};
-					if (
-						fromType.fontWeight !== toType.fontWeight ||
-						fromType.letterSpacing !== toType.letterSpacing
-					) {
-						play(target, [
-							{ offset: 0, ...fromType, easing: "step-end" },
-							{ offset: 0.5, ...fromType },
-							{ offset: 1, ...fromType },
-						]);
-					}
+					morphStyles.push(
+						{ el: target, property: "font-weight", value: src.fontWeight },
+						{ el: target, property: "letter-spacing", value: `${spacing(src) / s}px` },
+					);
 				}
-				// Transform in its own animation (compositor). Let CSS handle text
+				// Animate only the transform. Let CSS handle text
 				// colour so tint shades apply immediately without snapping at finish.
-				play(target, [
+				queue(target, [
 					{
 						offset: 0,
-						transformOrigin: "0 0",
 						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
 					},
 					{
 						offset: 1,
-						transformOrigin: "0 0",
 						transform: "translate3d(0, 0, 0) scale(1)",
 					},
 				]);
@@ -1128,21 +1097,18 @@
 
 			// Keep the sheet's top corners rounded throughout the grow. The final
 			// clip must match .np too, otherwise the radius only appears after the
-			// Web Animation hands control back to CSS. The background colour is left
-			// alone: the Now Playing tint must not flip to the mini player's default.
+			// Web Animation hands control back to CSS.
 			const clip = (p: number, r: number) =>
 				`inset(${inset.map((v) => `${v * (1 - p)}px`).join(" ")} round ${r}px)`;
 			const radius = anchor.height / 2;
-			play(node, [
-				{ offset: 0, backgroundColor: pill, clipPath: clip(0, radius) },
+			queue(node, [
+				{ offset: 0, clipPath: clip(0, radius) },
 				{
 					offset: 0.8,
-					backgroundColor: pill,
 					clipPath: clip(0.8, radius),
 				},
 				{
 					offset: 1,
-					backgroundColor: pill,
 					clipPath: "inset(0 round 28px 28px 0 0)",
 				},
 			]);
@@ -1163,7 +1129,7 @@
 					!b?.width ||
 					getComputedStyle(source).opacity === "0"
 				) {
-					play(target, [
+					queue(target, [
 						{ offset: 0, opacity: 0 },
 						{ offset: 0.55, opacity: 0 },
 						{ offset: 1, opacity: 1 },
@@ -1176,17 +1142,16 @@
 				// Scale about the icon's centre, wherever it sits in the button.
 				const t = target.getBoundingClientRect();
 				const origin = `${b.left + b.width / 2 - t.left}px ${b.top + b.height / 2 - t.top}px`;
+				morphStyles.push({ el: target, property: "transform-origin", value: origin });
 				// Transform only, so this stays a compositor animation and icons
 				// keep their live CSS tint colour instead of snapping at finish.
-				play(target, [
+				queue(target, [
 					{
 						offset: 0,
-						transformOrigin: origin,
 						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
 					},
 					{
 						offset: 1,
-						transformOrigin: origin,
 						transform: "translate3d(0, 0, 0) scale(1)",
 					},
 				]);
@@ -1194,18 +1159,38 @@
 
 			const backdrop = node.querySelector(".backdrop");
 			if (backdrop)
-				play(backdrop, [
+				queue(backdrop, [
 					{ offset: 0, opacity: 0 },
 					{ offset: 0.15, opacity: 0 },
 					{ offset: 0.6, opacity: 1 },
 					{ offset: 1, opacity: 1 },
 				]);
 			for (const el of node.querySelectorAll(MORPH_FADE))
-				play(el, [
+				queue(el, [
 					{ offset: 0, opacity: 0 },
 					{ offset: 0.55, opacity: 0 },
 					{ offset: 1, opacity: 1 },
 				]);
+
+			// Static values apply for the entire flight; only the changing properties
+			// need animation tracks. All geometry was read against the settled layout.
+			for (const { el, property, value } of morphStyles)
+				el.style.setProperty(property, value);
+			for (const { el, frames } of effects) {
+				const keyframes = dir === "out"
+					? frames.map((f) => ({ ...f, offset: 1 - (f.offset as number) })).reverse()
+					: frames;
+				const animation = el.animate(keyframes, {
+					duration,
+					easing: MORPH_EASE,
+					fill: "both",
+				});
+				morphAnims.push(animation);
+				// Panel switches can cancel child animations. The sheet owns cleanup.
+				if (el === node) animation.onfinish = () => {
+					if (morphDir === "in") clearMorph();
+				};
+			}
 
 			// Svelte only needs the length (to keep the node mounted while closing).
 			return { duration };
