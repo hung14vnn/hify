@@ -122,6 +122,7 @@ export class WebAudioOutput {
 	private readonly unlockEvents = ['pointerdown', 'touchend', 'keydown'] as const;
 	private readonly elements = new Set<HTMLMediaElement>();
 	private idleTimer: ReturnType<typeof setTimeout> | undefined;
+	private retryTimer: ReturnType<typeof setTimeout> | undefined;
 
 	/**
 	 * `wantsSound()`: the player means to be playing, so a suspended context is resumed.
@@ -283,23 +284,34 @@ export class WebAudioOutput {
 	}
 
 	/** Called next to every `audio.play()`; inside a tap this is what unlocks the context. */
-	resume() {
+	resume(attempt = 0) {
 		clearTimeout(this.idleTimer);
+		clearTimeout(this.retryTimer);
 		this.kickAudioDevice();
 		if (this.ctx.state === 'running') return;
 		this.ctx
 			.resume()
 			.then(() => {
+				clearTimeout(this.retryTimer);
 				this.kickAudioDevice();
 			})
 			.catch((e: unknown) => {
 				logPlayback('webaudio-resume-failed', String(e));
 				this.armUnlock();
+				if (this.wantsSound() && attempt < 4) {
+					const delay = [300, 600, 1200, 2000][attempt] ?? 2000;
+					this.retryTimer = setTimeout(() => {
+						if (this.wantsSound() && this.ctx.state !== 'running' && this.ctx.state !== 'closed') {
+							this.resume(attempt + 1);
+						}
+					}, delay);
+				}
 			});
 	}
 
 	dispose() {
 		clearTimeout(this.idleTimer);
+		clearTimeout(this.retryTimer);
 		for (const el of this.elements) {
 			el.removeEventListener('play', this.onElementPlay);
 			for (const type of ['pause', 'ended', 'emptied']) el.removeEventListener(type, this.onElementIdle);

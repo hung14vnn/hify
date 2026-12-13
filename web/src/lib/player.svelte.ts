@@ -399,6 +399,8 @@ class Player {
 	private playRequested = false;
 	/** Playback failed while the page was hidden: retry once it is visible again. */
 	private resumeWhenVisible = false;
+	/** loadToken for which we already attempted a background pause+play frozen kick. */
+	private hiddenFrozenKickedToken = -1;
 	/** Track already reloaded once after a media error. */
 	private errorRetriedFor: string | null = null;
 	/** Tracks skipped in a row for errors; stops a dead server from cycling the queue. */
@@ -1774,6 +1776,7 @@ class Player {
 			this.errorSkips = 0;
 			this.load(this.index, true, this.time);
 		} else {
+			if (stuck) this.audio.pause();
 			this.play();
 			if (stuck) this.watchFrozen(this.audio);
 		}
@@ -1783,7 +1786,8 @@ class Player {
 	 * Checks, a moment after `playing`, that the clock actually moves. After a call iOS
 	 * can resume the element into "playing" with no sound and a frozen clock, and the
 	 * stall watchdog is off in the background, so nothing else notices. Visible: reload
-	 * it where it was. Hidden: a reload there is refused, so `onVisibilityChange` does it.
+	 * it where it was. Hidden: a reload there is refused, so kick WebAudio + pause/play once,
+	 * and mark `resumeWhenVisible` as backup.
 	 */
 	private watchFrozen(a: HTMLAudioElement) {
 		const from = a.currentTime;
@@ -1793,8 +1797,17 @@ class Player {
 			// Still waiting for data: the stall watchdog's case, not this one.
 			if (a.readyState < HAVE_FUTURE_DATA) return;
 			logPlayback('frozen', `t=${from.toFixed(1)}`);
-			if (document.hidden) this.resumeWhenVisible = true;
-			else this.recoverFrozen();
+			if (document.hidden) {
+				this.resumeWhenVisible = true;
+				if (this.hiddenFrozenKickedToken !== token) {
+					this.hiddenFrozenKickedToken = token;
+					this.output?.resume();
+					a.pause();
+					this.play();
+				}
+			} else {
+				this.recoverFrozen();
+			}
 		}, FROZEN_MS);
 	}
 
