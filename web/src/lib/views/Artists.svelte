@@ -13,6 +13,12 @@
 	// Render progressively; big libraries have thousands of artists.
 	let shown = $state(120);
 	let query = $state('');
+	let debouncedQuery = $state('');
+	$effect(() => {
+		const value = query;
+		const timer = setTimeout(() => (debouncedQuery = value), 180);
+		return () => clearTimeout(timer);
+	});
 	let sort = $state<'name' | 'albums'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 
@@ -27,15 +33,36 @@
 		return [...map.entries()];
 	}
 
+	// Filter + localeCompare over thousands of artists is expensive; only redo it
+	// when the list, sort setting, or debounced query actually changes.
+	let filterCache: {
+		source: Artist[];
+		q: string;
+		sort: 'name' | 'albums';
+		dir: 'asc' | 'desc';
+		value: Artist[];
+	} | null = null;
+
 	function filtered(list: Artist[]) {
-		return list
-			.filter((artist) => artist.name.toLowerCase().includes(query.toLowerCase()))
+		const q = debouncedQuery.toLowerCase().trim();
+		if (
+			filterCache &&
+			filterCache.source === list &&
+			filterCache.q === q &&
+			filterCache.sort === sort &&
+			filterCache.dir === sortDir
+		)
+			return filterCache.value;
+		const value = list
+			.filter((artist) => artist.name.toLowerCase().includes(q))
 			.sort((a, b) => {
 				const order = sort === 'albums'
 					? (a.albumCount ?? 0) - (b.albumCount ?? 0)
 					: a.name.localeCompare(b.name);
 				return sortDir === 'asc' ? order : -order;
 			});
+		filterCache = { source: list, q, sort, dir: sortDir, value };
+		return value;
 	}
 </script>
 

@@ -20,6 +20,14 @@
 
 	type SortKey = 'added' | 'title' | 'artist' | 'album';
 	let query = $state('');
+	// Debounce the heavy filter/sort work: the input itself stays responsive
+	// because it is bound to `query`, only the result list waits.
+	let debouncedQuery = $state('');
+	$effect(() => {
+		const value = query;
+		const timer = setTimeout(() => (debouncedQuery = value), 180);
+		return () => clearTimeout(timer);
+	});
 	let sort = $state<SortKey>('added');
 	let sortDir = $state<'asc' | 'desc'>('desc');
 	let downloadedIds = $state(new Set<string>());
@@ -118,19 +126,36 @@
 		return text;
 	}
 
+	const foldedFields = new WeakMap<Song, string[]>();
+	const distanceCache = new Map<string, number>();
+	function fieldsOf(song: Song): string[] {
+		let fields = foldedFields.get(song);
+		if (!fields) {
+			fields = [song.title, song.artist, song.album]
+				.filter(Boolean)
+				.map((value) => fold(value ?? ''));
+			foldedFields.set(song, fields);
+		}
+		return fields;
+	}
+
 	function fuzzyMatch(song: Song, term: string): boolean {
-		const fields = [song.title, song.artist, song.album]
-			.filter(Boolean)
-			.map((value) => fold(value ?? ''));
+		const fieldWords = fieldsOf(song).flatMap((value) => value.split(' '));
 		const queryWords = term.split(' ').filter(Boolean);
-		const fieldWords = fields.flatMap((value) => value.split(' '));
 		if (!queryWords.length || !fieldWords.length) return false;
 		const score =
 			queryWords.reduce((total, word) => {
 				const best = Math.max(
 					...fieldWords.map((candidate) => {
-						const distance = editDistance(word, candidate);
-						return 1 - distance / Math.max(word.length, candidate.length);
+						const key = `${word}\u0000${candidate}`;
+						let similarity = distanceCache.get(key);
+						if (similarity === undefined) {
+							const distance = editDistance(word, candidate);
+							similarity = 1 - distance / Math.max(word.length, candidate.length);
+							if (distanceCache.size > 20_000) distanceCache.clear();
+							distanceCache.set(key, similarity);
+						}
+						return similarity;
 					})
 				);
 				return total + best;
@@ -139,7 +164,24 @@
 		return score >= threshold;
 	}
 
-	function view(songs: Song[]): Song[] {
+	// Sorting thousands of liked songs on every keystroke (or every unrelated
+	// re-render) was the main cause of typing lag. Cache by source identity +
+	// sort settings; typing only reuses the same sorted array.
+	let sortedCache: {
+		source: Song[];
+		sort: SortKey;
+		dir: 'asc' | 'desc';
+		value: Song[];
+	} | null = null;
+
+	function sortedSongs(songs: Song[]): Song[] {
+		if (
+			sortedCache &&
+			sortedCache.source === songs &&
+			sortedCache.sort === sort &&
+			sortedCache.dir === sortDir
+		)
+			return sortedCache.value;
 		const sorted = [...songs].sort((a, b) => {
 			let order = 0;
 			if (sort === 'artist') order = (a.artist ?? '').localeCompare(b.artist ?? '');
@@ -149,7 +191,13 @@
 			else order = a.title.localeCompare(b.title);
 			return sortDir === 'asc' ? order : -order;
 		});
-		const term = fold(query);
+		sortedCache = { source: songs, sort, dir: sortDir, value: sorted };
+		return sorted;
+	}
+
+	function view(songs: Song[]): Song[] {
+		const sorted = sortedSongs(songs);
+		const term = fold(debouncedQuery);
 		if (!term) return sorted;
 		const exact = sorted.filter((song) => searchText(song).includes(term));
 		return exact.length ? exact : sorted.filter((song) => fuzzyMatch(song, term));

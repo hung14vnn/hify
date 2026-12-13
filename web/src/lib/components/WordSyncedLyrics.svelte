@@ -1,15 +1,68 @@
 <script module lang="ts">
-	const AM_LYRICS_CDN_URL =
-		"https://cdn.jsdelivr.net/npm/@uimaxbai/am-lyrics/dist/src/am-lyrics.min.js";
+	// Vendored at build time by scripts/vendor-am-lyrics.mjs from the pinned
+	// @uimaxbai/am-lyrics npm package. Same origin: no CDN round-trip, works
+	// offline, and the service worker precaches it with the other static files.
+	// Upgrade with: npm install -D @uimaxbai/am-lyrics@<version> --save-exact
+	// then rebuild. BASE_URL keeps it working under PLAYER_BASE sub-paths.
+	const AM_LYRICS_URL = `${import.meta.env.BASE_URL}vendor/am-lyrics.min.js`;
 
-	let cdnPromise: Promise<void> | null = null;
+	// am-lyrics' `ttml` property is parsed locally and short-circuits every external
+	// provider (AmLyrics.ts:1221). Keep the generated TTML of songs we already
+	// searched so reopening them costs zero network requests.
+	const TTML_CACHE_KEY = "hify:am-lyrics-ttml:v1";
+	const TTML_CACHE_LIMIT = 80;
+	let ttmlCache: Map<string, string> | undefined;
+
+	function cache(): Map<string, string> {
+		if (ttmlCache) return ttmlCache;
+		ttmlCache = new Map();
+		try {
+			const raw = localStorage.getItem(TTML_CACHE_KEY);
+			if (raw) for (const [key, value] of Object.entries(JSON.parse(raw))) {
+				if (typeof value === "string") ttmlCache.set(key, value);
+			}
+		} catch {
+			/* private mode / corrupt data: start empty */
+		}
+		return ttmlCache;
+	}
+
+	/** Exposed to the Account page so the user can drop stale lyrics. */
+	export function lyricsCacheCount(): number {
+		return cache().size;
+	}
+
+	export function clearLyricsCache() {
+		ttmlCache = new Map();
+		try {
+			localStorage.removeItem(TTML_CACHE_KEY);
+		} catch {
+			/* nothing to remove */
+		}
+	}
+
+	function rememberTtml(key: string, ttml: string) {
+		if (!ttml) return;
+		const store = cache();
+		if (store.get(key) === ttml) return;
+		store.delete(key);
+		store.set(key, ttml);
+		while (store.size > TTML_CACHE_LIMIT) store.delete(store.keys().next().value!);
+		try {
+			localStorage.setItem(TTML_CACHE_KEY, JSON.stringify(Object.fromEntries(store)));
+		} catch {
+			/* quota: keep the in-memory copy for this session */
+		}
+	}
+
+	let scriptPromise: Promise<void> | null = null;
 
 	function loadAmLyrics(): Promise<void> {
 		if (typeof window === "undefined") return Promise.resolve();
 		if (customElements.get("am-lyrics")) return Promise.resolve();
-		if (cdnPromise) return cdnPromise;
+		if (scriptPromise) return scriptPromise;
 
-		cdnPromise = new Promise<void>((resolve, reject) => {
+		scriptPromise = new Promise<void>((resolve, reject) => {
 			const whenDefined = () =>
 				customElements
 					.whenDefined("am-lyrics")
@@ -17,21 +70,20 @@
 
 			const script = document.createElement("script");
 			script.type = "module";
-			script.src = AM_LYRICS_CDN_URL;
-			script.crossOrigin = "anonymous";
-			script.dataset.amLyricsCdn = "true";
+			script.src = AM_LYRICS_URL;
+			script.dataset.amLyricsLocal = "true";
 
 			script.onload = whenDefined;
 			script.onerror = () => {
-				cdnPromise = null;
+				scriptPromise = null;
 				script.remove();
-				reject(new Error("Failed to load am-lyrics from jsDelivr"));
+				reject(new Error("Failed to load the local am-lyrics bundle"));
 			};
 
 			document.head.appendChild(script);
 		});
 
-		return cdnPromise;
+		return scriptPromise;
 	}
 </script>
 
@@ -46,7 +98,24 @@
 		/** Lit state, private in its typings but readable at runtime. */
 		lyrics?: unknown[];
 		isLoading?: boolean;
+		ttml?: string;
+		lyricsSource?: string;
+		currentSourceIndex?: number;
+		availableSources?: { source?: string; originalTTML?: string }[];
+		/** Private in the component's typings, present at runtime. */
+		generateTTML?: () => string;
 	};
+
+	/** Prefer the provider's original TTML; normalise through generateTTML otherwise. */
+	function ttmlOf(target: AmLyricsElement): string {
+		try {
+			const source = target.availableSources?.[target.currentSourceIndex ?? 0];
+			if (source && source.source === target.lyricsSource && source.originalTTML) return source.originalTTML;
+			return target.generateTTML?.() ?? "";
+		} catch {
+			return "";
+		}
+	}
 
 	interface Props {
 		title: string;
@@ -57,6 +126,9 @@
 		isPlaying?: boolean;
 		active?: boolean;
 		isrc?: string;
+		/** Spotify track id (without the app's `st-` prefix): skips am-lyrics'
+		 * Spotify token + /search + ISRC lookup before fetching Spicy lyrics. */
+		spotifyId?: string;
 		maxFps?: number;
 		onseek?: (seconds: number) => void;
 		/** am-lyrics found nothing (or couldn't load): the caller falls back. */
@@ -80,6 +152,7 @@
 		/** False while the panel is hidden behind the queue: stop publishing time. */
 		active = true,
 		isrc = "",
+		spotifyId = "",
 		maxFps = 60,
 		onseek = () => {},
 		onunavailable = () => {},
@@ -109,7 +182,7 @@
 	// Rounded: the player swaps the metadata's whole seconds for the media's exact
 	// float once it loads, which used to refetch (and flash) the lyrics every track.
 	const songKey = $derived(
-		[title, artist, album, isrc, Math.round(durationSeconds)].join("|"),
+		[title, artist, album, isrc, spotifyId, Math.round(durationSeconds)].join("|"),
 	);
 
 	// Clock: không cần reactive, chỉ dùng nội bộ
@@ -208,6 +281,9 @@
 		target.setAttribute("query", `${title} ${artist}`.trim());
 		setOrRemove(target, "song-album", album);
 		setOrRemove(target, "isrc", isrc);
+		setOrRemove(target, "spotify-id", spotifyId);
+		// A previous search for this exact song is replayed locally (no providers).
+		setOrRemove(target, "ttml", cache().get(untrack(() => songKey)) ?? "");
 		setOrRemove(
 			target,
 			"song-duration",
@@ -217,6 +293,10 @@
 
 		target.setAttribute("autoscroll", "");
 		target.setAttribute("translation-language", "vi");
+		// Skip am-lyrics' final Google/alternates discovery round. The provider
+		// chain (lrc.red → Bini → Spicy → Unison → YouLy → LRCLIB → Genius) is
+		// already broad; the extra round is slow and adds many requests.
+		target.setAttribute("no-auto-alternates", "");
 	}
 
 	function hideSourceFooter(target: AmLyricsElement) {
@@ -328,8 +408,10 @@
 			if (cancelled || !target) return;
 			if (!target.isLoading) {
 				settledKey = key;
-				if (target.lyrics?.length) onavailable();
-				else onunavailable();
+				if (target.lyrics?.length) {
+					rememberTtml(key, ttmlOf(target));
+					onavailable();
+				} else onunavailable();
 				return;
 			}
 

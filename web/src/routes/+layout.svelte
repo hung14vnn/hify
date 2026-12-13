@@ -190,12 +190,20 @@
 
 	onMount(() => {
 		const viewport = window.visualViewport;
+		// Chrome/Safari fire visualViewport scroll continuously while the URL bar
+		// collapses. Throttle to one write per frame and ignore sub-pixel jitter,
+		// otherwise the whole dock (mini player + tabs) is patched every event.
+		let insetFrame = 0;
 		const updateKeyboardInset = () => {
-			if (!viewport) return;
-			keyboardInset = Math.max(
-				0,
-				window.innerHeight - viewport.height - viewport.offsetTop,
-			);
+			if (!viewport || insetFrame) return;
+			insetFrame = requestAnimationFrame(() => {
+				insetFrame = 0;
+				const next = Math.max(
+					0,
+					window.innerHeight - viewport.height - viewport.offsetTop,
+				);
+				if (Math.abs(next - keyboardInset) >= 1) keyboardInset = next;
+			});
 		};
 		const onPopState = () => {
 			if (ui.nowPlaying) ui.closeNowPlaying(true);
@@ -240,6 +248,7 @@
 			removeEventListener("popstate", onPopState);
 			document.removeEventListener("visibilitychange", onVisibilityChange);
 			clearInterval(updateTimer);
+			if (insetFrame) cancelAnimationFrame(insetFrame);
 			if ("serviceWorker" in navigator) {
 				navigator.serviceWorker.removeEventListener(
 					"controllerchange",
@@ -284,7 +293,7 @@
 		<div
 			class="dock"
 			class:dock-compact={compactDock}
-			style={`--keyboard-inset: ${keyboardInset}px`}
+			style:--keyboard-inset={`${keyboardInset}px`}
 		>
 			<MiniPlayer {compactDock} />
 			<TabBar {compactDock} onexpand={() => (compactDock = false)} />

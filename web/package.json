@@ -6,6 +6,8 @@
 	"description": "FLAC-first music player",
 	"scripts": {
 		"dev": "vite dev",
+		"prebuild": "node scripts/vendor-am-lyrics.mjs",
+		"vendor:am-lyrics": "node scripts/vendor-am-lyrics.mjs",
 		"build": "vite build",
 		"preview": "vite preview",
 		"prepare": "svelte-kit sync || echo \"\"",
@@ -17,6 +19,7 @@
 		"@sveltejs/kit": "^2.70.3",
 		"@sveltejs/vite-plugin-svelte": "^6.2.4",
 		"@types/node": "^20.19.43",
+		"@uimaxbai/am-lyrics": "1.11.0",
 		"jsdom": "^26.1.0",
 		"svelte": "^5.57.1",
 		"svelte-check": "^4.7.6",

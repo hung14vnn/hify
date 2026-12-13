@@ -40,6 +40,13 @@
 	// Give quick word lyrics first choice, then request server lyrics once for this track.
 	let fallbackSong = $state.raw<Song | null>(null);
 	const songId = $derived(song?.id);
+	// The backend encodes Spotify tracks as `st-<22-char Spotify id>` (api/models.py).
+	// Passing it to am-lyrics skips its Spotify token fetch + /search + ISRC lookup.
+	const spotifyId = $derived(
+		song?.id?.startsWith("st-") && /^[A-Za-z0-9]{22}$/.test(song.id.slice(3))
+			? song.id.slice(3)
+			: ""
+	);
 	$effect(() => {
 		void songId;
 		lyrics = undefined;
@@ -114,6 +121,7 @@
 					isPlaying={player.playing && !player.buffering}
 					active={activePanel}
 					isrc={song.isrc?.[0] ?? ""}
+					spotifyId={spotifyId}
 					onseek={(s) => player.seek(s)}
 					onunavailable={() => (wordSynced = false)}
 					onavailable={() => (wordSynced = true)}

@@ -22,8 +22,12 @@
 	const shown = $derived(dragging ? dragValue : value);
 	const percentage = $derived(max > 0 ? Math.min(1, Math.max(0, shown / max)) : 0);
 
+	// Read the track's box once per drag. Re-reading it on every pointermove
+	// (after our own state write) forces a layout each event.
+	let dragRect: DOMRect | null = null;
+
 	function setFromPointer(event: PointerEvent, element: HTMLElement) {
-		const rect = element.getBoundingClientRect();
+		const rect = dragRect ?? element.getBoundingClientRect();
 		const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
 		const next = ratio * (max || 1);
 		dragValue = next;
@@ -37,6 +41,7 @@
 		if (!(element instanceof HTMLElement)) return;
 		dragging = true;
 		dragValue = value;
+		dragRect = element.getBoundingClientRect();
 		try {
 			element.setPointerCapture(event.pointerId);
 		} catch {
@@ -59,6 +64,7 @@
 				? setFromPointer(event, element)
 				: dragValue;
 		dragging = false;
+		dragRect = null;
 		oninput?.(null);
 		onchange(next);
 		if (element instanceof HTMLElement && element.hasPointerCapture(event.pointerId)) {
@@ -135,7 +141,6 @@
 		inset: 0;
 		border-radius: 99px;
 		background: var(--slider-fill, var(--text-2));
-		will-change: transform;
 	}
 	.slider:focus-visible {
 		outline: 2px solid var(--accent);

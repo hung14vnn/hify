@@ -104,11 +104,16 @@
 		const first = before;
 		before = null;
 		if (!root || !first || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-		for (const el of root.querySelectorAll<HTMLElement>('[data-flip]')) {
-			el.getAnimations().forEach((a) => a.cancel());
-		}
+		const nodes = Array.from(root.querySelectorAll<HTMLElement>('[data-flip]'));
+		// Cancel old animations before measuring LAST, so the final boxes are real.
+		for (const el of nodes) el.getAnimations().forEach((a) => a.cancel());
+
+		// All layout reads first, then all writes: interleaving getBoundingClientRect
+		// / getComputedStyle with animate() on every row caused layout thrashing
+		// at the exact moment a scroll direction change compacts the dock.
 		const last = measure(root);
-		for (const el of root.querySelectorAll<HTMLElement>('[data-flip]')) {
+		const moves: { el: HTMLElement; dx: number; dy: number; k: number; rest: string }[] = [];
+		for (const el of nodes) {
 			const a = first.get(el.dataset.flip!);
 			const b = last.get(el.dataset.flip!);
 			if (!a || !b) continue;
@@ -119,7 +124,9 @@
 			const k = 'flipScale' in el.dataset && b.width ? a.width / b.width : 1;
 			if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(k - 1) < 0.005) continue;
 			const end = getComputedStyle(el).transform;
-			const rest = end === 'none' ? '' : end;
+			moves.push({ el, dx, dy, k, rest: end === 'none' ? '' : end });
+		}
+		for (const { el, dx, dy, k, rest } of moves) {
 			el.animate(
 				[{ transform: `translate(${dx}px, ${dy}px) scale(${k}) ${rest}` }, { transform: rest || 'none' }],
 				{ duration: FLIP_MS, easing: FLIP_EASE }

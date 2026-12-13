@@ -4,6 +4,10 @@
   import Avatar from "../components/Avatar.svelte";
   import Icon from "../components/Icon.svelte";
   import Slider from "../components/Slider.svelte";
+  import {
+    clearLyricsCache,
+    lyricsCacheCount,
+  } from "../components/WordSyncedLyrics.svelte";
   import { plural } from "../format";
   import { ui } from "../ui.svelte";
   import {
@@ -49,6 +53,13 @@
   }
 
   let cacheCleared = $state(false);
+  let lyricsCount = $state(0);
+  onMount(() => (lyricsCount = lyricsCacheCount()));
+  function clearLyrics() {
+    clearLyricsCache();
+    lyricsCount = 0;
+    ui.showToast("Lyrics cache cleared");
+  }
   async function clearArtCache() {
     try {
       const keys = await caches.keys();
@@ -323,7 +334,7 @@
   const parsedLog = $derived(parseLog(playbackLog));
   const parsedApiErrorLog = $derived(parseApiErrorLog(apiErrorLog));
 
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
 
   function refreshPlaybackLog() {
     playbackLog = readPlaybackLog();
@@ -518,6 +529,24 @@
         class="btn small secondary"
         disabled={cacheCleared}
         onclick={clearArtCache}>{cacheCleared ? "Cleared" : "Clear"}</button
+      >
+    </div>
+    <div class="row" style="border-top: 0.5px solid var(--hairline);">
+      <span class="icon-box" style="background: var(--accent);"
+        ><Icon name="lyrics" size={18} /></span
+      >
+      <div class="text">
+        <span class="label">Lyrics Cache</span>
+        <span class="detail"
+          >{lyricsCount === 0
+            ? "No saved lyrics"
+            : plural(lyricsCount, "song")} on this device.</span
+        >
+      </div>
+      <button
+        class="btn small secondary"
+        disabled={lyricsCount === 0}
+        onclick={clearLyrics}>Clear</button
       >
     </div>
     <div class="row" style="border-top: 0.5px solid var(--hairline);">

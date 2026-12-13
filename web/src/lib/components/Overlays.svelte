@@ -404,7 +404,6 @@
 			0 12px 40px rgba(0, 0, 0, 0.28),
 			0 0 0 0.5px var(--hairline);
 		transform-origin: top left;
-		will-change: transform, opacity;
 	}
 	.menu button {
 		animation: item-in 0.28s var(--spring-gentle) both;
@@ -479,7 +478,6 @@
 		background: var(--bg-elevated);
 		box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
 		overflow: hidden;
-		will-change: transform, opacity;
 	}
 	.sheet header {
 		display: flex;
@@ -690,7 +688,6 @@
 		background: var(--menu, rgba(32, 32, 35, 0.9));
 		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
 		white-space: nowrap;
-		will-change: transform, opacity;
 	}
 	.update-banner {
 		position: fixed;
@@ -712,7 +709,15 @@
 		-webkit-backdrop-filter: blur(20px);
 		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
 		white-space: nowrap;
-		will-change: transform, opacity;
+	}
+	/* blur(20px) is the most expensive filter on a mobile GPU and this banner
+	   is transient; use the opaque menu colour on touch devices. */
+	@media (pointer: coarse) {
+		.update-banner {
+			backdrop-filter: none;
+			-webkit-backdrop-filter: none;
+			background: var(--menu, rgba(32, 32, 35, 0.96));
+		}
 	}
 	.update-reload {
 		padding: 4px 12px;

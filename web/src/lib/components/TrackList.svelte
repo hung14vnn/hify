@@ -65,13 +65,17 @@
 	// Stable row keys: the song id, plus a counter for repeats (a playlist can hold
 	// the same song twice). Keying by position instead would remount almost every
 	// row whenever the list is filtered or re-sorted.
+	let keysCache: { source: Song[]; value: string[] } | null = null;
 	const keys = $derived.by(() => {
+		if (keysCache?.source === songs) return keysCache.value;
 		const seen = new Map<string, number>();
-		return songs.map((s) => {
+		const value = songs.map((s) => {
 			const n = seen.get(s.id) ?? 0;
 			seen.set(s.id, n + 1);
 			return n ? `${s.id}#${n}` : s.id;
 		});
+		keysCache = { source: songs, value };
+		return value;
 	});
 	const multiDisc = $derived(variant === 'album' && new Set(songs.map((s) => s.discNumber ?? 1)).size > 1);
 

@@ -6,7 +6,7 @@
 	import { audioSettings } from "../playback/audioSettings.svelte";
 	import Artwork from "./Artwork.svelte";
 	import Icon from "./Icon.svelte";
-	import { onMount, tick } from "svelte";
+	import { onDestroy, onMount, tick } from "svelte";
 
 	const player = getPlayer();
 	let {
@@ -149,7 +149,17 @@
 
 	/** Scrolling down the queue hides the player controls; scrolling up (or reaching
 	 * the top) brings them back, like the iOS queue sheet. */
+	// scrollHeight/clientHeight are layout reads; at most one pass per frame.
+	let scrollFrame = 0;
 	function handleScroll() {
+		if (!queueContent || scrollFrame) return;
+		scrollFrame = requestAnimationFrame(() => {
+			scrollFrame = 0;
+			applyScroll();
+		});
+	}
+
+	function applyScroll() {
 		if (!queueContent) return;
 		const top = queueContent.scrollTop;
 		if (visible && upcomingLimit < upcomingCount && top > lastScrollTop &&
@@ -184,6 +194,11 @@
 			scrollToPlayingNext("auto");
 			animateQueueChanges = true;
 		});
+	});
+
+	onDestroy(() => {
+		if (scrollFrame) cancelAnimationFrame(scrollFrame);
+		if (dragFrame) cancelAnimationFrame(dragFrame);
 	});
 
 	$effect(() => {

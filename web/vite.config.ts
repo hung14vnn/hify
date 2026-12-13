@@ -32,6 +32,7 @@ export default defineConfig({
 	},
 	test: {
 		environment: 'jsdom',
+		setupFiles: ['./src/test/setup.ts'],
 		include: ['src/**/*.spec.ts'],
 		// Player tests re-import the store per test (vi.resetModules); compiling it can
 		// exceed the 5s default while other files run in parallel.

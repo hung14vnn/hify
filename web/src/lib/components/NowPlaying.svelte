@@ -3,7 +3,7 @@
 	// large art near the top that shrinks while paused, and a three-button footer
 	// (lyrics · output device · queue). Lyrics/queue sit beside the art on desktop
 	// and replace it on phones.
-	import { tick } from "svelte";
+	import { onDestroy, tick } from "svelte";
 	import { cubicOut } from "svelte/easing";
 	import { time } from "../format";
 	import { toggleKaraoke } from "../karaoke";
@@ -819,6 +819,7 @@
 		startX = e.touches[0].clientX;
 		startY = e.touches[0].clientY;
 		edgeDrag = 0;
+		pendingDragY = 0;
 		isEdgeSwipe =
 			startX < EDGE_SWIPE_PX ||
 			startX > window.innerWidth - EDGE_SWIPE_PX;
@@ -832,6 +833,12 @@
 			);
 	}
 
+	// touchmove fires at the display refresh rate (up to 120 Hz). Writing an inline
+	// transform + toggling `transition` on the full-screen root every event forces
+	// a style recalc of the whole sheet. Publish at most once per frame instead.
+	let pendingDragY = 0;
+	let dragFrame = 0;
+
 	function onTouchMove(e: TouchEvent) {
 		if (isEdgeSwipe) {
 			const dx = e.touches[0].clientX - startX;
@@ -839,7 +846,21 @@
 				startX < EDGE_SWIPE_PX ? Math.max(0, dx) : Math.max(0, -dx);
 			return;
 		}
-		if (dismissGesture) dragY = Math.max(0, e.touches[0].clientY - startY);
+		if (!dismissGesture) return;
+		pendingDragY = Math.max(0, e.touches[0].clientY - startY);
+		if (dragFrame) return;
+		dragFrame = requestAnimationFrame(() => {
+			dragFrame = 0;
+			dragY = pendingDragY;
+		});
+	}
+
+	function flushDrag() {
+		if (dragFrame) {
+			cancelAnimationFrame(dragFrame);
+			dragFrame = 0;
+		}
+		dragY = pendingDragY;
 	}
 
 	function onTouchEnd() {
@@ -849,9 +870,17 @@
 			edgeDrag = 0;
 			return;
 		}
-		if (dismissGesture) dragY > 110 ? close() : (dragY = 0);
+		if (dismissGesture) {
+			flushDrag();
+			dragY > 110 ? close() : (dragY = 0);
+		}
+		pendingDragY = 0;
 		dismissGesture = false;
 	}
+
+	onDestroy(() => {
+		if (dragFrame) cancelAnimationFrame(dragFrame);
+	});
 
 	function close() {
 		// The mini player is audio-only: keep playback going from the video's position.
@@ -1221,6 +1250,7 @@
 	transition:morph
 	class="np"
 	class:closing={!ui.nowPlaying}
+	class:dragging={dragY > 0}
 	class:panel-open={mobileOpen}
 	style:--np-h="{npHeight}px"
 	style:--np-top={currentDisplay?.tint?.top}
@@ -1229,7 +1259,7 @@
 		currentDisplay?.tint?.top}
 	bind:clientHeight={npHeight}
 	style:transform={dragY ? `translateY(${dragY}px)` : undefined}
-	style:transition={dragY || !ui.nowPlaying ? "none" : undefined}
+	style:transition={!ui.nowPlaying ? "none" : undefined}
 	ontouchstart={onTouchStart}
 	ontouchmove={onTouchMove}
 	ontouchend={onTouchEnd}
@@ -2102,7 +2132,6 @@
 		background: #3a3a3c;
 		overflow: hidden;
 		contain: layout style paint;
-		will-change: transform;
 		display: flex;
 		flex-direction: column;
 		transition: transform 0.25s ease;
@@ -2110,6 +2139,11 @@
 		--text-2: rgb(255 255 255 / 0.6);
 		--slider-fill: rgb(255 255 255 / 0.62);
 		--slider-track: rgb(255 255 255 / 0.2);
+	}
+	/* Only suppress the snap-back transition while the finger is down. A class
+	   avoids rewriting the inline `transition` property on every touch frame. */
+	.np.dragging {
+		transition: none;
 	}
 
 	/* ---- backdrop --------------------------------------------------------------- */
@@ -2671,6 +2705,15 @@
 		}
 		100% {
 			background-position: 0% 0;
+		}
+	}
+	/* background-position is a paint property: on phones this repaints the text
+	   every frame for as long as a crossfade notice is visible. Keep the gradient,
+	   drop the animation. */
+	@media (max-width: 899px), (pointer: coarse) {
+		.fade-notice-text {
+			animation: none;
+			background-position: 50% 0;
 		}
 	}
 	@keyframes mixPulse {

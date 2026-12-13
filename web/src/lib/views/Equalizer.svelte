@@ -29,8 +29,12 @@
 		return `${db > 0 ? "+" : db < 0 ? "−" : ""}${Math.abs(db).toFixed(1)} dB`;
 	}
 
+	// The knob's box is fixed during a drag; reading it on every pointermove after
+	// setBand() has written state forces a layout each event.
+	let dragRect: DOMRect | null = null;
+
 	function setFromPointer(i: number, e: PointerEvent) {
-		const rect = tracks[i]?.getBoundingClientRect();
+		const rect = dragRect;
 		if (!rect) return;
 		const f = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
 		const db = Math.round((EQ_MAX_DB - f * RANGE) / STEP) * STEP;
@@ -41,6 +45,7 @@
 		if (!on) return;
 		e.preventDefault();
 		dragging = i;
+		dragRect = tracks[i]?.getBoundingClientRect() ?? null;
 		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
 		setFromPointer(i, e);
 	}
@@ -167,8 +172,8 @@
 						aria-disabled={!on}
 						onpointerdown={(e) => onpointerdown(i, e)}
 						onpointermove={(e) => onpointermove(i, e)}
-						onpointerup={() => (dragging = null)}
-						onpointercancel={() => (dragging = null)}
+						onpointerup={() => { dragging = null; dragRect = null; }}
+						onpointercancel={() => { dragging = null; dragRect = null; }}
 						onkeydown={(e) => onkeydown(i, e)}
 					>
 						<div class="track" bind:this={tracks[i]}>

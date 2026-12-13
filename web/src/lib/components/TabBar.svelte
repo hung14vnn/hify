@@ -83,6 +83,7 @@
 <nav class="tabbar" class:collapsed class:searching aria-label="Tabs">
 	<div class="pill" bind:clientWidth={pw}>
 		<span class="bg" aria-hidden="true"></span>
+		<span class="bg-circle" aria-hidden="true"></span>
 		<div class="tabs" style:--i={activeIndex} style:--n={tabs.length}>
 			<span class="indicator" aria-hidden="true"></span>
 			{#each tabs as tab}
@@ -181,15 +182,32 @@
 			0 6px 24px rgb(0 0 0 / 0.16),
 			inset 0 0 0 0.5px rgb(255 255 255 / 0.04);
 		contain: layout paint;
-		transition:
-			width var(--dur, 0.5s) var(--ease, ease),
-			height var(--dur, 0.5s) var(--ease, ease),
-			top var(--dur, 0.5s) var(--ease, ease);
+		/* Cross-fade to a real 48px circle instead of animating width/height or
+		   scaling non-uniformly: both distort the border/shadow (see .bg-circle). */
+		transition: opacity var(--dur, 0.5s) var(--ease, ease);
 	}
 	.tabbar.collapsed .bg {
+		opacity: 0;
+	}
+	.bg-circle {
+		position: absolute;
+		left: 0;
+		top: calc((var(--tab-h, 58px) - var(--btn, 48px)) / 2);
 		width: var(--btn, 48px);
 		height: var(--btn, 48px);
-		top: calc((var(--tab-h, 58px) - var(--btn, 48px)) / 2);
+		box-sizing: border-box;
+		border: 0.5px solid var(--hairline);
+		border-radius: 50%;
+		background: var(--tabbar);
+		box-shadow:
+			0 6px 24px rgb(0 0 0 / 0.16),
+			inset 0 0 0 0.5px rgb(255 255 255 / 0.04);
+		contain: layout paint;
+		opacity: 0;
+		transition: opacity var(--dur, 0.5s) var(--ease, ease);
+	}
+	.tabbar.collapsed .bg-circle {
+		opacity: 1;
 	}
 
 	.tabs {
@@ -216,7 +234,6 @@
 		transition:
 			transform 0.45s var(--ease, cubic-bezier(0.32, 0.72, 0, 1)),
 			opacity calc(var(--dur, 0.5s) * 0.5) var(--ease, ease);
-		will-change: transform;
 	}
 	.tabbar.collapsed .indicator {
 		opacity: 0;
@@ -284,7 +301,6 @@
 			inset 0 0 0 0.5px rgb(255 255 255 / 0.04);
 		color: var(--text);
 		transform-origin: right center;
-		will-change: transform, opacity;
 		transition:
 			transform var(--dur, 0.5s) var(--ease, ease),
 			opacity calc(var(--dur, 0.5s) * 0.4) var(--ease, ease);
@@ -315,7 +331,6 @@
 		transform: scaleX(0.2);
 		opacity: 0;
 		pointer-events: none;
-		will-change: transform, opacity;
 		transition:
 			transform var(--dur, 0.5s) var(--ease, ease),
 			opacity calc(var(--dur, 0.5s) * 0.4) var(--ease, ease);
@@ -394,7 +409,8 @@
 		.tabbar.collapsed:not(.searching) {
 			--collapse-dur: calc(var(--dur, 0.5s) * 0.5);
 		}
-		.tabbar.collapsed:not(.searching) .bg {
+		.tabbar.collapsed:not(.searching) .bg,
+		.tabbar.collapsed:not(.searching) .bg-circle {
 			transition-duration: var(--collapse-dur);
 		}
 		.tabbar.collapsed:not(.searching) .indicator {
@@ -419,6 +435,7 @@
 
 	@media (prefers-reduced-motion: reduce) {
 		.bg,
+		.bg-circle,
 		.indicator,
 		.tabs a,
 		.label,
