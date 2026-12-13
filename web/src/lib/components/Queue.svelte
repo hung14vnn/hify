@@ -6,30 +6,145 @@
 	import { audioSettings } from "../playback/audioSettings.svelte";
 	import Artwork from "./Artwork.svelte";
 	import Icon from "./Icon.svelte";
-	import { flip } from "svelte/animate";
-	import { onMount } from "svelte";
+	import { onMount, tick } from "svelte";
 
 	const player = getPlayer();
-	let { oncontrols }: { oncontrols?: (visible: boolean) => void } = $props();
-	let queueContent: HTMLDivElement;
+	let {
+		visible = true,
+		oncontrols,
+	}: { visible?: boolean; oncontrols?: (visible: boolean) => void } = $props();
+	/** Older history is rarely wanted, and every row is an image plus handlers. */
+	const HISTORY_LIMIT = 50;
+	const PAGE_SIZE = 24;
+	let upcomingLimit = $state(PAGE_SIZE);
+	const historyOffset = $derived(Math.max(0, player.index - HISTORY_LIMIT));
+	const nextIndex = $derived(player.index + 1);
+	const upcomingCount = $derived(player.queue.length - nextIndex);
+	const shownHistory = $derived(queueRows(historyOffset, Math.max(0, player.index)));
+	const shownUpcoming = $derived(queueRows(nextIndex, nextIndex + upcomingLimit));
+
+	function queueRows(start: number, end: number) {
+		// A song can appear more than once, including the same object from a playlist.
+		const occurrences = new Map<string, number>();
+		return player.queue.slice(start, end).map((song) => {
+			const occurrence = occurrences.get(song.id) ?? 0;
+			occurrences.set(song.id, occurrence + 1);
+			return { song, key: `${song.id}#${occurrence}` };
+		});
+	}
+	/** Native row dragging is a mouse affordance; on touch it just adds work per row. */
+	let finePointer = $state(false);
+	let queueContent = $state<HTMLDivElement>();
+	let listEl = $state<HTMLOListElement | null>(null);
 	let playingNextHeader: HTMLElement;
+	let moreButton = $state<HTMLButtonElement>();
 	let lastScrollTop = 0;
 	let scrollAccum = 0;
 	let ignoreScrollUntil = 0;
 	let dragFrom = $state<number | null>(null);
 	let dragOver = $state<number | null>(null);
-	let animateQueueChanges = $state(true);
-	let clearingQueue = $state(false);
-	let clearTimers: ReturnType<typeof setTimeout>[] = [];
+	let animateQueueChanges = $state(false);
+	const clearRowTops = new WeakMap<HTMLElement, number>();
 	let touchDrag = $state<{ pointerId: number; from: number } | null>(null);
+	let dragFrame = 0;
+	let dragX = 0;
+	let dragY = 0;
+	const reducedMotion =
+		typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
+
+	const rows = new Set<HTMLElement>();
+	const visibleRows = new Set<HTMLElement>();
+	let rowObserver: IntersectionObserver | undefined;
+
+	function trackRow(row: HTMLElement) {
+		rows.add(row);
+		rowObserver?.observe(row);
+		return () => {
+			rowObserver?.unobserve(row);
+			visibleRows.delete(row);
+			rows.delete(row);
+		};
+	}
+
+	$effect(() => {
+		if (!visible || !queueContent || typeof IntersectionObserver === "undefined") return;
+		const observer = new IntersectionObserver((entries) => {
+			if (rowObserver !== observer) return;
+			for (const entry of entries) {
+				const row = entry.target as HTMLElement;
+				if (entry.isIntersecting && rows.has(row)) visibleRows.add(row);
+				else visibleRows.delete(row);
+			}
+		}, { root: queueContent });
+		rowObserver = observer;
+		for (const row of rows) observer.observe(row);
+		return () => {
+			observer.disconnect();
+			rowObserver = undefined;
+			visibleRows.clear();
+		};
+	});
+
+	function queueOutro(row: HTMLElement, options: Parameters<typeof queueItem>[1]) {
+		// Svelte may reuse a keyed row if it is added back during its exit.
+		return () => {
+			const top = clearRowTops.get(row);
+			clearRowTops.delete(row);
+			if (top !== undefined) row.style.top = `${top}px`;
+			else if (row.style.top) row.style.removeProperty("top");
+			if (!visible || !visibleRows.has(row) || !animateQueueChanges) return { duration: 0 };
+			return queueItem(row, top === undefined ? options : { direction: 1, duration: 220, delay: 0 });
+		};
+	}
+
+	async function withVisibleFlip(mutate: () => void) {
+		const first = new Map<HTMLElement, DOMRect>();
+		if (visible && !reducedMotion?.matches) {
+			for (const row of visibleRows) {
+				if (!row.inert) first.set(row, row.getBoundingClientRect());
+			}
+		}
+
+		mutate();
+		if (!first.size) return;
+		await tick();
+
+		for (const [row, box] of first) {
+			if (!visible || !row.isConnected || row.inert) continue;
+			const now = row.getBoundingClientRect();
+			const dx = box.left - now.left;
+			const dy = box.top - now.top;
+			if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+			row.animate(
+				[
+					{ transform: `translate3d(${dx}px, ${dy}px, 0)` },
+					{ transform: "translate3d(0, 0, 0)" },
+				],
+				{ duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+			);
+		}
+	}
 
 	function scrollToPlayingNext(behavior: ScrollBehavior = "smooth") {
 		if (!queueContent || !playingNextHeader) return;
 		ignoreScrollUntil = performance.now() + 600;
 		queueContent.scrollTo({
 			top: playingNextHeader.offsetTop - queueContent.offsetTop,
-			behavior,
+			behavior: reducedMotion?.matches ? "instant" : behavior,
 		});
+	}
+
+	function showMore() {
+		upcomingLimit = Math.min(upcomingCount, upcomingLimit + PAGE_SIZE);
+	}
+
+	async function showMoreAndFocus() {
+		const firstNewIndex = nextIndex + upcomingLimit;
+		showMore();
+		await tick();
+		listEl?.querySelector<HTMLButtonElement>(
+			`[data-queue-index="${firstNewIndex}"] .item`,
+		)?.focus();
 	}
 
 	/** Scrolling down the queue hides the player controls; scrolling up (or reaching
@@ -37,6 +152,11 @@
 	function handleScroll() {
 		if (!queueContent) return;
 		const top = queueContent.scrollTop;
+		if (visible && upcomingLimit < upcomingCount && top > lastScrollTop &&
+			document.activeElement !== moreButton &&
+			queueContent.scrollHeight - top - queueContent.clientHeight < 560) {
+			showMore();
+		}
 		if (performance.now() < ignoreScrollUntil) {
 			lastScrollTop = top;
 			scrollAccum = 0;
@@ -60,25 +180,54 @@
 	}
 
 	onMount(() => {
-		requestAnimationFrame(() => scrollToPlayingNext("auto"));
+		requestAnimationFrame(() => {
+			scrollToPlayingNext("auto");
+			animateQueueChanges = true;
+		});
 	});
+
+	$effect(() => {
+		const mq = window.matchMedia("(hover: hover) and (pointer: fine)");
+		const update = () => (finePointer = mq.matches);
+		update();
+		mq.addEventListener("change", update);
+		return () => mq.removeEventListener("change", update);
+	});
+
+	const rowAt = (x: number, y: number) => {
+		const row = document
+			.elementFromPoint(x, y)
+			?.closest<HTMLElement>("li[data-queue-index]");
+		const index = Number(row?.dataset.queueIndex);
+		return Number.isNaN(index) ? null : index;
+	};
 
 	function moveTouchDrag(event: PointerEvent) {
 		if (!touchDrag || event.pointerId !== touchDrag.pointerId) return;
-		const row = document
-			.elementFromPoint(event.clientX, event.clientY)
-			?.closest<HTMLElement>("li[data-queue-index]");
-		const index = Number(row?.dataset.queueIndex);
-		dragOver = Number.isNaN(index) ? null : index;
+		dragX = event.clientX;
+		dragY = event.clientY;
+		// Hit-testing forces a layout, so do it at most once per frame.
+		if (dragFrame) return;
+		dragFrame = requestAnimationFrame(() => {
+			dragFrame = 0;
+			if (!touchDrag) return;
+			const next = rowAt(dragX, dragY);
+			if (next !== dragOver) dragOver = next;
+		});
 	}
 
 	function finishTouchDrag(event: PointerEvent) {
 		if (!touchDrag || event.pointerId !== touchDrag.pointerId) return;
-		moveTouchDrag(event);
-		if (dragOver !== null && dragOver !== touchDrag.from)
-			player.moveUpNext(touchDrag.from, dragOver);
+		if (dragFrame) {
+			cancelAnimationFrame(dragFrame);
+			dragFrame = 0;
+		}
+		const from = touchDrag.from;
+		const to = rowAt(event.clientX, event.clientY);
 		touchDrag = null;
 		dragOver = null;
+		if (to !== null && to !== from)
+			void withVisibleFlip(() => player.moveUpNext(from, to));
 	}
 
 	function toggleShuffle() {
@@ -88,38 +237,18 @@
 	}
 
 	function clearQueue() {
-		if (!player.upNext.length) return;
+		if (!upcomingCount) return;
 
+		// The outro takes rows out of flow. Pin just the visible rows before
+		// removing the queue so each leaves from its own position.
+		if (visible && !reducedMotion?.matches) {
+			for (const row of visibleRows) {
+				if (!row.inert && row.parentElement === listEl) clearRowTops.set(row, row.offsetTop);
+			}
+		}
 		scrollToPlayingNext();
-
-		const count = player.upNext.length;
-		clearingQueue = true;
-		clearTimers.forEach((timer) => clearTimeout(timer));
-		clearTimers = [];
-
-		const animateCount = Math.min(count, 20);
-		if (count > animateCount) {
-			player.clearUpNext(animateCount);
-		}
-
-		// Remove from the bottom upward. Removing the whole array at once makes
-		// the browser reflow every outgoing row to the first line before it can
-		// play its horizontal outro.
-		for (let step = animateCount - 1; step >= 0; step--) {
-			const delay = (animateCount - 1 - step) * 45;
-			clearTimers.push(
-				setTimeout(
-					() => player.removeAt(player.index + 1 + step),
-					delay,
-				),
-			);
-		}
-		clearTimers.push(
-			setTimeout(
-				() => (clearingQueue = false),
-				(animateCount - 1) * 45 + 220,
-			),
-		);
+		upcomingLimit = PAGE_SIZE;
+		player.clearUpNext();
 	}
 
 	function jumpToTrack(index: number) {
@@ -128,6 +257,7 @@
 		// per-row outro so the remaining queue does not get pushed down one item
 		// at a time while the skipped rows animate away.
 		animateQueueChanges = false;
+		upcomingLimit = PAGE_SIZE;
 		player.jumpTo(index);
 		requestAnimationFrame(() => {
 			animateQueueChanges = true;
@@ -193,20 +323,21 @@
 	</div>
 
 	<div class="queue-content" bind:this={queueContent} onscroll={handleScroll}>
-	{#if player.history.length}
+	{#if shownHistory.length}
 		<section class="history" aria-label="Playback history">
 			<h3>History</h3>
 			<ol>
-				{#each player.history as song, i (song)}
-					<li class="history-item">
-						<button class="item" onclick={() => jumpToTrack(i)}>
+				{#each shownHistory as { song, key }, i (key)}
+					{@const index = historyOffset + i}
+					<li class="history-item" {@attach trackRow}>
+						<button class="item" onclick={() => jumpToTrack(index)}>
 							<span class="art"><Artwork id={song.coverArt} size={64} seed={song.album ?? song.title} /></span>
 							<span class="text">
 								<span class="title ellipsis">{song.title}</span>
 								<span class="artist ellipsis">{artistName(song)}</span>
 							</span>
 						</button>
-						<button class="remove" aria-label="Remove {song.title} from history" onclick={() => player.removeAt(i)}>
+						<button class="remove" aria-label="Remove {song.title} from history" onclick={() => void withVisibleFlip(() => player.removeAt(index))}>
 							<Icon name="close" size={16} />
 						</button>
 					</li>
@@ -234,7 +365,7 @@
 						</div>
 					{/key}
 				</div>
-				<div class="now-playing-bars" class:paused={!player.playing} aria-label="Playing">
+				<div class="now-playing-bars" class:paused={!player.playing || !visible} aria-label="Playing">
 					<span class="bar bar-1"></span>
 					<span class="bar bar-2"></span>
 					<span class="bar bar-3"></span>
@@ -246,13 +377,13 @@
 	<header bind:this={playingNextHeader}>
 		<div class="header-left">
 			<h3>Playing Next</h3>
-			{#if player.upNext.length}
+			{#if upcomingCount}
 				<span class="queue-count" transition:fadeOnly={{ duration: 180 }}>
-					{player.upNext.length} {player.upNext.length === 1 ? 'song' : 'songs'}
+					{upcomingCount} {upcomingCount === 1 ? 'song' : 'songs'}
 				</span>
 			{/if}
 		</div>
-		{#if player.upNext.length}
+		{#if upcomingCount}
 			<button class="clear" onclick={clearQueue} transition:fadeOnly={{ duration: 180 }}>
 				Clear
 			</button>
@@ -260,7 +391,7 @@
 	</header>
 
 	<div class="playing-next-body">
-		{#if !player.upNext.length}
+		{#if !upcomingCount}
 			<p
 				class="empty"
 				in:fadeOnly={{ duration: 220, delay: 100 }}
@@ -269,27 +400,25 @@
 				Nothing up next. Use “Play Next” on any song to add it here.
 			</p>
 		{/if}
-		<ol>
-			{#each player.upNext as song, j (song)}
-				{@const i = player.index + 1 + j}
+		<ol bind:this={listEl}>
+			{#each shownUpcoming as { song, key }, j (key)}
+				{@const i = nextIndex + j}
 				<li
+					{@attach trackRow}
 					data-queue-index={i}
+					aria-posinset={j + 1}
+					aria-setsize={upcomingCount}
 					in:queueItem={{
 						direction: -1,
-						duration: animateQueueChanges ? 220 : 0,
-						delay: animateQueueChanges ? Math.min(j, 8) * 45 : 0,
+						duration: animateQueueChanges && j < 8 ? 220 : 0,
+						delay: animateQueueChanges && j < 8 ? j * 45 : 0,
 					}}
-					out:queueItem={{
+					out:queueOutro={{
 						direction: 1,
 						duration: animateQueueChanges ? 220 : 0,
-						delay: clearingQueue
-							? 0
-							: animateQueueChanges
-								? Math.min(j, 8) * 45
-								: 0,
+						delay: animateQueueChanges && j < 8 ? j * 45 : 0,
 					}}
-					animate:flip={{ duration: clearingQueue ? 0 : 500 }}
-					draggable="true"
+					draggable={finePointer}
 					class:over={dragOver === i}
 					ondragstart={() => (dragFrom = i)}
 					ondragover={(e) => {
@@ -299,8 +428,11 @@
 					ondragleave={() => dragOver === i && (dragOver = null)}
 					ondrop={(e) => {
 						e.preventDefault();
-						if (dragFrom !== null && dragFrom !== i)
-							player.moveUpNext(dragFrom, i);
+						const from = dragFrom;
+						if (from !== null && from !== i)
+							void withVisibleFlip(() =>
+								player.moveUpNext(from, i),
+							);
 						dragFrom = dragOver = null;
 					}}
 					ondragend={() => (dragFrom = dragOver = null)}
@@ -323,7 +455,8 @@
 					<button
 						class="remove"
 						aria-label="Remove {song.title}"
-						onclick={() => player.removeAt(i)}
+						onclick={() =>
+							void withVisibleFlip(() => player.removeAt(i))}
 					>
 						<Icon name="close" size={16} />
 					</button>
@@ -345,6 +478,9 @@
 			{/each}
 		</ol>
 	</div>
+	{#if upcomingLimit < upcomingCount}
+		<button bind:this={moreButton} class="clear more-songs" onclick={showMoreAndFocus}>Show more songs</button>
+	{/if}
 	</div>
 </div>
 
@@ -522,6 +658,10 @@
 	.smart-discover.discovering {
 		cursor: wait;
 	}
+	.more-songs {
+		align-self: center;
+		margin: 8px 0;
+	}
 	.playing-next-body {
 		display: grid;
 		grid-template-columns: 1fr;
@@ -544,16 +684,33 @@
 		padding: 0;
 	}
 	li {
+		/* Long queues: skip layout/paint of rows outside the viewport. Rows are a
+		   uniform 56px, so the intrinsic size is exact enough for scroll + FLIP. */
+		content-visibility: auto;
+		contain-intrinsic-size: auto 56px;
 		display: flex;
 		align-items: center;
 		border-radius: 10px;
 		border-top: 2px solid transparent;
 	}
+	/* Svelte marks an outgoing row inert for its outro. Taking it out of flow
+	   immediately lets the remaining rows close the gap in the same update. */
+	li[data-queue-index]:global([inert]) {
+		position: absolute;
+		width: 100%;
+		pointer-events: none;
+	}
 	li.over {
 		border-top-color: rgb(255 255 255 / 0.7);
 	}
-	li:hover {
-		background: rgb(255 255 255 / 0.08);
+	/* Row hover is mouse-only: on touch it stuck on the last-tapped row. */
+	@media (hover: hover) {
+		li:hover {
+			background: rgb(255 255 255 / 0.08);
+		}
+		li:hover .remove {
+			opacity: 1;
+		}
 	}
 	.item {
 		flex: 1;
@@ -601,7 +758,6 @@
 		font-size: 15px;
 		touch-action: none;
 	}
-	li:hover .remove,
 	.remove:focus-visible {
 		opacity: 1;
 	}
@@ -679,8 +835,10 @@
 				transparent
 			);
 		}
-		:global(.np:not(.video-on)) li:hover {
-			background: var(--np-hover, rgb(0 0 0 / 0.045));
+		@media (hover: hover) {
+			:global(.np:not(.video-on)) li:hover {
+				background: var(--np-hover, rgb(0 0 0 / 0.045));
+			}
 		}
 		:global(.np:not(.video-on)) .spin {
 			border-color: color-mix(

@@ -106,6 +106,7 @@ interface NextPreparation {
 
 interface BlobJob {
 	id: string;
+	attempt: number;
 	abort: AbortController;
 	/** Aborted by our own timeout (a failure), as opposed to superseded or unloaded. */
 	timedOut: boolean;
@@ -147,6 +148,12 @@ const STALL_TIMEOUT_MS = 15_000;
 /** Shortest wait between two stall checks (also the re-check while system-paused). */
 const STALL_CHECK_MS = 2_000;
 /**
+ * A load that hasn't even reached metadata by this point is waiting on a request
+ * that died (a network blip as the page wakes), not on slow data: ask for the
+ * source again instead of waiting out the whole stall timeout.
+ */
+const NO_DATA_RETRY_MS = 6_000;
+/**
  * A stall check that fires this much later than due was held by the OS (iOS releases
  * timers held in the background the moment the page is shown again), so its idea of
  * "no progress" is meaningless and it must not act on it.
@@ -154,11 +161,12 @@ const STALL_CHECK_MS = 2_000;
 const STALL_LATE_MS = 5_000;
 
 /**
- * Download the whole next track into RAM this early. Non-YouTube tracks on high-bitrate
- * formats can be 10 MB+; in iOS background networking is throttled, so give them ample
- * time (up to 5 min) before the current track ends.
+ * Download the whole next track into RAM once this many seconds remain. Non-YouTube
+ * tracks on high-bitrate formats can be 10 MB+; 90 s covers a typical track even on a
+ * slow link. Must stay above STREAM_STANDBY_LEAD_S: below it, the standby stream would
+ * preempt and abort the download on every track.
  */
-const BLOB_LEAD_S = 300;
+const BLOB_LEAD_S = 90;
 /**
  * Same, for YouTube tracks (`yt-` ids), whose cold resolve is slow and whose first
  * attempt may fail at a proxy timeout (~80 s observed), so they need room for retries.
@@ -397,6 +405,8 @@ class Player {
 	private durationCap = 0;
 	/** Playback is wanted: set by a play request, cleared by a pause that isn't a track change. */
 	private playRequested = false;
+	/** Superseded play promises must not change a newer transport decision on the same track. */
+	private playAttempt = 0;
 	/** Playback failed while the page was hidden: retry once it is visible again. */
 	private resumeWhenVisible = false;
 	/** loadToken for which we already attempted a background pause+play frozen kick. */
@@ -419,9 +429,12 @@ class Player {
 	private stallDueAt = 0;
 	private lastProgressAt = 0;
 	private lastProgressTime = -1;
+	/** The no-metadata retry was already made for the loaded source. */
+	private noDataRetried = false;
 	/** 5 s slot of the last MediaSession position sync (see onTime). */
 	private lastPositionSlot = -1;
 	private saveTimer: ReturnType<typeof setTimeout> | undefined;
+	private saveServerTimer: ReturnType<typeof setTimeout> | undefined;
 	private destroyed = false;
 	private singleTab: SingleTab;
 	private interruptions: InterruptionGuard;
@@ -510,13 +523,25 @@ class Player {
 	 */
 	private bindElement(a: HTMLAudioElement) {
 		a.addEventListener('play', () => {
-			if (this.audio !== a) return;
-			this.playing = true;
+			if (this.audio !== a || a.paused || this.switching) return;
+			// WebKit can restart the element directly when headphones reconnect.
+			if (!this.interruptions.acceptPlay(this.playRequested)) return;
+			if (!this.playRequested) {
+				this.playAttempt++;
+				this.playRequested = true;
+				this.armStallCheck();
+			}
+			// `play` only means playback was asked for: a cold stream has no audio yet and
+			// iOS delivers it seconds later. Reporting it as playing here left the UI
+			// (equalizer, buttons) claiming playback over silence; `playing` marks the
+			// audible start and `buffering` covers the gap.
+			if (a.readyState >= HAVE_FUTURE_DATA) this.playing = true;
+			else this.buffering = true;
 			this.resumeWhenVisible = false;
 			this.singleTab.announcePlaying();
 		});
 		a.addEventListener('pause', () => {
-			if (this.audio !== a) return;
+			if (this.audio !== a || !a.paused) return;
 			this.playing = false;
 			// Paused by the system right after a track started in the background, not by
 			// us (our pauses clear playRequested first) and not a natural end: Android
@@ -542,14 +567,22 @@ class Player {
 			// If the active track is streaming and starving for data, cancel the next track's
 			// background blob download so the active stream gets all available bandwidth.
 			if (!this.playingOffline && this.blobJob) {
-				logPlayback('blob-cancel', `id=${this.blobJob.id} active stream waiting`);
-				this.blobJob.abort.abort();
+				const job = this.blobJob;
+				logPlayback('blob-cancel', `id=${job.id} active stream waiting`);
+				this.blobFailure = { id: job.id, count: job.attempt, at: performance.now(), final: false };
+				job.abort.abort();
 				this.blobJob = null;
 			}
 			if (this.playRequested && a.readyState >= HAVE_FUTURE_DATA) this.play();
 		});
-		a.addEventListener('playing', () => {
+		a.addEventListener('stalled', () => {
 			if (this.audio !== a) return;
+			// The fetch has stopped delivering: still loading, even if `canplay` ran earlier.
+			if (this.playRequested) this.buffering = true;
+		});
+		a.addEventListener('playing', () => {
+			if (this.audio !== a || a.paused) return;
+			this.playing = true;
 			this.playingSince = performance.now();
 			// Starting to play is progress: a slow start (the clock still at the load
 			// position) must not be taken for a stall the moment it finally plays.
@@ -562,6 +595,8 @@ class Player {
 		});
 		a.addEventListener('canplay', () => {
 			if (this.audio !== a) return;
+			// The long silence is over, but playback itself is marked by `playing` (see the
+			// `play` listener), so data arriving never claims the button is playing.
 			this.buffering = false;
 			if (this.playRequested && a.paused) this.play();
 			this.prepareNextStream();
@@ -725,8 +760,9 @@ class Player {
 		if (!this.audio.src || this.audio.error || this.errorHandledToken === this.loadToken) {
 			this.errorRetriedFor = null;
 			this.errorSkips = 0;
+			this.output?.resume(true);
 			this.load(this.index, true, this.time);
-		} else this.play();
+		} else this.play(true);
 	}
 
 	/** Re-resolve the current track at the same position (e.g. new quality). */
@@ -739,6 +775,7 @@ class Player {
 
 	pause() {
 		logPlayback('pause-request');
+		this.playAttempt++;
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
 		this.buffering = false;
@@ -829,7 +866,7 @@ class Player {
 		// A fresh request: its own failure must reach onError even if an earlier
 		// one of this load was already handled.
 		this.errorHandledToken = -1;
-		const source = this.fullStream(song, ++this.streamBust, seconds);
+		const source = this.fullStream(song, ++this.streamBust, seconds, this.playRequested);
 		this.playingSource = source;
 		if (source.mixToken) {
 			this.startedSource?.abort();
@@ -1119,6 +1156,9 @@ class Player {
 		this.index = i;
 		this.androidStartTime = null;
 		this.error = null;
+		// A reload (new quality, resumed stream) serves different media: re-learn it.
+		this.learnedId = null;
+		this.noDataRetried = false;
 		this.scrobbled = false;
 		this.durationCap = 0;
 		this.setTime(startAt);
@@ -1190,7 +1230,7 @@ class Player {
 			: this.standbyStream?.id === song.id ? this.standbyStream : null;
 		const handoff = wantsPlayback && startAt === 0 && !!prepared && this.standbyHolds(prepared.url);
 		const source = prepared && (handoff || offline) ? prepared
-			: this.fullStream(song, song.karaokeOf ? this.karaokeBust : 0, this.streamOffset);
+			: this.fullStream(song, song.karaokeOf ? this.karaokeBust : 0, this.streamOffset, wantsPlayback);
 		this.playingSource = source;
 
 		logPlayback(
@@ -1235,12 +1275,12 @@ class Player {
 		return !!this.output && audioSettings.crossfade && audioSettings.autoMix;
 	}
 
-	private fullStream(song: Song, bust = 0, offset = 0) {
+	private fullStream(song: Song, bust = 0, offset = 0, fast = false) {
 		// The same song ID can resolve to different media. Bind analysis to this request.
 		const mixToken = this.autoMixEnabled && !song.karaokeOf && !offset
 			? Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('')
 			: undefined;
-		return { id: song.id, url: streamUrl(song.id, bust, offset, undefined, mixToken), mixToken };
+		return { id: song.id, url: streamUrl(song.id, bust, offset, undefined, mixToken, fast), mixToken };
 	}
 
 	private prepareMix() {
@@ -1515,11 +1555,11 @@ class Player {
 	 * while audio is playing and the page is still running, means the later whole-track
 	 * download or stream request is answered from the server's cache.
 	 */
-	private async warmNext(next: Song, signal: AbortSignal) {
+	private async warmNext(next: Song, signal: AbortSignal, fast = false) {
 		const started = performance.now();
 		logPlayback('warm-start', `id=${next.id}`);
 		try {
-			const res = await fetch(streamUrl(next.id), { headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal });
+			const res = await fetch(streamUrl(next.id, undefined, undefined, undefined, undefined, fast), { headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal });
 			void res.body?.cancel();
 			if (signal.aborted) return;
 			const target = this.nextSong;
@@ -1613,13 +1653,13 @@ class Player {
 		}
 
 		prep.warm?.abort();
-		const job: BlobJob = { id: next.id, abort: new AbortController(), timedOut: false };
+		const attempt = (failure?.count ?? 0) + 1;
+		const job: BlobJob = { id: next.id, attempt, abort: new AbortController(), timedOut: false };
 		this.blobJob = job;
 		const timeout = setTimeout(() => {
 			job.timedOut = true;
 			job.abort.abort();
 		}, BLOB_FETCH_TIMEOUT_MS);
-		const attempt = (failure?.count ?? 0) + 1;
 		logPlayback('blob-start', `id=${next.id} "${next.title}" attempt=${attempt}`);
 		try {
 			const source = this.fullStream(next);
@@ -1682,24 +1722,30 @@ class Player {
 		}
 	}
 
-	private play() {
+	private play(fromTransport = false) {
+		const attempt = ++this.playAttempt;
 		this.playRequested = true;
-		this.output?.resume();
+		this.output?.resume(fromTransport);
 		this.armStallCheck();
 		const token = this.loadToken;
 		this.audio.play().then(() => {
 			// A resolved promise means playback was accepted; reflect that immediately
-			// in the controls even if no new canplay/playing event follows.
-			if (token === this.loadToken && !this.audio.paused) {
+			// in the controls once the element actually holds audio. A cold stream can
+			// accept play() while it still has nothing to decode.
+			if (token === this.loadToken && attempt === this.playAttempt && !this.audio.paused) {
+				if (this.audio.readyState < HAVE_FUTURE_DATA) {
+					this.buffering = true;
+					return;
+				}
 				this.playing = true;
 				this.buffering = false;
 				// A standby element that already played under a crossfade may not emit playing again.
-				if (this.audio.readyState >= HAVE_FUTURE_DATA) this.onPlaybackStarted();
+				this.onPlaybackStarted();
 			}
 		}).catch((e: unknown) => {
 			logPlayback('play-rejected', e instanceof DOMException ? `${e.name}: ${e.message}` : String(e));
-			// A track change interrupted this play(); the new source's `canplay` owns it now.
-			if (token !== this.loadToken) return;
+			// A pause, newer play, or track change has superseded this request.
+			if (token !== this.loadToken || attempt !== this.playAttempt) return;
 			// The source itself is unplayable: that is a track error, not a refused
 			// autoplay. Send it through the retry/skip flow so a queue left playing with
 			// the screen off keeps going.
@@ -1719,12 +1765,13 @@ class Player {
 		});
 	}
 
-	/** iOS may end another app's audio interruption while this page is hidden. */
+	/**
+	 * iOS may end another app's audio interruption (or bring AirPods back) while this
+	 * page is hidden. Play right away even then: a backgrounded page may not get
+	 * another visibility change until the user comes back, which is exactly when the
+	 * music seems lost. play() itself falls back to resumeWhenVisible if refused.
+	 */
 	private resumeAfterInterruption() {
-		if (document.hidden) {
-			this.resumeWhenVisible = true;
-			return;
-		}
 		this.play();
 	}
 
@@ -1737,7 +1784,10 @@ class Player {
 			if (this.playRequested && this.androidStartTime !== null) this.armStallCheck();
 			return;
 		}
-		this.output?.resume();
+		// Revive the graph only while sound should come out of it: a paused page
+		// that resumes its context just holds the audio device and CPU awake, and
+		// iOS refuses the resume anyway (InvalidStateError).
+		if (!this.audio.paused) this.output?.resume();
 		this.currentTime = this.time; // the UI copy was frozen while hidden
 		if (!this.current) return;
 		// "Playing" with no progress for a while: frozen since a call, or WebKit just held
@@ -1938,7 +1988,18 @@ class Player {
 	private armStallCheck() {
 		this.lastProgressAt = performance.now();
 		if (document.hidden && this.androidStartTime === null) return;
-		if (this.stallTimer === undefined) this.scheduleStallCheck(STALL_TIMEOUT_MS);
+		const due = this.stallCheckIn();
+		if (this.stallTimer !== undefined) {
+			// A source change can call for an earlier look than the pending one.
+			if (this.stallDueAt - performance.now() <= due) return;
+			this.disarmStallCheck();
+		}
+		this.scheduleStallCheck(due);
+	}
+
+	/** When the watchdog next looks: the no-data retry comes before the stall timeout. */
+	private stallCheckIn() {
+		return this.audio.readyState < 1 && !this.noDataRetried ? NO_DATA_RETRY_MS : STALL_TIMEOUT_MS;
 	}
 
 	private scheduleStallCheck(ms: number) {
@@ -1980,6 +2041,22 @@ class Player {
 		// Keep the old 2 s cadence so a stall right after it resumes is still caught.
 		if (this.audio.paused && !this.buffering) return this.scheduleStallCheck(STALL_CHECK_MS);
 		const quiet = performance.now() - this.lastProgressAt;
+		// Nothing has arrived at all (no metadata): the request is dead, so ask for
+		// the same source again before the stall timeout. The server shares an
+		// in-flight resolve between the two requests, so this costs nothing and the
+		// error flow keeps its one retry for real failures.
+		if (
+			!this.audio.paused &&
+			this.audio.readyState < 1 &&
+			!this.noDataRetried &&
+			!this.switching &&
+			quiet >= NO_DATA_RETRY_MS
+		) {
+			this.noDataRetried = true;
+			logPlayback('stall-retry', `t=${this.time.toFixed(1)} no data after ${Math.round(quiet)}ms`);
+			this.reissueSource();
+			return;
+		}
 		// Still progressing: check again when the timeout could next be reached.
 		if (quiet < STALL_TIMEOUT_MS) return this.scheduleStallCheck(STALL_TIMEOUT_MS - quiet);
 		// Stop the dead request and let the higher-level error flow retry once,
@@ -1994,6 +2071,20 @@ class Player {
 		if (this.errorHandledToken === this.loadToken) return this.giveUp();
 		this.onError();
 	};
+
+	/**
+	 * Ask for the same source again from the current position after its first
+	 * request delivered nothing. A request whose connection died can hang for
+	 * good even once the network is back; the element never recovers it alone.
+	 */
+	private reissueSource() {
+		if (!this.audio.src) return;
+		// load() resets the default start position: re-apply the seek target.
+		if (this.streamOffset <= 0) this.pendingSeek = this.time;
+		this.audio.autoplay = true;
+		this.audio.load();
+		this.play();
+	}
 
 	/**
 	 * The source failed (often the server couldn't resolve a YouTube track). Reload it
@@ -2141,6 +2232,7 @@ class Player {
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
 		this.buffering = false;
+		this.interruptions.userPause();
 		this.audio.pause();
 		this.audio.removeAttribute('src');
 		this.audio.load();
@@ -2165,6 +2257,12 @@ class Player {
 	private readonly onPageHide = (e: PageTransitionEvent) => {
 		logPlayback('pagehide', `persisted=${e.persisted}`);
 		if (e.persisted) return;
+		// Flush a paused queue edit that is still waiting out its debounce.
+		if (this.saveServerTimer) {
+			clearTimeout(this.saveServerTimer);
+			this.saveServerTimer = undefined;
+			this.pushQueueToServer();
+		}
 		this.saveSnapshot();
 		clearMediaSession();
 	};
@@ -2188,13 +2286,29 @@ class Player {
 		if (this.destroyed) return;
 		clearTimeout(this.saveTimer);
 		this.saveTimer = setTimeout(() => this.saveSnapshot(), 300);
-		if (toServer || !this.playing) {
-			savePlayQueue(
-				this.queue.map((s) => s.id),
-				this.current?.id,
-				Math.floor(this.time * 1000)
-			);
+		if (toServer) {
+			// Pause / track change: the server copy should be current right away.
+			clearTimeout(this.saveServerTimer);
+			this.saveServerTimer = undefined;
+			this.pushQueueToServer();
+		} else if (!this.playing) {
+			// Paused queue edits (remove, reorder, Play Next) arrive in bursts; posting one
+			// request per tap used to hit the server on every interaction.
+			clearTimeout(this.saveServerTimer);
+			this.saveServerTimer = setTimeout(() => {
+				this.saveServerTimer = undefined;
+				this.pushQueueToServer();
+			}, 1_000);
 		}
+	}
+
+	private pushQueueToServer() {
+		if (this.destroyed) return;
+		savePlayQueue(
+			this.queue.map((s) => s.id),
+			this.current?.id,
+			Math.floor(this.time * 1000)
+		);
 	}
 
 	private async restore() {
@@ -2210,7 +2324,10 @@ class Player {
 			this.repeat = saved.repeat;
 			this.unshuffled = saved.unshuffled?.filter((s) => !s.karaokeOf) ?? null;
 			setMediaMetadata(this.current);
-			if (this.queue.length) return;
+			if (this.queue.length) {
+				this.warmRestored();
+				return;
+			}
 		}
 		const remote = await getPlayQueue();
 		if (remote && !this.queue.length) {
@@ -2219,7 +2336,20 @@ class Player {
 			this.setTime(remote.position / 1000);
 			this.duration = this.current?.duration ?? 0;
 			setMediaMetadata(this.current);
+			this.warmRestored();
 		}
+	}
+
+	/**
+	 * Resolve the restored track while the user is still looking at the app, so the
+	 * first press of play starts at once. A never-played track can cost the server
+	 * several seconds (lossless lookup, then YouTube); paying that now hides it.
+	 * Marked fast so the YouTube URL is cached early too, not just the lossless lookup.
+	 */
+	private warmRestored() {
+		const song = this.current;
+		if (!song || this.destroyed || !getSession() || document.hidden || !navigator.onLine) return;
+		void this.warmNext(song, new AbortController().signal, true);
 	}
 
 	// ---- lifecycle -----------------------------------------------------------
@@ -2243,6 +2373,7 @@ class Player {
 		window.removeEventListener('pagehide', this.onPageHide);
 		document.removeEventListener('visibilitychange', this.onVisibilityChange);
 		clearTimeout(this.saveTimer);
+		clearTimeout(this.saveServerTimer);
 	}
 
 	/** Called on sign-out. */

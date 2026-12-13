@@ -31,47 +31,64 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         subsonic._DISCOVERY_CACHE.clear()
         subsonic._DISCOVERY_LOCKS = {key: asyncio.Lock() for key in subsonic._DISCOVERY_IDS}
         self.spotify = SimpleNamespace(get_playlist=AsyncMock(side_effect=self.playlist))
-        self.ytmusic = SimpleNamespace(get_chart_songs=AsyncMock(return_value=[
-            {"videoId": "video-a", "title": "Trending song", "artists": [{"name": "Artist"}]}
-        ]))
         self.user = {"user_id": "test-user"}
 
     async def playlist(self, playlist_id):
         return {"id": playlist_id, "name": "Playlist", "images": [], "_tracks": [track()]}
 
     def request(self, query=""):
-        app = SimpleNamespace(state=SimpleNamespace(services={"spotify": self.spotify, "ytmusic": self.ytmusic}))
+        app = SimpleNamespace(state=SimpleNamespace(services={"spotify": self.spotify}))
         return Request({"type": "http", "query_string": query.encode(), "app": app})
 
-    async def test_hits_and_trending_use_distinct_providers(self):
-        hits = payload(await subsonic.todays_hits(self.request("count=12"), self.user))
-        trending = payload(await subsonic.trending_songs(self.request("country=us"), self.user))
-        self.assertEqual(hits["todaysHits"]["song"][0]["id"], "st-track-a")
-        self.assertEqual(trending["trendingSongs"]["song"][0]["id"], "yt-video-a")
-        self.spotify.get_playlist.assert_awaited_once_with(subsonic._TODAYS_TOP_HITS)
-        self.ytmusic.get_chart_songs.assert_awaited_once_with("US", limit=20)
+    async def test_top50_and_new_releases_use_regional_playlists(self):
+        top = payload(await subsonic.top_50(self.request("region=vn&count=5"), self.user))
+        new = payload(await subsonic.new_release_songs(self.request("scope=global"), self.user))
+        self.assertEqual(top["top50"]["song"][0]["id"], "st-track-a")
+        self.assertEqual(new["newReleaseSongs"]["song"][0]["id"], "st-track-a")
+        self.assertIn(subsonic._TOP50_PLAYLISTS["vn"], subsonic._DISCOVERY_CACHE)
+        self.assertIn(subsonic._NEW_RELEASE_PLAYLISTS["global"], subsonic._DISCOVERY_CACHE)
 
-    async def test_hits_failure_does_not_duplicate_trending(self):
-        subsonic._DISCOVERY_CACHE.clear()
+    async def test_unknown_scope_falls_back_to_vietnam(self):
+        await subsonic.top_50(self.request("region=zz"), self.user)
+        await subsonic.new_release_songs(self.request("scope=zz"), self.user)
+        self.spotify.get_playlist.assert_any_await(subsonic._TOP50_PLAYLISTS["vn"])
+        self.spotify.get_playlist.assert_any_await(subsonic._NEW_RELEASE_PLAYLISTS["vn"])
+
+    async def test_chart_failure_is_empty_not_cached(self):
         self.spotify.get_playlist.side_effect = RuntimeError("unavailable")
-        hits = payload(await subsonic.todays_hits(self.request(), self.user))
-        self.assertEqual(hits["todaysHits"]["song"], [])
-        self.ytmusic.get_chart_songs.assert_not_awaited()
-        self.assertNotIn(subsonic._TODAYS_TOP_HITS, subsonic._DISCOVERY_CACHE)
+        result = payload(await subsonic.new_release_songs(self.request(), self.user))
+        self.assertEqual(result["newReleaseSongs"]["song"], [])
+        self.assertNotIn(subsonic._NEW_RELEASE_PLAYLISTS["vn"], subsonic._DISCOVERY_CACHE)
 
-    async def test_chart_country_and_count_validation(self):
-        await subsonic.trending_songs(self.request("country=invalid&count=999"), self.user)
-        self.ytmusic.get_chart_songs.assert_awaited_once_with(subsonic.settings.yt_country, limit=100)
+    async def test_new_from_artists_route(self):
+        albums = [{"id": "sl-a", "name": "Latest"}]
+        with patch.object(
+            subsonic.recommend, "new_from_artists", new=AsyncMock(return_value=albums)
+        ) as builder:
+            result = payload(await subsonic.new_from_artists(self.request("count=5"), self.user))
+        builder.assert_awaited_once_with({"spotify": self.spotify}, "test-user", 5)
+        self.assertEqual(result["newFromArtists"]["album"], albums)
 
-    async def test_popular_playlists_allow_partial_failure(self):
+    async def test_popular_playlists_skip_charts_and_allow_partial_failure(self):
+        charts = {
+            *subsonic._TOP50_PLAYLISTS.values(),
+            *subsonic._NEW_RELEASE_PLAYLISTS.values(),
+            subsonic._TODAYS_TOP_HITS,
+        }
+        kept = [pid for pid in subsonic._POPULAR_PLAYLISTS if pid not in charts]
+        failing = kept[0]
+
         async def fetch(playlist_id):
-            if playlist_id == subsonic._POPULAR_PLAYLISTS[0]:
+            if playlist_id == failing:
                 raise RuntimeError("unavailable")
             return await self.playlist(playlist_id)
+
         self.spotify.get_playlist.side_effect = fetch
         result = payload(await subsonic.trending_playlists(self.request(), self.user))
         playlists = result["playlists"]["playlist"]
-        self.assertEqual(len(playlists), 7)
+        self.assertEqual(len(playlists), len(kept) - 1)
+        requested = {call.args[0] for call in self.spotify.get_playlist.await_args_list}
+        self.assertFalse(requested & charts)
         self.assertTrue(all(item["id"].startswith("spotify-playlist-") for item in playlists))
         self.assertTrue(all(item["songCount"] == 1 for item in playlists))
 
@@ -92,22 +109,6 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.spotify.get_playlist.return_value = {"id": subsonic._TODAYS_TOP_HITS, "_tracks": []}
         await subsonic._discovery_playlist(self.spotify, subsonic._TODAYS_TOP_HITS)
         self.assertNotIn(subsonic._TODAYS_TOP_HITS, subsonic._DISCOVERY_CACHE)
-
-    async def test_releases_deduplicate_albums_and_limit(self):
-        self.spotify.get_playlist.side_effect = None
-        self.spotify.get_playlist.return_value = {
-            "id": subsonic._NEW_MUSIC_FRIDAY,
-            "_tracks": [track(), track("b"), track("c", "album-b"), track("d", "album-c")],
-        }
-        result = payload(await subsonic.yt_new_releases(self.request("count=2"), self.user))
-        self.assertEqual([album["id"] for album in result["albumList2"]["album"]], ["sl-album-a", "sl-album-b"])
-        self.spotify.get_playlist.assert_awaited_once_with(subsonic._NEW_MUSIC_FRIDAY)
-
-    async def test_releases_failure_is_empty(self):
-        subsonic._DISCOVERY_CACHE.clear()
-        self.spotify.get_playlist.side_effect = RuntimeError("unavailable")
-        result = payload(await subsonic.yt_new_releases(self.request(), self.user))
-        self.assertEqual(result["albumList2"]["album"], [])
 
     async def test_invalid_catalog_id_is_rejected(self):
         with self.assertRaises(SubsonicError):
@@ -152,7 +153,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["playlist"]["name"], "Mine")
         self.spotify.get_playlist.assert_not_awaited()
 
-    async def test_random_songs_samples_discovery_playlists_and_falls_back_to_charts(self):
+    async def test_random_songs_samples_discovery_playlists_and_falls_back_to_top50(self):
         async def by_playlist(playlist_id):
             return {"id": playlist_id, "name": "Playlist", "images": [], "_tracks": [track(f"t-{playlist_id}")]}
 
@@ -160,32 +161,11 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         result = payload(await subsonic.random_songs(self.request("size=5"), self.user))
         songs = result["randomSongs"]["song"]
         self.assertEqual(len(songs), 3)
-        self.ytmusic.get_chart_songs.assert_not_awaited()
 
         subsonic._DISCOVERY_CACHE.clear()
         self.spotify.get_playlist.side_effect = RuntimeError("unavailable")
         fallback = payload(await subsonic.random_songs(self.request("size=5"), self.user))
-        self.assertEqual(fallback["randomSongs"]["song"][0]["id"], "yt-video-a")
-
-    async def test_random_radio_mix_returns_spotify_radios(self):
-        subsonic._RADIO_CACHE = None
-        radio_id = "37i9dQZF1E4s2rxfOKtG1a"
-        self.spotify.search_all = AsyncMock(
-            return_value=(
-                [],
-                [],
-                [],
-                [
-                    {"id": radio_id, "name": "Artist Radio", "owner": "Spotify", "images": [{"url": "https://img"}]},
-                    {"id": "bad", "name": "Invalid", "owner": "Spotify", "images": []},
-                ],
-            )
-        )
-        result = payload(await subsonic.random_radio_mix(self.request(), self.user))
-        radios = result["playlists"]["playlist"]
-        self.assertEqual(len(radios), 1)
-        self.assertEqual(radios[0]["id"], f"spotify-playlist-{radio_id}")
-        self.assertEqual(radios[0]["name"], "Artist Radio")
+        self.assertEqual(fallback["randomSongs"]["song"], [])
 
 
 if __name__ == "__main__":

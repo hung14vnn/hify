@@ -1,4 +1,4 @@
-import { clear as idbClear, createStore, entries as idbEntries, get as idbGet, set as idbSet } from 'idb-keyval';
+import { clear as idbClear, createStore, del as idbDel, entries as idbEntries, get as idbGet, set as idbSet } from 'idb-keyval';
 import { md5 } from './md5';
 import type { Album, AlbumListType, Artist, ArtistInfo, Genre, Lyrics, Playlist, Song } from './types';
 import { APPLE_MUSIC_GENRES } from './genres';
@@ -16,6 +16,8 @@ export interface Session {
 	token?: string;
 	salt?: string;
 	apiKey?: string;
+	/** Retain the original cache scope when getUser supplies an API-key session's username. */
+	cacheUser?: string;
 }
 
 export class SubsonicError extends Error {
@@ -58,7 +60,8 @@ export function getSession() {
  */
 export function rememberUsername(name: string | undefined) {
 	if (!session || session.username || !name) return;
-	session = { ...session, username: name };
+	if (session.apiKey) session.cacheUser = md5(session.apiKey).slice(0, 8);
+	session.username = name;
 	try {
 		localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
 	} catch {
@@ -79,14 +82,40 @@ export function clearSession() {
 const CACHE_PREFIX = 'music.cache:';
 // Bump when cached API shapes/content change so old empty or stale entries are ignored.
 const CACHE_VERSION = 'v3';
-type CacheEntry = { at: number; data: unknown };
+type CacheEntry = { at: number; data: unknown; hash?: string };
+
+/**
+ * Cheap ~64-bit fingerprint of a JSON payload. Revalidation used to stringify the cached
+ * copy a second time just to compare it with the fresh one; on a big library that is
+ * noticeable main-thread work at page open, so compare fingerprints instead (the fresh
+ * payload is still stringified once, which the write path needs anyway).
+ */
+function fingerprint(text: string): string {
+	let a = 0x811c9dc5;
+	let b = 0x9e3779b9;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		a = Math.imul(a ^ c, 0x01000193);
+		b = Math.imul(b ^ c, 0x85ebca6b);
+	}
+	return `${text.length}:${a >>> 0}:${b >>> 0}`;
+}
 const memo = new Map<string, CacheEntry>();
+export const PLAYLIST_SUMMARIES = 'playlists:summary';
+const LIBRARY_STARRED = 'library:starred';
+type LibraryRead = {
+	hit: Promise<CacheEntry | undefined>;
+	update?: Promise<{ data: unknown; changed: boolean }>;
+};
+// The shell and library views need different projections of the same two lists.
+const libraryReads = new Map<string, LibraryRead>();
 // IndexedDB rather than localStorage: async, and big libraries (getArtists, getStarred2)
 // blow past the ~5 MB localStorage quota. Missing in jsdom/private mode → memory only.
 const store =
 	typeof indexedDB !== 'undefined' ? createStore('music-api-cache-v1', 'entries') : null;
 
 function clearCache() {
+	libraryReads.clear();
 	memo.clear();
 	if (store) void idbClear(store).catch(() => {});
 	purgeLegacyCache();
@@ -106,9 +135,7 @@ async function readEntry(k: string): Promise<CacheEntry | undefined> {
 	const hit = memo.get(k);
 	if (hit || !store) return hit;
 	try {
-		const stored = await idbGet<CacheEntry>(k, store);
-		if (stored) remember(k, stored);
-		return stored;
+		return await idbGet<CacheEntry>(k, store);
 	} catch {
 		return undefined;
 	}
@@ -117,7 +144,7 @@ async function readEntry(k: string): Promise<CacheEntry | undefined> {
 const DEFAULT_MAX_AGE = 24 * 60 * 60_000;
 
 function cacheKey(key: string) {
-	const user = session?.username ?? (session?.apiKey ? md5(session.apiKey).slice(0, 8) : '');
+	const user = session?.cacheUser ?? session?.username ?? (session?.apiKey ? md5(session.apiKey).slice(0, 8) : '');
 	return `${CACHE_PREFIX}${CACHE_VERSION}|${session?.base}|${user}|${key}`;
 }
 
@@ -144,20 +171,43 @@ export async function cached<T>(
 	{ fresh = 5 * 60_000, maxAge = DEFAULT_MAX_AGE, refresh }: CachedOptions<T> = {}
 ): Promise<T> {
 	const k = cacheKey(key);
-	const hit = await readEntry(k);
+	const owner = session;
+	let shared: LibraryRead | undefined;
+	if (fresh === 0 && (key === LIBRARY_STARRED || key === PLAYLIST_SUMMARIES)) {
+		shared = libraryReads.get(k);
+		if (!shared) {
+			shared = { hit: readEntry(k) };
+			libraryReads.set(k, shared);
+		}
+	}
+	const hit = await (shared?.hit ?? readEntry(k));
+	const current = () => owner === session && (!shared || libraryReads.get(k) === shared);
+	const release = () => {
+		if (shared && libraryReads.get(k) === shared) libraryReads.delete(k);
+	};
+	if (!current()) throw new Error('Library read superseded');
+	if (hit && !memo.has(k)) remember(k, hit);
 	const age = hit ? Date.now() - hit.at : Infinity;
 	if (hit && age < fresh) return hit.data as T;
 
-	const req = fetcher().then((data) => {
-		// An unchanged answer only bumps the timestamp: no IndexedDB write (structured-cloning
-		// a big getArtists payload to disk on every visit is the kind of work that warms phones)
-		// and no re-render for the caller. The stringify compare is far cheaper than that write.
-		const changed = !hit || JSON.stringify(data) !== JSON.stringify(hit.data);
-		const entry = { at: Date.now(), data: changed ? data : hit!.data };
-		remember(k, entry);
-		if (store && changed) void idbSet(k, entry, store).catch(() => {});
-		return { data, changed };
-	});
+	let req = shared?.update as Promise<{ data: T; changed: boolean }> | undefined;
+	if (!req) {
+		req = fetcher().then((data) => {
+			if (!current()) throw new Error('Library read superseded');
+			// An unchanged answer only bumps the timestamp, avoiding another disk write and render.
+			const raw = JSON.stringify(data);
+			const hash = fingerprint(raw);
+			const changed = !hit || (hit.hash !== undefined ? hit.hash !== hash : JSON.stringify(hit.data) !== raw);
+			const entry: CacheEntry = { at: Date.now(), data: changed ? data : hit!.data, hash };
+			remember(k, entry);
+			if (store && changed) void idbSet(k, entry, store).catch(() => {});
+			return { data, changed };
+		});
+		if (shared) {
+			shared.update = req;
+			req.then(release, release);
+		}
+	}
 	if (hit && age < maxAge) {
 		if (refresh) req.then(({ data, changed }) => changed && refresh(data)).catch(() => {});
 		else req.catch(() => {});
@@ -343,7 +393,10 @@ export function coverUrl(id: string | undefined, size = 300) {
 	if (!id) return undefined;
 	if (id.startsWith('http://') || id.startsWith('https://')) {
 		if (id.includes('googleusercontent.com') || id.includes('ggpht.com')) {
-			const target = Math.max(size, 800);
+			// Request what the slot actually shows (the caller already multiplies by DPR).
+			// The old 800px floor made every 42px list thumbnail download and decode an
+			// 800×800 JPEG.
+			const target = Math.min(Math.max(Math.round(size), 64), 1200);
 			if (/=w\d+-h\d+/.test(id)) {
 				return id.replace(/=w\d+-h\d+[^?#]*/, `=w${target}-h${target}-l90-rj`);
 			}
@@ -373,7 +426,11 @@ function isIOS(): boolean {
 	);
 }
 
-export function streamUrl(id: string, bust?: number, timeOffset?: number, format?: string, mixToken?: string) {
+/**
+ * `fast`: the user is waiting for this to start. The server then cuts the lossless
+ * lookup short and streams YouTube instead, rather than holding a new track silent.
+ */
+export function streamUrl(id: string, bust?: number, timeOffset?: number, format?: string, mixToken?: string, fast = false) {
 	if (!session) return '';
 	const params: Record<string, string | number> = { id };
 	if (bust) params._ = bust;
@@ -382,6 +439,7 @@ export function streamUrl(id: string, bust?: number, timeOffset?: number, format
 		params.autoMix = 1;
 		params.mixToken = mixToken;
 	}
+	if (fast) params.fast = 1;
 	const fmt = format ?? (isIOS() ? 'm4a' : undefined);
 	if (fmt) params.format = fmt;
 	return buildUrl(session, 'stream', params);
@@ -454,11 +512,6 @@ export async function getAlbumList(type: AlbumListType, size = 30, offset = 0, e
 	return (r.albumList2?.album ?? []) as Album[];
 }
 
-export async function getYtMusicNewReleases(count = 20) {
-	const r = await call('getYtMusicNewReleases', { count });
-	return (r.albumList2?.album ?? []) as Album[];
-}
-
 // Album requests are kept briefly so a press on a card can start the fetch before
 // the album page opens (see AlbumCard), and opening it again is instant.
 const ALBUM_MEMO_MS = 2 * 60_000;
@@ -523,36 +576,34 @@ export async function getSmartDiscover(seeds: { artist: string; title: string }[
 	return (r.similarSongs2?.song ?? []) as Song[];
 }
 
-// Hify extensions: YouTube Music trending chart and Spotify's "Today's Top Hits".
-export async function getTrendingSongs(count = 20, country?: string) {
-	const r = await call('getTrendingSongs', { count, country });
-	return (r.trendingSongs?.song ?? []) as Song[];
-}
-
+// Hify extensions: Spotify editorial charts and new-release playlists.
 export async function getTrendingPlaylists() {
 	const r = await call('getTrendingPlaylists');
 	return (r.playlists?.playlist ?? []) as Playlist[];
 }
 
-export async function getPopularRadios() {
-	const r = await call('getRandomRadioMix');
-	return (r.playlists?.playlist ?? []) as Playlist[];
+/** Spotify's daily Top 50 for Vietnam or the world. */
+export async function getTop50(region: 'vn' | 'global' = 'vn', count = 20) {
+	const r = await call('getTop50', { region, count });
+	return (r.top50?.song ?? []) as Song[];
+}
+
+/** New Music Friday songs for Vietnam or the world. */
+export async function getNewReleaseSongs(scope: 'vn' | 'global' = 'vn', count = 20) {
+	const r = await call('getNewReleaseSongs', { scope, count });
+	return (r.newReleaseSongs?.song ?? []) as Song[];
+}
+
+/** Newest release from each artist this user plays most (empty before any history). */
+export async function getNewFromArtists(count = 12) {
+	const r = await call('getNewFromArtists', { count });
+	return (r.newFromArtists?.album ?? []) as Album[];
 }
 
 /** Radio mixes for the artists this user plays most (empty before any history). */
 export async function getForYouRadios() {
 	const r = await call('getForYouRadios');
 	return (r.playlists?.playlist ?? []) as Playlist[];
-}
-
-export async function getTodaysHits(count = 20) {
-	const r = await call('getTodaysHits', { count });
-	return (r.todaysHits?.song ?? []) as Song[];
-}
-
-export async function getRandomSongs(size = 50, extra: Params = {}) {
-	const r = await call('getRandomSongs', { size, ...extra });
-	return (r.randomSongs?.song ?? []) as Song[];
 }
 
 export async function getRecentlyPlayedSongs(count = 30, offset = 0) {
@@ -605,13 +656,13 @@ export async function getStarred() {
 
 export async function setStarred(kind: 'song' | 'album' | 'artist', id: string, starred: boolean) {
 	const key = kind === 'song' ? 'id' : kind === 'album' ? 'albumId' : 'artistId';
-	await call(starred ? 'star' : 'unstar', { [key]: id });
+	await changeLibrary(LIBRARY_STARRED, starred ? 'star' : 'unstar', { [key]: id });
 }
 
 // ---- Playlists --------------------------------------------------------------
 
 export async function getPlaylists() {
-	const r = await call('getPlaylists');
+	const r = await call('getPlaylists', { summary: true });
 	return (r.playlists?.playlist ?? []) as Playlist[];
 }
 
@@ -620,14 +671,26 @@ export async function getPlaylist(id: string) {
 	return r.playlist as Playlist;
 }
 
+// A read already in flight when a mutation succeeds may describe the old library.
+async function changeLibrary(key: string, endpoint: string, params: Params) {
+	const owner = session;
+	const k = cacheKey(key);
+	const result = await call(endpoint, params);
+	if (owner !== session) return result;
+	libraryReads.delete(k);
+	memo.delete(k);
+	if (store) await idbDel(k, store).catch(() => {});
+	return result;
+}
+
 export async function createPlaylist(name: string, songIds: string[] = []) {
-	const r = await call('createPlaylist', { name, songId: songIds });
+	const r = await changeLibrary(PLAYLIST_SUMMARIES, 'createPlaylist', { name, songId: songIds });
 	return r.playlist as Playlist | undefined;
 }
 
 export async function addToPlaylist(playlistId: string, songs: Song[]) {
 	const songIds = songs.map((song) => song.id);
-	await call('updatePlaylist', {
+	await changeLibrary(PLAYLIST_SUMMARIES, 'updatePlaylist', {
 		playlistId,
 		songIdToAdd: songIds,
 		songTitle: songs.map((song) => song.title),
@@ -638,11 +701,11 @@ export async function addToPlaylist(playlistId: string, songs: Song[]) {
 }
 
 export async function removeFromPlaylist(playlistId: string, indexes: number[]) {
-	await call('updatePlaylist', { playlistId, songIndexToRemove: indexes });
+	await changeLibrary(PLAYLIST_SUMMARIES, 'updatePlaylist', { playlistId, songIndexToRemove: indexes });
 }
 
 export async function deletePlaylist(id: string) {
-	await call('deletePlaylist', { id });
+	await changeLibrary(PLAYLIST_SUMMARIES, 'deletePlaylist', { id });
 }
 
 // ---- Account & server -------------------------------------------------------

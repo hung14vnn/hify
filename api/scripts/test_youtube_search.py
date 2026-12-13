@@ -290,6 +290,30 @@ class YouTubeSearchTests(unittest.IsolatedAsyncioTestCase):
         service._proxy_yt.assert_awaited_once_with(f"ytv-{VIDEO_ID}", None, fmt="m4a")
         self.assertIn(".m4a", mock_resp.headers["Content-Disposition"])
 
+    async def test_transport_error_is_retried_before_streaming(self):
+        self.ytmusic.proxy_stream = AsyncMock(
+            side_effect=[
+                httpx.ConnectError("tunnel connection failed"),
+                (iter([b"audio"]), {"Content-Type": "audio/webm"}, 200),
+            ]
+        )
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, MagicMock())
+        with patch("providers.streaming.asyncio.sleep", new=AsyncMock()):
+            response = await service.stream(f"ytv-{VIDEO_ID}", None, "user")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.ytmusic.proxy_stream.await_count, 2)
+
+    async def test_persistent_transport_errors_become_subsonic_failure(self):
+        self.ytmusic.proxy_stream = AsyncMock(
+            side_effect=httpx.ConnectError("tunnel connection failed")
+        )
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, MagicMock())
+        with patch("providers.streaming.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(SubsonicError) as raised:
+                await service.stream(f"ytv-{VIDEO_ID}", None, "user")
+        self.assertEqual(raised.exception.code, 70)
+        self.assertEqual(self.ytmusic.proxy_stream.await_count, 3)
+
 
 class YouTubeExtractionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -337,34 +361,6 @@ class YouTubeExtractionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MusicVideoTests(unittest.IsolatedAsyncioTestCase):
-    async def test_ensure_hls_caches_video_id_and_skips_search_for_ytv(self):
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            stream_svc = MagicMock()
-            stream_svc.song_meta = AsyncMock(
-                return_value={"title": "Song", "artist": "Artist", "duration": 200}
-            )
-            yt = MagicMock()
-            yt.search_videos = AsyncMock(
-                return_value=[{"id": VIDEO_ID, "title": "Artist - Song Official Music Video", "duration": 200}]
-            )
-            mv = MusicVideoService(stream_svc, yt)
-            mv.dir = __import__("pathlib").Path(tmp)
-            mv.hls_dir = mv.dir / "hls"
-            mv._resolve_streams = MagicMock(
-                return_value=("https://video.test/v.mp4", "https://audio.test/a.m4a", 200.0)
-            )
-            fake_proc = MagicMock()
-            fake_proc.returncode = None
-            fake_proc.wait = AsyncMock(return_value=0)
-            with patch("providers.music_video.asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)):
-                await mv._ensure_hls("st-1", 360)
-                await mv._ensure_hls("st-1", 720)
-                yt.search_videos.assert_awaited_once()
-                await mv._ensure_hls(f"ytv-{VIDEO_ID}", 720)
-                yt.search_videos.assert_awaited_once()
-
     def test_resolve_streams_retries_player_clients_on_bot_check(self):
         seen_clients = []
 

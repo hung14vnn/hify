@@ -16,6 +16,7 @@ from typing import Any
 
 import db
 from models import album_from_spotify, artist_from_spotify, song_from_yt
+from providers import start_lookup
 from providers.spotapi_client import SpotApiClient
 from providers.ytmusic_stream_service import YTMusicStreamService
 
@@ -100,7 +101,18 @@ class Affinity:
     known_artists: set[str] = field(default_factory=set)
 
 
+_pending_affinity: dict[str, asyncio.Task[Affinity]] = {}
+
+
 async def _affinity(user_id: str) -> Affinity:
+    # Concurrent Home shelves share a read. A later request sees new plays and likes.
+    task = _pending_affinity.get(user_id)
+    if task is None:
+        task = start_lookup(_pending_affinity, user_id, _build_affinity(user_id))
+    return await asyncio.shield(task)
+
+
+async def _build_affinity(user_id: str) -> Affinity:
     now = int(time.time())
     plays = await db.history_plays(user_id, now - HISTORY_DAYS * 86400)
     liked_songs = await db.list_stars("song", user_id)
@@ -492,6 +504,58 @@ async def discover_songs(
     if songs:
         _WEEK_CACHE[user_id] = (week, songs)
     return songs
+
+
+_NEW_FROM_ARTISTS_CACHE: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+
+
+async def new_from_artists(
+    services: dict[str, Any], user_id: str, limit: int = 12
+) -> list[dict[str, Any]]:
+    """The newest release from each artist this user plays most, rebuilt daily."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    cached = _NEW_FROM_ARTISTS_CACHE.get(user_id)
+    if cached and cached[0] == day:
+        return cached[1][:limit]
+
+    names = await top_artists(user_id, limit=6)
+    if not names:
+        return []
+    spotify: SpotApiClient = services["spotify"]
+
+    async def newest(name: str) -> tuple[str, dict[str, Any]] | None:
+        try:
+            found, _ = await spotify.search_artists(name, limit=1)
+            if not found:
+                return None
+            artist = found[0]
+            albums, _, _ = await spotify.get_artist_albums(str(artist.get("id") or ""), limit=8)
+        except Exception as exc:  # noqa: BLE001 - one artist never sinks the row
+            logger.debug("new release lookup failed for %s: %s", name, exc)
+            return None
+        dated = [album for album in albums if album.get("release_date") and album.get("id")]
+        if not dated:
+            return None
+        album = max(dated, key=lambda item: str(item.get("release_date")))
+        return str(album.get("release_date")), album_from_spotify(album)
+
+    found = await asyncio.gather(*(newest(name) for name in names), return_exceptions=True)
+    pairs = sorted(
+        (pair for pair in found if isinstance(pair, tuple)),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+    albums: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _, album in pairs:
+        album_id = str(album.get("id") or "")
+        if not album_id or album_id in seen:
+            continue
+        seen.add(album_id)
+        albums.append(album)
+    if albums:
+        _NEW_FROM_ARTISTS_CACHE[user_id] = (day, albums)
+    return albums[:limit]
 
 
 async def shelves(services: dict[str, Any], user_id: str, refresh: bool = False) -> list[dict[str, Any]]:

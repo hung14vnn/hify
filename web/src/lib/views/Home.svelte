@@ -1,31 +1,28 @@
 <script lang="ts">
-	import { untrack } from "svelte";
+	import { onMount } from "svelte";
 	import {
-		allNow,
 		APPLE_MUSIC_GENRES,
+		PLAYLIST_SUMMARIES,
 		cachedNow,
 		getAlbumList,
 		getDailyMixes,
 		getDailyMixSongs,
 		getDiscoverWeekly,
 		getForYouRadios,
+		getNewFromArtists,
+		getNewReleaseSongs,
 		getPlaylists,
-		getPopularRadios,
-		getRandomSongs,
 		getRecentlyPlayedSongs,
 		getRecommendations,
 		getStarred,
-		getTodaysHits,
-		getTrendingSongs,
+		getTop50,
 		getTrendingPlaylists,
-		getYtMusicNewReleases,
 		optional,
 		search,
 	} from "../api";
 	import AlbumCard from "../components/AlbumCard.svelte";
 	import ArtistCard from "../components/ArtistCard.svelte";
 	import MixCard from "../components/MixCard.svelte";
-	import ErrorState from "../components/ErrorState.svelte";
 	import Icon from "../components/Icon.svelte";
 	import ProfileButton from "../components/ProfileButton.svelte";
 	import PlaylistCard from "../components/PlaylistCard.svelte";
@@ -56,26 +53,8 @@
 	// frequent shares Browse's cache key; random gets its own so the two tabs differ.
 	// Revisited in the same session, everything below is a plain value, so the page paints
 	// its last state in the same frame and only re-renders where the server differs.
-	type Shelves = { newest: Album[]; frequent: Album[]; random: Album[] };
-	function load(): Maybe<Shelves> {
-		const shelves = allNow([
-			cachedNow("home:newest", () => getAlbumList("newest", 20), {
-				fresh: 0,
-				// Patch the resolved value in place: wrapping it in a promise would re-show the spinner.
-				refresh: (newest) => {
-					const current = data;
-					if (current instanceof Promise) void current.then((d) => (data = { ...d, newest }));
-					else data = { ...current, newest };
-				},
-			}),
-			optional(cachedNow("browse:frequent", () => getAlbumList("frequent", 20))),
-			optional(cachedNow("home:random", () => getAlbumList("random", 20))),
-		]);
-		const assemble = ([newest, frequent, random]: [Album[], Album[], Album[]]) => ({ newest, frequent, random });
-		return shelves instanceof Promise ? shelves.then(assemble) : assemble(shelves);
-	}
-
-	let data = $state(load());
+	const frequent = optional(cachedNow("browse:frequent", () => getAlbumList("frequent", 20)));
+	const random = optional(cachedNow("home:random", () => getAlbumList("random", 20)));
 
 	// Recently played and favorites change often: shown from the cached copy at once and
 	// swapped when the server differs. Picks are meant to be random every visit. None of
@@ -97,14 +76,14 @@
 		),
 	);
 	let starredAll = $state<Maybe<{ artists: Artist[]; albums: Album[]; songs: Song[] }>>(
-		cachedNow("home:starred-all", () => getStarred().catch(() => ({ artists: [], albums: [], songs: [] })), {
+		cachedNow("library:starred", getStarred, {
 			fresh: 0,
 			refresh: (res) => (starredAll = res),
 		}),
 	);
 	let myPlaylists = $state(
 		optional(
-			cachedNow("home:my-playlists", () => getPlaylists(), {
+			cachedNow(PLAYLIST_SUMMARIES, getPlaylists, {
 				fresh: 0,
 				refresh: (list) => (myPlaylists = list),
 			}),
@@ -122,43 +101,51 @@
 			),
 		),
 	);
-	// Last visit's picks paint at once (so nothing below shifts when scroll is restored on
-	// back); a fresh random set swaps into the same slot once it arrives.
-	let picks = $state(
+	// Charts and editorial playlists can be slow on a cold cache, so they load on
+	// their own and never hold back (or break) the library shelves.
+	let newFromArtists = $state(
 		optional(
-			cachedNow("home:picks", () => getRandomSongs(12), {
-				fresh: 0,
-				refresh: (list) => (picks = list),
+			cachedNow("home:new-from-artists", () => getNewFromArtists(12), {
+				fresh: 60 * 60_000,
+				refresh: (list) => (newFromArtists = list),
 			}),
 		),
 	);
-
-	// Charts come from YouTube Music / Spotify and can be slow on a cold cache, so
-	// they load on their own and never hold back (or break) the library shelves.
-	const region = /-([A-Z]{2})\b/i.exec(navigator.language)?.[1]?.toUpperCase();
-	let trending = $state(
+	let newReleaseVn = $state(
 		optional(
-			cachedNow(`home:trending:12:${region ?? ""}`, () => getTrendingSongs(12, region), {
-				refresh: (list) => (trending = list),
+			cachedNow("home:new-release:vn", () => getNewReleaseSongs("vn", 20), {
+				fresh: 30 * 60_000,
+				refresh: (list) => (newReleaseVn = list),
 			}),
 		),
 	);
-	let hits = $state(
-		optional(cachedNow("home:hits:spotify:12", () => getTodaysHits(12), { refresh: (list) => (hits = list) })),
+	let newReleaseGlobal = $state(
+		optional(
+			cachedNow("home:new-release:global", () => getNewReleaseSongs("global", 20), {
+				fresh: 30 * 60_000,
+				refresh: (list) => (newReleaseGlobal = list),
+			}),
+		),
 	);
-	let newReleases = $state(
-		optional(cachedNow("home:new-releases", () => getYtMusicNewReleases(20), {
-			refresh: (list) => (newReleases = list),
-		})),
+	let top50Vn = $state(
+		optional(
+			cachedNow("home:top50:vn", () => getTop50("vn", 20), {
+				fresh: 30 * 60_000,
+				refresh: (list) => (top50Vn = list),
+			}),
+		),
+	);
+	let top50Global = $state(
+		optional(
+			cachedNow("home:top50:global", () => getTop50("global", 20), {
+				fresh: 30 * 60_000,
+				refresh: (list) => (top50Global = list),
+			}),
+		),
 	);
 	let popularPlaylists = $state(
 		optional(cachedNow("home:popular-playlists", () => getTrendingPlaylists(), {
 			refresh: (list) => (popularPlaylists = list),
-		})),
-	);
-	let radios = $state(
-		optional(cachedNow("home:radios", () => getPopularRadios(), {
-			refresh: (list) => (radios = list),
 		})),
 	);
 	let mixes = $state(
@@ -207,16 +194,18 @@
 	);
 
 	const ready = $state<{
+		frequent?: Album[];
+		random?: Album[];
 		recent?: Song[];
 		starred?: Album[];
 		starredAll?: { songs: Song[]; albums: Album[]; artists: Artist[] };
 		myPlaylists?: Playlist[];
-		picks?: Song[];
-		trending?: Song[];
-		hits?: Song[];
-		newReleases?: Album[];
+		newFromArtists?: Album[];
+		newReleaseVn?: Song[];
+		newReleaseGlobal?: Song[];
+		top50Vn?: Song[];
+		top50Global?: Song[];
 		popularPlaylists?: Playlist[];
-		radios?: Playlist[];
 		spotlight?: Playlist[];
 		mixes?: Playlist[];
 		weekly?: Song[];
@@ -241,39 +230,23 @@
 			} else ready[key] = source;
 		});
 	}
+	follow("frequent", () => frequent);
+	follow("random", () => random);
 	follow("recent", () => recent);
 	follow("starred", () => starred);
 	follow("starredAll", () => starredAll);
 	follow("myPlaylists", () => myPlaylists);
-	follow("picks", () => picks);
-	follow("trending", () => trending);
-	follow("hits", () => hits);
-	follow("newReleases", () => newReleases);
+	follow("newFromArtists", () => newFromArtists);
+	follow("newReleaseVn", () => newReleaseVn);
+	follow("newReleaseGlobal", () => newReleaseGlobal);
+	follow("top50Vn", () => top50Vn);
+	follow("top50Global", () => top50Global);
 	follow("popularPlaylists", () => popularPlaylists);
-	follow("radios", () => radios);
 	follow("spotlight", () => spotlight);
 	follow("mixes", () => mixes);
 	follow("weekly", () => weekly);
 	follow("todayMixes", () => todayMixes);
 	follow("forYou", () => forYou);
-
-	const firstData = untrack(() => data);
-	let shelves = $state<Shelves | null>(firstData instanceof Promise ? null : firstData);
-	let shelvesError = $state<unknown>(null);
-	$effect(() => {
-		const source = data;
-		shelvesError = null;
-		if (source instanceof Promise) {
-			source.then(
-				(value) => {
-					if (data === source) shelves = value;
-				},
-				(error) => {
-					if (data === source) shelvesError = error;
-				},
-			);
-		} else shelves = source;
-	});
 
 	function forYouSection(kind: RecommendationShelf["kind"]): Section | null {
 		const shelf = ready.forYou?.find((s) => s.kind === kind);
@@ -290,19 +263,28 @@
 		return a.every((x) => ids.has(x.id));
 	}
 
-	function plan(d: Shelves | null): Section[] {
+	function plan(): Section[] {
 		const list = (key: string, title: string, songs?: Song[], subtitle?: string, seeAll?: string): Section | null =>
 			songs?.length ? { key, title, subtitle, kind: "list", songs, seeAll } : null;
 		const albums = (key: string, title: string, items?: Album[], seeAll?: string): Section | null =>
 			items?.length ? { key, title, kind: "albums", albums: items, seeAll } : null;
-		// Only show local-library shelves (newest/frequent/random) when they actually
-		// differ from starred albums (on hify without a local library they mirror starred).
-		const hasDistinctLibrary = !!d?.newest.length && !sameAlbumSet(d.newest, ready.starred);
+		// Show the local-library shelves only when they actually differ from starred
+		// albums (on hify without a local library they mirror starred).
 		const forYouSongs = forYouSection("song");
 		const forYouArtists = forYouSection("artist");
 		const forYouAlbums = forYouSection("album");
+		const favoriteArtists =
+			ready.starredAll?.artists.length
+				? {
+						key: "starred-artists",
+						title: "Favorite Artists",
+						kind: "artists" as const,
+						artists: ready.starredAll.artists.slice(0, 15),
+						seeAll: "#/artists",
+					}
+				: null;
 		// Fixed, Spotify-like order: a track row, then cards, alternating so the page
-		// reads as a varied feed instead of one long list.
+		// reads as a varied feed instead of one long list. Every row has its own source.
 		const candidates: (Section | null)[] = [
 			ready.recent?.length ? { key: "recent", title: "Recently Played", kind: "recent", songs: ready.recent } : null,
 			ready.mixes?.length
@@ -324,16 +306,14 @@
 						today: ready.todayMixes,
 					}
 				: null,
-			forYouArtists ??
-				(ready.starredAll?.artists.length
-					? {
-							key: "starred-artists",
-							title: "Favorite Artists",
-							kind: "artists",
-							artists: ready.starredAll.artists.slice(0, 15),
-							seeAll: "#/artists",
-						}
-					: null),
+			list("new-release-vn", "New Songs: Vietnam", ready.newReleaseVn, "New Music Friday"),
+			forYouArtists,
+			list("top50-vn", "Top 50: Vietnam", ready.top50Vn, "Updated daily"),
+			albums("new-from-artists", "New From Your Artists", ready.newFromArtists),
+			forYouAlbums,
+			list("new-release-global", "New Songs: Global", ready.newReleaseGlobal, "New Music Friday"),
+			favoriteArtists,
+			list("top50-global", "Top 50: Global", ready.top50Global, "Updated daily"),
 			ready.spotlight?.length
 				? {
 						key: "spotlight",
@@ -344,10 +324,8 @@
 						seeAll: href.genre(spotlightGenre),
 					}
 				: null,
-			list("trending", "Trending Songs", ready.trending),
+			list("starred-songs", "Favorite Songs", ready.starredAll?.songs.slice(0, 12), undefined, "#/songs"),
 			{ key: "genres", title: "Browse by Genre", kind: "genres", genres: homeGenres, seeAll: "#/browse" },
-			list("hits", "Today's Hits", ready.hits),
-			forYouAlbums,
 			ready.myPlaylists?.length
 				? {
 						key: "my-playlists",
@@ -357,32 +335,26 @@
 						seeAll: "#/playlists",
 					}
 				: null,
-			list("picks", "Top Picks for You", ready.picks),
-			list("starred-songs", "Favorite Songs", ready.starredAll?.songs.slice(0, 12), undefined, "#/songs"),
 			albums("starred", "Favorite Albums", ready.starred, "#/albums"),
-			...(hasDistinctLibrary
-				? [
-						albums("newest", "Recently Added", d!.newest, "#/recent"),
-						albums("frequent", "Heavy Rotation", d!.frequent),
-						albums("random", "Rediscover", d!.random, "#/albums"),
-					]
-				: []),
-			ready.radios?.length
-				? {
-						key: "radios",
-						title: "Popular Radios",
-						subtitle: "Non-stop mixes on Spotify",
-						kind: "playlists",
-						playlists: ready.radios,
-					}
-				: null,
+			sameAlbumSet(ready.frequent, ready.starred) ? null : albums("frequent", "Heavy Rotation", ready.frequent),
+			sameAlbumSet(ready.random, ready.starred) ? null : albums("random", "Rediscover", ready.random, "#/albums"),
 			ready.popularPlaylists?.length
 				? { key: "playlists", title: "Popular Playlists", kind: "playlists", playlists: ready.popularPlaylists }
 				: null,
-			albums("new-releases", "New Releases", ready.newReleases),
 		];
 		return candidates.filter((s): s is Section => !!s);
 	}
+
+	// Swipe pages follow the primary input even when a mouse window is narrow.
+	const hoverQuery = typeof matchMedia === "function" ? matchMedia("(hover: none)") : null;
+	let touchPicks = $state(hoverQuery?.matches ?? false);
+	onMount(() => {
+		if (!hoverQuery) return;
+		const update = () => (touchPicks = hoverQuery.matches);
+		update();
+		hoverQuery.addEventListener("change", update);
+		return () => hoverQuery.removeEventListener("change", update);
+	});
 
 	function mobilePages(list: Song[]): Song[][] {
 		const pages: Song[][] = [];
@@ -411,18 +383,22 @@
 					><Icon name="play" size={14} />Play</button
 				>
 			</div>
-			<div class="pad picks-list desktop-picks">
-				<TrackList songs={list} showAlbum={false} />
-			</div>
-			<div class="pad mobile-picks">
-				<div class="mobile-picks-scroller">
-					{#each mobilePages(list) as page, i}
-						<div class="mobile-picks-page" class:last={i === mobilePages(list).length - 1}>
-							<TrackList songs={page} showAlbum={false} />
-						</div>
-					{/each}
+			{#if touchPicks}
+				{@const pages = mobilePages(list)}
+				<div class="pad mobile-picks">
+					<div class="mobile-picks-scroller">
+						{#each pages as page, i}
+							<div class="mobile-picks-page" class:last={i === pages.length - 1}>
+								<TrackList songs={page} showAlbum={false} />
+							</div>
+						{/each}
+					</div>
 				</div>
-			</div>
+			{:else}
+				<div class="pad picks-list desktop-picks">
+					<TrackList songs={list} showAlbum={false} />
+				</div>
+			{/if}
 		</section>
 	{/if}
 {/snippet}
@@ -506,16 +482,9 @@
 	</div>
 	<p class="greet muted"></p>
 
-	{#if shelvesError}
-		<ErrorState error={shelvesError} retry={() => (data = load())} />
-	{:else if !shelves}
-		<div class="spinner"></div>
-	{/if}
-	{#if shelves || shelvesError}
-		{#each plan(shelves) as s (s.key)}
-			{@render section(s)}
-		{/each}
-	{/if}
+	{#each plan() as s (s.key)}
+		{@render section(s)}
+	{/each}
 </div>
 
 <style>
@@ -635,7 +604,7 @@
 		font-size: 13px;
 	}
 	.mobile-picks {
-		display: none;
+		overflow: hidden;
 	}
 	/* two columns of rows on wide screens, like Apple Music's song shelves */
 	@media (min-width: 1100px) {
@@ -646,37 +615,30 @@
 		}
 	}
 
-	@media (max-width: 699px) {
-		.desktop-picks {
-			display: none;
-		}
+	.mobile-picks-scroller {
+		display: flex;
+		gap: 12px;
+		overflow-x: auto;
+		scroll-snap-type: x mandatory;
+		scrollbar-width: none;
+		overscroll-behavior-x: contain;
+	}
 
-		.mobile-picks {
-			display: block;
-			overflow: hidden;
-		}
+	.mobile-picks-scroller::-webkit-scrollbar {
+		display: none;
+	}
 
-		.mobile-picks-scroller {
-			display: flex;
-			gap: 12px;
-			overflow-x: auto;
-			scroll-snap-type: x mandatory;
-			scrollbar-width: none;
-			overscroll-behavior-x: contain;
-		}
+	.mobile-picks-page {
+		/* Leave a small preview of the next four-song column visible. */
+		flex: 0 0 calc(100% - 28px);
+		scroll-snap-align: start;
+	}
 
-		.mobile-picks-scroller::-webkit-scrollbar {
-			display: none;
-		}
-
-		.mobile-picks-page {
-			/* Leave a small preview of the next four-song column visible. */
-			flex: 0 0 calc(100% - 28px);
-			scroll-snap-align: start;
-		}
-
-		.mobile-picks-page.last {
-			flex-basis: 100%;
-		}
+	/* Swipe pages beyond the first are already offscreen when the shelf mounts. */
+	.mobile-picks-page:not(:first-child) :global(.tracks > .row) {
+		animation: none;
+	}
+	.mobile-picks-page.last {
+		flex-basis: 100%;
 	}
 </style>

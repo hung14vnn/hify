@@ -453,12 +453,16 @@ a.tile,
     filter 0.18s ease;
 }
 
-button:not(:disabled):active,
-.card .cover:active,
-a.tile:active {
-  scale: 0.95;
-  opacity: 0.82;
-  transition-duration: 0.1s, 0.1s, 0.1s, 0.1s, 0.1s;
+/* Press compression is a touch affordance. With a mouse it just makes controls
+   wobble under the cursor, so desktop gets colour changes only. */
+@media (hover: none) {
+  button:not(:disabled):active,
+  .card .cover:active,
+  a.tile:active {
+    scale: 0.95;
+    opacity: 0.82;
+    transition-duration: 0.1s, 0.1s, 0.1s, 0.1s, 0.1s;
+  }
 }
 
 /* Staggered reveal for grids, shelves and track lists on first paint. */

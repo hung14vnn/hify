@@ -154,6 +154,7 @@
 		role="dialog"
 		aria-modal="true"
 		aria-label="Music video"
+		tabindex="-1"
 		onpointermove={bump}
 	>
 		<video

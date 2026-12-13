@@ -281,6 +281,9 @@
       case "stall-timeout":
         name = "Stream Stalled, Retrying";
         break;
+      case "stall-retry":
+        name = "No Audio yet, Requesting Again";
+        break;
       case "stalled-on-visible":
         name = "Stream Stalled in Background, Reloading";
         break;

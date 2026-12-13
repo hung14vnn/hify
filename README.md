@@ -19,13 +19,13 @@ uvicorn main:app --host 127.0.0.1 --port 8089
 
 # player (dev, proxies /rest and /api to :8089)
 cd web
-pnpm install
-pnpm dev            # http://127.0.0.1:5180
+npm install
+npm run dev         # http://127.0.0.1:5180
 ```
 
-Production: `cd web && pnpm build`. The committed `web/.env.production` points the
+Production: `cd web && npm run build`. The committed `web/.env.production` points the
 player at `https://music.hungtp.ninja/hify-api`; override it with
-`PUBLIC_API_BASE=https://api.example.com pnpm build` when hosting elsewhere.
+`PUBLIC_API_BASE=https://api.example.com npm run build` when hosting elsewhere.
 The backend can also serve `web/dist` at `/` on the same origin as `/rest`.
 
 ## Configuration

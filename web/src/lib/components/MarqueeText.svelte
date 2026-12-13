@@ -1,3 +1,26 @@
+<script module lang="ts">
+	interface MarqueeSnapshot {
+		text: string;
+		progress: number;
+		inDelay: boolean;
+		delayRemaining: number;
+	}
+
+	const syncListeners = new Map<string, Set<(snap: MarqueeSnapshot) => void>>();
+
+	// The receiving title can mount after the outgoing title releases its animation.
+	const pendingSync = new Map<string, MarqueeSnapshot>();
+
+	function publishSync(key: string, snap: MarqueeSnapshot) {
+		const listeners = syncListeners.get(key);
+		if (!listeners?.size) {
+			pendingSync.set(key, snap);
+			return;
+		}
+		for (const fn of listeners) fn(snap);
+	}
+</script>
+
 <script lang="ts">
 	import { untrack } from "svelte";
 
@@ -7,12 +30,16 @@
 		delayMs = 2500,
 		speed = 34,
 		gap = 48,
+		syncKey = "",
+		active = true,
 	}: {
 		text: string;
 		class?: string;
 		delayMs?: number;
 		speed?: number;
 		gap?: number;
+		syncKey?: string;
+		active?: boolean;
 	} = $props();
 
 	let containerEl = $state<HTMLElement | null>(null);
@@ -23,12 +50,20 @@
 	let itemWidth = $state(0);
 	let scrolling = $state(false);
 	let reducedMotion = $state(false);
+	let pageVisible = $state(false);
 
 	const overflowing = $derived(
-		!reducedMotion &&
+		active && pageVisible && !reducedMotion &&
 			containerWidth > 0 &&
 			itemWidth > containerWidth + 1,
 	);
+
+	$effect(() => {
+		const updateVisibility = () => (pageVisible = !document.hidden);
+		updateVisibility();
+		document.addEventListener("visibilitychange", updateVisibility);
+		return () => document.removeEventListener("visibilitychange", updateVisibility);
+	});
 
 	$effect(() => {
 		const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -74,36 +109,89 @@
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let anim: Animation | undefined;
+		const title = text;
+		const key = syncKey;
+		let delayEndsAt = 0;
+		const duration = Math.max(2500, (dist / speed) * 1000);
 
-		const runCycle = () => {
-			if (cancelled) return;
-			scrolling = false;
-			timer = setTimeout(() => {
-				if (cancelled || !track) return;
-				const duration = Math.max(2500, (dist / speed) * 1000);
-				scrolling = true;
-				anim = track.animate(
-					[
-						{ transform: "translate3d(0, 0, 0)" },
-						{ transform: `translate3d(-${dist}px, 0, 0)` },
-					],
-					{ duration, easing: "linear" },
-				);
-				anim.finished
-					.then(() => {
-						if (!cancelled) runCycle();
-					})
-					.catch(() => {
-						// Cancelled during teardown or resize.
-					});
-			}, delayMs);
+		const startAnim = (offsetMs = 0) => {
+			if (cancelled || !track) return;
+			clearTimeout(timer);
+			anim?.cancel();
+			scrolling = true;
+			anim = track.animate(
+				[
+					{ transform: "translate3d(0, 0, 0)" },
+					{ transform: `translate3d(-${dist}px, 0, 0)` },
+				],
+				{ duration, easing: "linear" },
+			);
+			if (offsetMs > 0 && offsetMs < duration) {
+				anim.currentTime = offsetMs;
+			}
+			anim.finished
+				.then(() => {
+					if (!cancelled) runCycle();
+				})
+				.catch(() => {
+					// Cancelled during teardown or resize.
+				});
 		};
 
-		// Start fresh on text/size change without tracking `scrolling`.
-		untrack(runCycle);
+		const runCycle = (waitMs = delayMs) => {
+			if (cancelled) return;
+			clearTimeout(timer);
+			anim?.cancel();
+			anim = undefined;
+			scrolling = false;
+			delayEndsAt = performance.now() + waitMs;
+			timer = setTimeout(() => startAnim(0), waitMs);
+		};
+
+		const onSync = (snap: MarqueeSnapshot) => {
+			if (cancelled || snap.text !== title) return;
+			if (snap.inDelay) {
+				runCycle(Math.max(0, snap.delayRemaining));
+			} else {
+				startAnim(snap.progress * duration);
+			}
+		};
+
+		const pending = key ? pendingSync.get(key) : undefined;
+		if (pending?.text === title) untrack(() => onSync(pending));
+		else untrack(() => runCycle());
+
+		if (key) {
+			pendingSync.delete(key);
+			let set = syncListeners.get(key);
+			if (!set) {
+				set = new Set();
+				syncListeners.set(key, set);
+			}
+			set.add(onSync);
+		}
 
 		return () => {
 			cancelled = true;
+			if (key) {
+				const listeners = syncListeners.get(key);
+				listeners?.delete(onSync);
+				if (!listeners?.size) syncListeners.delete(key);
+				const ct =
+					anim && typeof anim.currentTime === "number"
+						? anim.currentTime
+						: 0;
+				const inDelay = !anim || !scrolling;
+				const delayRemaining = inDelay
+					? Math.max(0, delayEndsAt - performance.now())
+					: 0;
+				publishSync(key, {
+					text: title,
+					progress: inDelay ? 0 : Math.min(1, Math.max(0, ct / duration)),
+					inDelay,
+					delayRemaining,
+				});
+			}
 			clearTimeout(timer);
 			anim?.cancel();
 			scrolling = false;
@@ -170,7 +258,6 @@
 		display: inline-flex;
 		align-items: baseline;
 		gap: var(--marquee-gap, 48px);
-		will-change: transform;
 	}
 	.marquee-item {
 		display: inline-block;

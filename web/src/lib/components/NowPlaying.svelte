@@ -208,7 +208,13 @@
 		} else player.seek(v);
 	}
 	function onSeekInput(v: number | null) {
-		if (v === null) return;
+		if (v === null) {
+			// Slider released: drop the preview so the clock follows playback again.
+			// (Ignoring this left `scrub` pinned at the seek position forever: the bar
+			// kept moving while the time labels stayed frozen there.)
+			scrub = null;
+			return;
+		}
 		if (videoMode) {
 			if (mvVideoEl) mvVideoEl.currentTime = v;
 			if (mvAudioEl) mvAudioEl.currentTime = v;
@@ -611,11 +617,27 @@
 
 	// ---- mobile panel + FLIP ---------------------------------------------------
 	// Track the mobile breakpoint (matches the 900px CSS media query).
-	let isMobile = $state(false);
-	/** Panel content mounts one frame after the animation starts, so a heavy
-		Queue/Lyrics mount can't delay the first frames on slow (Android) devices. */
-	let panelReady = $state(true);
+	const mobileQuery =
+		typeof window === "undefined" ? null : window.matchMedia("(max-width: 899px)");
+	let isMobile = $state(mobileQuery?.matches ?? false);
+	const reducedMotionQuery =
+		typeof window === "undefined"
+			? null
+			: window.matchMedia("(prefers-reduced-motion: reduce)");
+	// Keep visited layers mounted for the crossfade until the panel closes.
+	let panelReady = $state<Record<Panel, boolean>>({
+		lyrics: false,
+		queue: false,
+	});
 	type Panel = "lyrics" | "queue";
+	const PANELS: Panel[] = ["lyrics", "queue"];
+	// Desktop keeps the visited lyrics for this song while Queue is in front.
+	let desktopLyricsId = $state<string>();
+	$effect(() => {
+		if (isMobile || !ui.panel) desktopLyricsId = undefined;
+		else if (ui.panel === "lyrics") desktopLyricsId = player.lyricsSong?.id;
+		else if (desktopLyricsId !== player.lyricsSong?.id) desktopLyricsId = undefined;
+	});
 	// Single source of truth: is a panel open on mobile?
 	const mobileOpen = $derived(isMobile && !!ui.panel);
 
@@ -629,15 +651,32 @@
 	} | null = null;
 
 	$effect(() => {
-		const mq = window.matchMedia("(max-width: 899px)");
-		const update = () => (isMobile = mq.matches);
+		const panel = ui.panel;
+		if (!panelEl) {
+			panelReady.lyrics = false;
+			panelReady.queue = false;
+			return;
+		}
+		if (!panel || !isMobile || panelReady[panel]) return;
+
+		// Give the shell one frame to paint before mounting the selected view.
+		let frame = requestAnimationFrame(() => {
+			frame = requestAnimationFrame(() => (panelReady[panel] = true));
+		});
+		return () => cancelAnimationFrame(frame);
+	});
+
+	$effect(() => {
+		if (!mobileQuery) return;
+		const update = () => (isMobile = mobileQuery.matches);
 		update();
-		mq.addEventListener("change", update);
-		return () => mq.removeEventListener("change", update);
+		mobileQuery.addEventListener("change", update);
+		return () => mobileQuery.removeEventListener("change", update);
 	});
 
 	// Panel only uses opacity + transform, never touches layout.
 	function panelIn(_node: HTMLElement, { duration = 500 } = {}) {
+		if (reducedMotionQuery?.matches) return { duration: 0 };
 		return {
 			duration,
 			easing: cubicOut,
@@ -649,6 +688,7 @@
 	// On leave: pull the panel out of the flow (absolute, keeping its old box) so the
 	// new layout applies immediately and FLIP can animate the rest.
 	function panelOut(node: HTMLElement, { duration = 350 } = {}) {
+		if (reducedMotionQuery?.matches) return { duration: 0 };
 		const comp = getComputedStyle(node);
 		const mask =
 			comp.maskImage ||
@@ -680,7 +720,7 @@
 	const FLIP_MS_OPEN = 550;
 
 	async function flip(mutate: () => void) {
-		if (!mainEl) return mutate();
+		if (!mainEl || reducedMotionQuery?.matches) return mutate();
 
 		const els = () =>
 			Array.from(mainEl!.querySelectorAll<HTMLElement>("[data-flip]"));
@@ -708,10 +748,13 @@
 		const rows = els();
 		rows.forEach((el) => el.getAnimations().forEach((a) => a.cancel()));
 
-		for (const el of rows) {
-			const before = first.get(el.dataset.flip!);
+		const last = rows.map((el) => ({
+			el,
+			before: first.get(el.dataset.flip!),
+			after: el.getBoundingClientRect(),
+		}));
+		for (const { el, before, after } of last) {
 			if (!before) continue;
-			const after = el.getBoundingClientRect();
 			const dx = before.left - after.left;
 			const dy = before.top - after.top;
 			const sx = after.width ? before.width / after.width : 1;
@@ -736,22 +779,12 @@
 		}
 	}
 
-	let panelReadyTimer: ReturnType<typeof setTimeout> | undefined;
 	function toggleMobilePanel(panel: Panel) {
-		if (!isMobile) return ui.togglePanel(panel);
-		clearTimeout(panelReadyTimer);
-		// Opening: mount the panel's content only once the FLIP has (nearly) landed.
-		// Mounting Queue/Lyrics (am-lyrics especially) mid-flight blocks the main
-		// thread and rasterises new layers, which is what made Android stutter.
-		const opening = !ui.panel;
-		if (opening) panelReady = false;
-		flip(() => ui.togglePanel(panel)).finally(() => {
-			if (!opening) return void (panelReady = true);
-			panelReadyTimer = setTimeout(
-				() => (panelReady = true),
-				FLIP_MS_OPEN - 60,
-			);
-		});
+		if (isMobile && (!ui.panel || ui.panel === panel)) {
+			void flip(() => ui.togglePanel(panel));
+		} else {
+			ui.togglePanel(panel);
+		}
 	}
 
 	// Swipe-down-to-dismiss & edge-swipe-back-to-dismiss with morph transition.
@@ -838,7 +871,6 @@
 	// The curve is gentler than the dock's so the pill visibly grows instead of
 	// jumping most of the way in the first frames.
 	const MORPH_EASE = "cubic-bezier(0.24, 1.06, 0.38, 1)";
-	const ART_RADIUS = 14;
 	// Title/artist are not in this list: they fly from the mini player instead.
 	const MORPH_FADE =
 		".grab, .art-chrome, .info .round, .progress, .transport .skip:first-child, .volume, .bottom, .panel, .nothing, .art-row.mini .meta-btn";
@@ -857,6 +889,15 @@
 		},
 	];
 	let morphAnims: Animation[] = [];
+	let morphStyles: { el: HTMLElement; property: string; value: string }[] = [];
+
+	function clearMorph() {
+		for (const anim of morphAnims) anim.cancel();
+		for (const { el, property } of morphStyles) el.style.removeProperty(property);
+		morphAnims = [];
+		morphStyles = [];
+	}
+
 	/** Direction the current animations' keyframes were built for. */
 	let morphBuiltFor: "in" | "out" = "in";
 	/** Direction the sheet is heading now (changes when reversed mid-flight). */
@@ -873,6 +914,10 @@
 			// The outward morph must not keep the tinted sheet over the pill: switch
 			// the sheet to the mini player's default colour from its first frame.
 			node.classList.toggle("closing", dir === "out");
+			if (reducedMotionQuery?.matches) {
+				clearMorph();
+				return { duration: 0 };
+			}
 
 			// Reversed mid-flight: turn the running animations around so they continue
 			// from where they are and land when Svelte's (shortened) timer does.
@@ -885,44 +930,19 @@
 				}
 				return { duration };
 			}
-			morphAnims.forEach((a) => a.cancel());
-			morphAnims = [];
+			clearMorph();
 			morphBuiltFor = dir;
 
 			const anchorEl =
 				document.querySelector<HTMLElement>("[data-np-anchor]");
 			const anchor = anchorEl?.getBoundingClientRect();
-			if (
-				!anchor?.width ||
-				matchMedia("(prefers-reduced-motion: reduce)").matches
-			)
+			if (!anchor?.width)
 				return sheet(node, { offset: dragY });
 
-			// Frames are written for opening; closing plays them backwards on the same curve.
-			const play = (el: Element, frames: Keyframe[]) => {
-				const keyframes =
-					dir === "out"
-						? frames
-								.map((f) => ({
-									...f,
-									offset: 1 - (f.offset as number),
-								}))
-								.reverse()
-						: frames;
-				const anim = el.animate(keyframes, {
-					duration,
-					easing: MORPH_EASE,
-					fill: "both",
-				});
-				// Once fully open, hand the elements back to their normal styles.
-				// (Fully closed needs nothing: Svelte removes the sheet.)
-				anim.onfinish = () => {
-					if (morphDir !== "in") return;
-					morphAnims.forEach((a) => a.cancel());
-					morphAnims = [];
-				};
-				morphAnims.push(anim);
-			};
+			// Measure the whole flight before starting any effects. Starting the artwork
+			// or title early would invalidate styles before the next geometry read.
+			const effects: { el: Element; frames: Keyframe[] }[] = [];
+			const queue = (el: Element, frames: Keyframe[]) => effects.push({ el, frames });
 
 			// Measured against the sheet's own box so a swipe-down offset is respected.
 			const box = node.getBoundingClientRect();
@@ -946,7 +966,7 @@
 				const s = from.width / b.width;
 				const dx = from.left - w.left - s * (b.left - w.left);
 				const dy = from.top - w.top - s * (b.top - w.top);
-				play(wrap, [
+				queue(wrap, [
 					{
 						offset: 0,
 						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
@@ -967,30 +987,31 @@
 						: 1;
 				const startRadius = miniCssRadius * miniScale;
 				const k = b.width / w.width;
-				const radiusTargets = art.querySelectorAll<HTMLElement>(
-					".art, .art-layers, .art-layer",
-				);
-				if (radiusTargets.length) {
+				const layers = art.querySelector<HTMLElement>(".art-layers");
+				if (layers) {
+					const endRadius = parseFloat(getComputedStyle(layers).borderTopLeftRadius);
 					const frames: Keyframe[] = [];
 					for (let i = 0; i <= 8; i++) {
 						const p = i / 8;
 						const scale = s + (1 - s) * p;
 						const visible =
-							startRadius + (ART_RADIUS * k - startRadius) * p;
+							startRadius + (endRadius * k - startRadius) * p;
 						frames.push({
 							offset: p,
-							borderRadius: `${visible / (k * scale)}px`,
+							clipPath: `inset(0 round ${visible / (k * scale)}px)`,
 						});
 					}
-					for (const el of radiusTargets) play(el, frames);
+					queue(layers, frames);
 				}
 			}
 
 			// The sheet starts as a solid copy of the mini pill (same box, radius and
 			// colour) and grows to full screen; the tinted backdrop fades in over it.
-			const pill = anchorEl
-				? getComputedStyle(anchorEl).backgroundColor
-				: "";
+			if (anchorEl) morphStyles.push({
+				el: node,
+				property: "background-color",
+				value: getComputedStyle(anchorEl).backgroundColor,
+			});
 			// Title and artist: move and scale (by font size) from the mini player's
 			// text onto the big text, so they read as the same line.
 			// The title's flight, so a line with no visible source (the artist, hidden
@@ -1005,6 +1026,7 @@
 				const source = document.querySelector<HTMLElement>(pair.from);
 				const target = node.querySelector<HTMLElement>(pair.to);
 				if (!target) continue;
+				morphStyles.push({ el: target, property: "transform-origin", value: "0 0" });
 				const a = source?.getBoundingClientRect();
 				const visible =
 					source &&
@@ -1013,7 +1035,7 @@
 				const t = target.getBoundingClientRect();
 				if (!visible) {
 					if (!lead) {
-						play(target, [
+						queue(target, [
 							{ offset: 0, opacity: 0 },
 							{ offset: 0.55, opacity: 0 },
 							{ offset: 1, opacity: 1 },
@@ -1025,18 +1047,16 @@
 					const gx =
 						lead.dx + (lead.s - 1) * (t.left - lead.box.left);
 					const gy = lead.dy + (lead.s - 1) * (t.top - lead.box.top);
-					play(target, [
+					queue(target, [
 						{
 							offset: 0,
 							opacity: 0,
-							transformOrigin: "0 0",
 							transform: `translate3d(${gx}px, ${gy}px, 0) scale(${lead.s})`,
 						},
 						{ offset: 0.3, opacity: 0 },
 						{
 							offset: 1,
 							opacity: 1,
-							transformOrigin: "0 0",
 							transform: "translate3d(0, 0, 0) scale(1)",
 						},
 					]);
@@ -1056,36 +1076,20 @@
 						cs.letterSpacing === "normal"
 							? 0
 							: parseFloat(cs.letterSpacing) || 0;
-					const fromType = {
-						fontWeight: src.fontWeight,
-						letterSpacing: `${spacing(src) / s}px`,
-					};
-					const toType = {
-						fontWeight: tgt.fontWeight,
-						letterSpacing: `${spacing(tgt)}px`,
-					};
-					if (
-						fromType.fontWeight !== toType.fontWeight ||
-						fromType.letterSpacing !== toType.letterSpacing
-					) {
-						play(target, [
-							{ offset: 0, ...fromType, easing: "step-end" },
-							{ offset: 0.5, ...fromType },
-							{ offset: 1, ...fromType },
-						]);
-					}
+					morphStyles.push(
+						{ el: target, property: "font-weight", value: src.fontWeight },
+						{ el: target, property: "letter-spacing", value: `${spacing(src) / s}px` },
+					);
 				}
-				// Transform in its own animation (compositor). Let CSS handle text
+				// Animate only the transform. Let CSS handle text
 				// colour so tint shades apply immediately without snapping at finish.
-				play(target, [
+				queue(target, [
 					{
 						offset: 0,
-						transformOrigin: "0 0",
 						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
 					},
 					{
 						offset: 1,
-						transformOrigin: "0 0",
 						transform: "translate3d(0, 0, 0) scale(1)",
 					},
 				]);
@@ -1093,21 +1097,18 @@
 
 			// Keep the sheet's top corners rounded throughout the grow. The final
 			// clip must match .np too, otherwise the radius only appears after the
-			// Web Animation hands control back to CSS. The background colour is left
-			// alone: the Now Playing tint must not flip to the mini player's default.
+			// Web Animation hands control back to CSS.
 			const clip = (p: number, r: number) =>
 				`inset(${inset.map((v) => `${v * (1 - p)}px`).join(" ")} round ${r}px)`;
 			const radius = anchor.height / 2;
-			play(node, [
-				{ offset: 0, backgroundColor: pill, clipPath: clip(0, radius) },
+			queue(node, [
+				{ offset: 0, clipPath: clip(0, radius) },
 				{
 					offset: 0.8,
-					backgroundColor: pill,
 					clipPath: clip(0.8, radius),
 				},
 				{
 					offset: 1,
-					backgroundColor: pill,
 					clipPath: "inset(0 round 28px 28px 0 0)",
 				},
 			]);
@@ -1128,7 +1129,7 @@
 					!b?.width ||
 					getComputedStyle(source).opacity === "0"
 				) {
-					play(target, [
+					queue(target, [
 						{ offset: 0, opacity: 0 },
 						{ offset: 0.55, opacity: 0 },
 						{ offset: 1, opacity: 1 },
@@ -1141,17 +1142,16 @@
 				// Scale about the icon's centre, wherever it sits in the button.
 				const t = target.getBoundingClientRect();
 				const origin = `${b.left + b.width / 2 - t.left}px ${b.top + b.height / 2 - t.top}px`;
+				morphStyles.push({ el: target, property: "transform-origin", value: origin });
 				// Transform only, so this stays a compositor animation and icons
 				// keep their live CSS tint colour instead of snapping at finish.
-				play(target, [
+				queue(target, [
 					{
 						offset: 0,
-						transformOrigin: origin,
 						transform: `translate3d(${dx}px, ${dy}px, 0) scale(${s})`,
 					},
 					{
 						offset: 1,
-						transformOrigin: origin,
 						transform: "translate3d(0, 0, 0) scale(1)",
 					},
 				]);
@@ -1159,18 +1159,38 @@
 
 			const backdrop = node.querySelector(".backdrop");
 			if (backdrop)
-				play(backdrop, [
+				queue(backdrop, [
 					{ offset: 0, opacity: 0 },
 					{ offset: 0.15, opacity: 0 },
 					{ offset: 0.6, opacity: 1 },
 					{ offset: 1, opacity: 1 },
 				]);
 			for (const el of node.querySelectorAll(MORPH_FADE))
-				play(el, [
+				queue(el, [
 					{ offset: 0, opacity: 0 },
 					{ offset: 0.55, opacity: 0 },
 					{ offset: 1, opacity: 1 },
 				]);
+
+			// Static values apply for the entire flight; only the changing properties
+			// need animation tracks. All geometry was read against the settled layout.
+			for (const { el, property, value } of morphStyles)
+				el.style.setProperty(property, value);
+			for (const { el, frames } of effects) {
+				const keyframes = dir === "out"
+					? frames.map((f) => ({ ...f, offset: 1 - (f.offset as number) })).reverse()
+					: frames;
+				const animation = el.animate(keyframes, {
+					duration,
+					easing: MORPH_EASE,
+					fill: "both",
+				});
+				morphAnims.push(animation);
+				// Panel switches can cancel child animations. The sheet owns cleanup.
+				if (el === node) animation.onfinish = () => {
+					if (morphDir === "in") clearMorph();
+				};
+			}
 
 			// Svelte only needs the length (to keep the node mounted while closing).
 			return { duration };
@@ -1425,33 +1445,42 @@
 				<Icon name="chevronDown" size={16} />
 			</button>
 		{/if}
-		{#snippet panelBody(panel: Panel)}
-			{#key panel}
-				<!-- Any touch or scroll here only brings the controls back; it is not a control itself. -->
-				<div
-					class="panel-view"
-					role="presentation"
-					in:textSwap={{ dx: 40, duration: 320 }}
-					out:textSwap={{ dx: -40, duration: 240 }}
-					onwheel={panel === "lyrics" ? showControls : undefined}
-					ontouchmove={panel === "lyrics" ? showControls : undefined}
-					onpointerdown={panel === "lyrics"
-						? showControls
-						: undefined}
-				>
-					{#if panelReady}
-						<div class="panel-fill" in:fadeOnly={{ duration: 220 }}>
-							{#if panel === "lyrics"}<Lyrics
-									onavailability={(has) =>
-										(lyricsHasContent = has)}
-								/>{:else}<Queue
-									oncontrols={(visible) =>
-										(controlsVisible = visible)}
-								/>{/if}
-						</div>
-					{/if}
-				</div>
-			{/key}
+		{#snippet panelBody(active: Panel)}
+			{#each PANELS as p (p)}
+				{@const on = p === active}
+				{#if on || (isMobile ? panelReady[p] : p === "lyrics" && desktopLyricsId !== undefined)}
+					<!-- Any touch or scroll here only brings the controls back; it is not a control itself. -->
+					<div
+						class="panel-view"
+						class:on
+						role="presentation"
+						inert={on ? undefined : true}
+						aria-hidden={!on}
+						out:fadeOnly={{ duration: 150 }}
+						onwheel={on && p === "lyrics" ? showControls : undefined}
+						ontouchmove={on && p === "lyrics"
+							? showControls
+							: undefined}
+						onpointerdown={on && p === "lyrics"
+							? showControls
+							: undefined}
+					>
+						{#if panelReady[p] || !isMobile}
+							<div class="panel-fill" in:fadeOnly={{ duration: 220 }}>
+								{#if p === "lyrics"}<Lyrics
+										visible={on}
+										onavailability={(has) =>
+											(lyricsHasContent = has)}
+									/>{:else}<Queue
+										visible={on}
+										oncontrols={(visible) =>
+											(controlsVisible = visible)}
+									/>{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			{/each}
 		{/snippet}
 
 		<div class="layout" class:mobile-panel={mobileOpen}>
@@ -1703,6 +1732,8 @@
 							>
 								<MarqueeText
 									class="c-title"
+									syncKey="np-title"
+									active={mobileOpen && ui.nowPlaying}
 									text={song.title}
 								/>
 								<ArtistLinks
@@ -1769,6 +1800,8 @@
 										<MarqueeText
 											class="title"
 											text={track.title}
+											syncKey="np-title"
+											active={ui.nowPlaying}
 										/>
 										<ArtistLinks
 											class="artist ellipsis"
@@ -2420,6 +2453,12 @@
 		pointer-events: none;
 	}
 
+	.controls-hidden .fade-notice-text,
+	.controls-hidden .karaoke-spin,
+	.controls-hidden .loading-ring {
+		animation-play-state: paused;
+	}
+
 	/* ---- title row ------------------------------------------------------------ */
 	.info {
 		display: flex;
@@ -2931,6 +2970,27 @@
 		inset: 0;
 		width: 100%;
 		height: 100%;
+		/* Inactive layers stay mounted (keeps am-lyrics loaded and the queue's scroll
+		   position) but stop painting; switching is a plain opacity crossfade.
+		   `visibility` flips at the end of the fade on the way out and immediately
+		   on the way in, so only compositor work happens per frame. */
+		opacity: 0;
+		visibility: hidden;
+		pointer-events: none;
+		transition:
+			opacity 0.22s ease,
+			visibility 0.22s;
+	}
+	.panel-view.on {
+		opacity: 1;
+		visibility: visible;
+		pointer-events: auto;
+		z-index: 1;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.panel-view {
+			transition: none;
+		}
 	}
 	.panel-fill {
 		position: absolute;
@@ -3255,7 +3315,11 @@
 				),
 				linear-gradient(
 					180deg,
-					color-mix(in oklab, var(--top) 8%, #ffffff) 0%,
+					color-mix(in oklab, var(--top) 4%, #ffffff) 0,
+					color-mix(in oklab, var(--top) 4%, #ffffff)
+						calc(env(safe-area-inset-top, 0px) + 12px),
+					color-mix(in oklab, var(--top) 6%, #ffffff)
+						calc(env(safe-area-inset-top, 0px) + 104px),
 					color-mix(in oklab, var(--top) 6%, rgb(255 255 255 / 0.82))
 						38%,
 					color-mix(
@@ -3268,6 +3332,43 @@
 		}
 		.np:not(.video-on) .mesh-aura {
 			opacity: 0.35;
+		}
+		@media (max-width: 899px) {
+			.np:not(.video-on) {
+				background: color-mix(in oklab, var(--np-top, #ffffff) 4%, #ffffff);
+			}
+			.np:not(.video-on) .backdrop {
+				background: color-mix(in oklab, var(--np-top, #ffffff) 4%, #ffffff);
+			}
+			.np:not(.video-on) .backdrop-canvas {
+				opacity: 0.36;
+			}
+			.np:not(.video-on) .tint {
+				background: radial-gradient(
+						120% 70% at 50% 42%,
+						color-mix(in srgb, var(--top) 14%, transparent),
+						transparent 72%
+					),
+					linear-gradient(
+						180deg,
+						color-mix(in oklab, var(--top) 3%, #ffffff) 0,
+						color-mix(in oklab, var(--top) 3%, #ffffff)
+							calc(env(safe-area-inset-top, 0px) + 12px),
+						color-mix(in oklab, var(--top) 4%, #ffffff)
+							calc(env(safe-area-inset-top, 0px) + 104px),
+						color-mix(in oklab, var(--top) 4%, rgb(255 255 255 / 0.82))
+							38%,
+						color-mix(
+								in oklab,
+								var(--bottom) 7%,
+								rgb(255 255 255 / 0.88)
+							)
+							100%
+					);
+			}
+			.np:not(.video-on) .mesh-aura {
+				opacity: 0.25;
+			}
 		}
 		.np:not(.video-on) .backdrop::after {
 			background: none;
@@ -3408,11 +3509,6 @@
 		}
 		.np:not(.video-on) .specs-list dd.highlight {
 			color: #15803d;
-		}
-	}
-	@media (max-width: 899px) and (prefers-color-scheme: light) {
-		.np:not(.video-on) {
-			border-radius: 0;
 		}
 	}
 </style>
