@@ -93,6 +93,7 @@
 	type AmLyricsElement = HTMLElement & {
 		currentTime: number;
 		duration: number;
+		paused?: boolean;
 		fetchLyrics?: () => Promise<void> | void;
 		updateComplete?: Promise<unknown>;
 		/** Lit state, private in its typings but readable at runtime. */
@@ -365,6 +366,12 @@
 		const target = element;
 		if (!target) return;
 		target.toggleAttribute("no-blur", isPhone);
+	});
+
+	$effect(() => {
+		const target = element;
+		if (!target) return;
+		target.paused = !isPlaying || !active;
 	});
 
 	// Gắn listener + ẩn footer, một lần khi element sẵn sàng
