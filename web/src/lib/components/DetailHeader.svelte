@@ -59,7 +59,7 @@
 		const first = songs?.[0];
 		if (!first || warmed.has(first.id)) return;
 		warmed.add(first.id);
-		void warmTrack(first.id);
+		void warmTrack(first.id, undefined, true);
 	});
 
 	async function refreshOffline() {

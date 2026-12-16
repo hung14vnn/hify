@@ -17,6 +17,17 @@ const EQ_Q = 1.4;
 const RAMP_S = 0.03;
 /** Crossfade curves: cos/sin raised to this (see `crossfade`). */
 const FADE_SHAPE = 1.5;
+const FADE_STEPS = 64;
+/** Equal-power crossfade curves, softened by FADE_SHAPE. Built once; never written to. */
+const FADE_OUT_CURVE = new Float32Array(FADE_STEPS);
+const FADE_IN_CURVE = new Float32Array(FADE_STEPS);
+for (let i = 0; i < FADE_STEPS; i++) {
+	const t = (i / (FADE_STEPS - 1)) * (Math.PI / 2);
+	FADE_OUT_CURVE[i] = Math.cos(t) ** FADE_SHAPE;
+	FADE_IN_CURVE[i] = Math.sin(t) ** FADE_SHAPE;
+}
+/** Element events after which the context may go idle. */
+const IDLE_EVENTS = ['pause', 'ended', 'emptied'] as const;
 /**
  * Paused this long, the context is suspended. A running context renders silence
  * nonstop, keeping the audio hardware open and the CPU out of deep sleep.
@@ -41,6 +52,9 @@ function hold(param: AudioParam, now: number) {
  * Real-time mid-side vocal cut for karaoke: subtracts the centered mono voice
  * (L − R on left, R − L on right) above ~150 Hz while preserving the mono low-end
  * (kick/bass) so the backing track stays full.
+ *
+ * R − L is just −(L − R), so the side signal is built and filtered once, in mono,
+ * and only inverted for the right channel: half the biquad work of filtering both.
  */
 class KaraokeCut {
 	readonly input: GainNode;
@@ -50,34 +64,14 @@ class KaraokeCut {
 		this.input = ctx.createGain();
 		this.output = ctx.createGain();
 
+		// side = L − R (mono: a GainNode mixes its two mono inputs into one channel).
 		const splitter = ctx.createChannelSplitter(2);
-		const merger = ctx.createChannelMerger(2);
-
-		const lPos = ctx.createGain();
-		const rNeg = ctx.createGain();
-		lPos.gain.value = 1;
-		rNeg.gain.value = -1;
-
-		const rPos = ctx.createGain();
-		const lNeg = ctx.createGain();
-		rPos.gain.value = 1;
-		lNeg.gain.value = -1;
-
-		const sideL = ctx.createGain();
-		const sideR = ctx.createGain();
-
+		const side = ctx.createGain();
+		const negR = ctx.createGain();
+		negR.gain.value = -1;
 		this.input.connect(splitter);
-		splitter.connect(lPos, 0);
-		splitter.connect(rNeg, 1);
-		lPos.connect(sideL);
-		rNeg.connect(sideL);
-		sideL.connect(merger, 0, 0);
-
-		splitter.connect(rPos, 1);
-		splitter.connect(lNeg, 0);
-		rPos.connect(sideR);
-		lNeg.connect(sideR);
-		sideR.connect(merger, 0, 1);
+		splitter.connect(side, 0);
+		splitter.connect(negR, 1).connect(side);
 
 		const sideHighpass = ctx.createBiquadFilter();
 		sideHighpass.type = 'highpass';
@@ -93,7 +87,15 @@ class KaraokeCut {
 
 		const sideGain = ctx.createGain();
 		sideGain.gain.value = 0.85;
-		merger.connect(sideHighpass).connect(sideTame).connect(sideGain).connect(this.output);
+		side.connect(sideHighpass).connect(sideTame).connect(sideGain);
+
+		// Left gets the filtered side, right its inverse.
+		const merger = ctx.createChannelMerger(2);
+		const invert = ctx.createGain();
+		invert.gain.value = -1;
+		sideGain.connect(merger, 0, 0);
+		sideGain.connect(invert).connect(merger, 0, 1);
+		merger.connect(this.output);
 
 		const bassLowpass = ctx.createBiquadFilter();
 		bassLowpass.type = 'lowpass';
@@ -117,9 +119,17 @@ export class WebAudioOutput {
 	private readonly filters: BiquadFilterNode[];
 	private readonly eqOut: GainNode;
 	private readonly volume: GainNode;
-	private readonly channels = new WeakMap<HTMLMediaElement, { fade: GainNode }>();
+	private readonly channels = new WeakMap<HTMLMediaElement, { source: MediaElementAudioSourceNode; fade: GainNode }>();
 	/** Whether the bus feeds the EQ; null until first routed. */
 	private eqRouted: boolean | null = null;
+	/** Last values handed to the params, so repeated identical calls add no automation. */
+	private readonly appliedGains = new Float64Array(EQ_BAND_COUNT).fill(NaN);
+	private appliedPreamp = NaN;
+	private appliedVolume = NaN;
+	/** Pending switch to the EQ bypass, once the bands have ramped back to flat. */
+	private bypassTimer: ReturnType<typeof setTimeout> | undefined;
+	/** One-sample silence for `kickAudioDevice`, allocated once. */
+	private silentBuffer: AudioBuffer | null = null;
 	private readonly stopSettings: () => void;
 	private readonly unlockEvents = ['pointerdown', 'touchend', 'keydown'] as const;
 	private readonly elements = new Set<HTMLMediaElement>();
@@ -127,12 +137,26 @@ export class WebAudioOutput {
 	private retryTimer: ReturnType<typeof setTimeout> | undefined;
 	private retryIndex = 0;
 	private pendingResume?: { explicit: boolean };
+	/**
+	 * `resume()` is guaranteed to reject InvalidStateError while the OS holds an
+	 * interruption (Web Audio spec §Interruption). Retrying on a timer is pointless;
+	 * wait for `statechange` to running or for the page to come back to foreground.
+	 */
+	private awaitingInterruptionEnd = false;
+	private notifiedInterrupted = false;
+	private forceNextUserResume = false;
 	private disposed = false;
 
 	/**
 	 * `wantsSound()`: the player means to be playing, so a suspended context is resumed.
 	 */
-	constructor(private readonly wantsSound: () => boolean) {
+	constructor(
+		private readonly wantsSound: () => boolean,
+		/** The OS took the device: pause for real, but playback is still wanted. */
+		private readonly onInterrupted: () => void = () => { },
+		/** Retries are exhausted: no sound is possible, so stop claiming to play. */
+		private readonly onUnavailable: () => void = () => { }
+	) {
 		const Ctor: AudioContextCtor =
 			window.AudioContext ?? (window as unknown as { webkitAudioContext: AudioContextCtor }).webkitAudioContext;
 		this.ctx = new Ctor({ latencyHint: 'playback' });
@@ -174,11 +198,27 @@ export class WebAudioOutput {
 	attach(el: HTMLMediaElement) {
 		if (this.channels.has(el)) return;
 		const fade = this.ctx.createGain();
-		this.ctx.createMediaElementSource(el).connect(fade).connect(this.bus);
-		this.channels.set(el, { fade });
+		const source = this.ctx.createMediaElementSource(el);
+		source.connect(fade).connect(this.bus);
+		this.channels.set(el, { source, fade });
 		this.elements.add(el);
 		el.addEventListener('play', this.onElementPlay);
-		for (const type of ['pause', 'ended', 'emptied']) el.addEventListener(type, this.onElementIdle);
+		for (const type of IDLE_EVENTS) el.addEventListener(type, this.onElementIdle);
+	}
+
+	/**
+	 * Takes an element that is being thrown away out of the graph, so it and its nodes
+	 * can be collected (and idle checks stop visiting it). It can't be attached again.
+	 */
+	detach(el: HTMLMediaElement) {
+		const channel = this.channels.get(el);
+		if (!channel) return;
+		channel.source.disconnect();
+		channel.fade.disconnect();
+		this.channels.delete(el);
+		this.elements.delete(el);
+		el.removeEventListener('play', this.onElementPlay);
+		for (const type of IDLE_EVENTS) el.removeEventListener(type, this.onElementIdle);
 	}
 
 	/**
@@ -192,20 +232,13 @@ export class WebAudioOutput {
 		const inn = this.channels.get(to)?.fade.gain;
 		if (!out || !inn) return;
 		const now = this.ctx.currentTime;
-		const steps = 64;
-		const fadeOut = new Float32Array(steps);
-		const fadeIn = new Float32Array(steps);
-		for (let i = 0; i < steps; i++) {
-			const t = (i / (steps - 1)) * (Math.PI / 2);
-			fadeOut[i] = Math.cos(t) ** FADE_SHAPE;
-			fadeIn[i] = Math.sin(t) ** FADE_SHAPE;
-		}
 		// Start where the outgoing fade is now (it may have been mid-ramp).
-		fadeOut.forEach((v, i) => (fadeOut[i] = v * out.value));
+		const level = out.value;
+		const fadeOut = FADE_OUT_CURVE.map((v) => v * level);
 		for (const param of [out, inn]) hold(param, now);
 		try {
 			out.setValueCurveAtTime(fadeOut, now, seconds);
-			inn.setValueCurveAtTime(fadeIn, now, seconds);
+			inn.setValueCurveAtTime(FADE_IN_CURVE, now, seconds);
 		} catch (e) {
 			logPlayback('crossfade-failed', String(e));
 			for (const param of [out, inn]) hold(param, now);
@@ -259,6 +292,9 @@ export class WebAudioOutput {
 
 	setVolume(level: number, muted: boolean) {
 		const value = muted ? 0 : Math.max(0, Math.min(1, level));
+		// Volume slider drags call this many times a second, often with the same value.
+		if (value === this.appliedVolume) return;
+		this.appliedVolume = value;
 		this.volume.gain.setTargetAtTime(value, this.ctx.currentTime, RAMP_S);
 	}
 
@@ -272,9 +308,10 @@ export class WebAudioOutput {
 	/** Play a 1-sample silent buffer directly to destination to force iOS CoreAudio to bind the hardware device. */
 	private kickAudioDevice() {
 		try {
-			const buffer = this.ctx.createBuffer(1, 1, 22050);
+			// Called next to every play(): reuse one buffer rather than allocating each time.
+			this.silentBuffer ??= this.ctx.createBuffer(1, 1, 22050);
 			const source = this.ctx.createBufferSource();
-			source.buffer = buffer;
+			source.buffer = this.silentBuffer;
 			source.connect(this.ctx.destination);
 			source.start(0);
 		} catch {
@@ -288,6 +325,18 @@ export class WebAudioOutput {
 		}
 	}
 
+	/**
+	 * Clear a `resume()` Safari left pending while iOS owned the device, and make
+	 * the next resume an explicit one. Does not call `ctx.resume()` itself, so the
+	 * play() that follows makes exactly one attempt.
+	 */
+	prepareForegroundResume() {
+		this.pendingResume = undefined;
+		this.awaitingInterruptionEnd = false;
+		this.clearDeviceRetry();
+		this.forceNextUserResume = true;
+	}
+
 	/** Called next to every `audio.play()`; inside a tap this is what unlocks the context. */
 	resume(fromTransport = false) {
 		void this.tryResume(fromTransport ? 'user' : 'play');
@@ -296,9 +345,14 @@ export class WebAudioOutput {
 	private async tryResume(trigger: 'automatic' | 'play' | 'user' = 'automatic') {
 		if (this.disposed || this.ctx.state === 'closed') return;
 		clearTimeout(this.idleTimer);
+		if (this.forceNextUserResume) {
+			this.forceNextUserResume = false;
+			trigger = 'user';
+		}
 		// Safari may leave a resume pending until activation. A fresh transport Play
 		// or DOM gesture must call resume() itself, even after the player tried.
 		if (this.pendingResume && (trigger === 'automatic' || (trigger === 'play' && this.pendingResume.explicit))) return;
+		if (this.awaitingInterruptionEnd && trigger !== 'user') return;
 		if (trigger !== 'automatic') this.clearDeviceRetry();
 		this.kickAudioDevice();
 		if (this.ctx.state === 'running') return;
@@ -314,10 +368,23 @@ export class WebAudioOutput {
 			if (!(e instanceof DOMException && e.name === 'InvalidStateError')) {
 				// For autoplay refusals, wait for the next explicit play or gesture.
 				this.retryIndex = DEVICE_RETRY_MS.length;
+				if (this.wantsSound()) this.onUnavailable();
+				return;
+			}
+			// Spec: while the context is interrupted, resume() sets state to
+			// 'interrupted' and rejects. Spinning here can never succeed; wait for
+			// the interruption to end (statechange) or for foreground.
+			if (this.ctx.state === 'interrupted' && this.wantsSound()) {
+				this.awaitingInterruptionEnd = true;
+				this.clearDeviceRetry();
 				return;
 			}
 			const delay = DEVICE_RETRY_MS[this.retryIndex];
-			if (delay === undefined || !this.wantsSound() || !this.anyElementPlaying()) return;
+			if (delay === undefined) {
+				if (this.wantsSound()) this.onUnavailable();
+				return;
+			}
+			if (!this.wantsSound() || !this.anyElementPlaying()) return;
 			this.retryIndex++;
 			this.retryTimer = setTimeout(() => {
 				this.retryTimer = undefined;
@@ -339,14 +406,15 @@ export class WebAudioOutput {
 		this.pendingResume = undefined;
 		this.clearDeviceRetry();
 		clearTimeout(this.idleTimer);
+		clearTimeout(this.bypassTimer);
 		for (const el of this.elements) {
 			el.removeEventListener('play', this.onElementPlay);
-			for (const type of ['pause', 'ended', 'emptied']) el.removeEventListener(type, this.onElementIdle);
+			for (const type of IDLE_EVENTS) el.removeEventListener(type, this.onElementIdle);
 		}
 		this.stopSettings();
 		this.ctx.removeEventListener('statechange', this.onStateChange);
 		for (const type of this.unlockEvents) document.removeEventListener(type, this.unlock, true);
-		void this.ctx.close().catch(() => {});
+		void this.ctx.close().catch(() => { });
 	}
 
 	private unlock = () => {
@@ -359,6 +427,9 @@ export class WebAudioOutput {
 	// iOS suspends (or 'interrupts') the context for calls, Siri and sometimes the
 	// lock screen; the element keeps "playing" in silence. Ask for it back.
 	private onElementPlay = () => {
+		// WebKit can restart the element itself when the interruption ends. That is
+		// the "device available again" signal even if statechange never arrives.
+		this.awaitingInterruptionEnd = false;
 		if (this.retryTimer !== undefined) return;
 		this.clearDeviceRetry();
 		void this.tryResume();
@@ -369,14 +440,13 @@ export class WebAudioOutput {
 		if (!this.anyElementPlaying()) this.clearDeviceRetry();
 		clearTimeout(this.idleTimer);
 		this.idleTimer = setTimeout(() => {
-			const silent = [...this.elements].every((el) => el.paused);
-			if (!silent || this.wantsSound() || this.ctx.state !== 'running') return;
+			if (this.anyElementPlaying() || this.wantsSound() || this.ctx.state !== 'running') return;
 			// Never suspend while hidden: on iOS Safari, suspending the AudioContext
 			// while hidden revokes the hardware audio session, kills the media decoder
 			// (MEDIA_ERR_DECODE code=3), and breaks subsequent audio device resumption.
 			if (document.hidden) return;
 			logPlayback('webaudio-idle', 'suspend');
-			this.ctx.suspend().catch(() => {});
+			this.ctx.suspend().catch(() => { });
 		}, IDLE_SUSPEND_MS);
 	};
 
@@ -384,8 +454,20 @@ export class WebAudioOutput {
 		logPlayback('webaudio-state', this.ctx.state);
 		if (this.ctx.state === 'running') {
 			this.pendingResume = undefined;
+			this.awaitingInterruptionEnd = false;
+			this.notifiedInterrupted = false;
 			this.clearDeviceRetry();
 			if (this.wantsSound()) this.kickAudioDevice();
+			return;
+		}
+		// 'interrupted' means the OS owns the device; resume() would just reject.
+		// WebKit can leave the element "playing" with no output, so tell the player
+		// to pause for real. It keeps the request and resumes when we come back.
+		if (this.ctx.state === 'interrupted') {
+			if (!this.notifiedInterrupted && this.wantsSound()) {
+				this.notifiedInterrupted = true;
+				this.onInterrupted();
+			}
 			return;
 		}
 		// With every element paused there is nothing to render; iOS answers
@@ -426,15 +508,40 @@ export class WebAudioOutput {
 	}
 
 	private applyEq() {
-		const on = audioSettings.eqEnabled && audioSettings.gains.some((g) => g !== 0);
+		const { eqEnabled, gains } = audioSettings;
 		const now = this.ctx.currentTime;
-		for (let i = 0; i < EQ_BAND_COUNT; i++) {
-			this.filters[i].gain.setTargetAtTime(on ? (audioSettings.gains[i] ?? 0) : 0, now, RAMP_S);
-		}
-		// Headroom for boosts, so a bass-heavy preset doesn't clip loud masters.
-		const peak = on ? Math.max(0, ...audioSettings.gains) : 0;
-		this.preamp.gain.setTargetAtTime(10 ** (-peak / 2 / 20), now, RAMP_S);
+		let on = false;
+		let peak = 0;
 
+		for (let i = 0; i < EQ_BAND_COUNT; i++) {
+			let g = eqEnabled ? (gains[i] ?? 0) : 0;
+			if (!Number.isFinite(g)) g = 0;
+			if (g !== 0) on = true;
+			if (g > peak) peak = g;
+			// Skip unchanged bands so slider drags don't pile up automation events.
+			if (g !== this.appliedGains[i]) {
+				this.appliedGains[i] = g;
+				this.filters[i].gain.setTargetAtTime(g, now, RAMP_S);
+			}
+		}
+
+		// Headroom for boosts (half the peak, in dB), so a bass-heavy preset doesn't clip loud masters.
+		const pre = 10 ** (-peak / 40);
+		if (pre !== this.appliedPreamp) {
+			this.appliedPreamp = pre;
+			this.preamp.gain.setTargetAtTime(pre, now, RAMP_S);
+		}
+
+		clearTimeout(this.bypassTimer);
+		if (on || this.eqRouted === null) {
+			this.routeEq(on);
+		} else if (this.eqRouted) {
+			// Let filters/preamp ramp back to flat before bypassing, so the switch is inaudible.
+			this.bypassTimer = setTimeout(() => this.routeEq(false), RAMP_S * 5 * 1000);
+		}
+	}
+
+	private routeEq(on: boolean) {
 		if (on === this.eqRouted) return;
 		// Only that edge: the cutoff detector's analyser may be tapping the bus too.
 		if (this.eqRouted !== null) this.karaokeOut.disconnect(this.eqRouted ? this.preamp : this.eqOut);

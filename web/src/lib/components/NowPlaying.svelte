@@ -33,6 +33,7 @@
 
 	const player = getPlayer();
 	const song = $derived(player.current);
+	const songId = $derived(song?.id);
 	const nextSong = $derived(player.nextSong);
 	const mix = $derived(player.transition);
 	let videoMode = $state(false);
@@ -57,7 +58,7 @@
 	);
 
 	$effect(() => {
-		void song?.id;
+		void songId;
 		videoMode = false;
 		mvFull = false;
 		mvPreparing = false;

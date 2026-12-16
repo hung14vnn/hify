@@ -468,13 +468,27 @@ export async function getAutoMixInfo(id: string, mixToken: string, signal: Abort
 		? autoMixInfo : null;
 }
 
+const warmedRecently = new Map<string, number>();
+const WARM_DEDUP_MS = 60_000;
+
 /**
  * Ask the server to resolve a track's stream without playing it. Two bytes are
  * enough: the backend caches the resolved URL, so a later Play starts instantly.
  * Fire this as soon as a track is about to be shown/hovered, not on Play.
+ * Several call sites (restore, album header, row hover) can target the same song
+ * within seconds; one probe per minute is plenty to keep the server cache warm.
  */
-export async function warmTrack(id: string, signal?: AbortSignal): Promise<Response | null> {
-	if (!session || !id) return null;
+export async function warmTrack(id: string, signal?: AbortSignal, dedup = false): Promise<Response | null> {
+	if (!id) return null;
+	if (dedup) {
+		const now = Date.now();
+		const previous = warmedRecently.get(id);
+		if (previous !== undefined && now - previous < WARM_DEDUP_MS) return null;
+		warmedRecently.set(id, now);
+		if (warmedRecently.size > 256) {
+			for (const [key, at] of warmedRecently) if (now - at >= WARM_DEDUP_MS) warmedRecently.delete(key);
+		}
+	}
 	const res = await fetch(streamUrl(id), {
 		headers: { Range: 'bytes=0-1' },
 		cache: 'no-store',

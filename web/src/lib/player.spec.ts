@@ -17,7 +17,11 @@ vi.mock('./api', () => ({
 		`https://music.test/rest/stream?id=${id}${token ? `&autoMix=1&mixToken=${token}` : ''}${fast ? '&fast=1' : ''}`,
 	coverUrl: () => undefined,
 	getAutoMixInfo,
-	getSession
+	getSession,
+	warmTrack: (id: string, signal?: AbortSignal) =>
+		fetch(`https://music.test/rest/stream?id=${id}`, {
+			headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal
+		}).catch(() => null)
 }));
 
 const sleepTimer = { onTrackEnded: vi.fn(() => false), isEndOfTrack: false };

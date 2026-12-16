@@ -307,6 +307,18 @@
       case "interruption-resume":
         name = "Notification Ended, Resuming Playback";
         break;
+      case "interruption-visible":
+        name = "Returned to App, Resuming Interrupted Audio";
+        break;
+      case "webaudio-resume-failed":
+        name = "Audio Device Busy, Waiting to Resume";
+        break;
+      case "audio-interrupted":
+        name = "Paused: Another App Took Audio";
+        break;
+      case "audio-unavailable":
+        name = "Paused: Audio Device Unavailable";
+        break;
       case "sleep-timer-stop":
         name = "Sleep Timer: Playback Stopped";
         break;

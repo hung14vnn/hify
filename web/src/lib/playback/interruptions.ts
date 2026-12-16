@@ -47,6 +47,19 @@ export class InterruptionGuard {
 		this.audio.addEventListener('pause', this.onPause);
 	}
 
+	/** Whether iOS currently owns the audio session (or we are waiting for it back). */
+	isInterrupted(): boolean {
+		return this.interruption === 'interrupted';
+	}
+
+	/** The page is foreground again: let the player re-request playback if needed. */
+	noteForeground() {
+		if (this.interruption === 'interrupted') {
+			logPlayback('interruption-visible', 'audio session was interrupted, retrying');
+			this.resetInterruption();
+		}
+	}
+
 	/** Move interruption tracking to the newly active native audio element. */
 	setAudio(audio: HTMLAudioElement) {
 		if (this.audio === audio) return;

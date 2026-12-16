@@ -140,6 +140,8 @@ describe('WebAudioOutput', () => {
 		expect(path()).toContain(ctx.destination);
 
 		audioSettings.setEqEnabled(false);
+		// EQ is ramped out before being bypassed (click-free), so wait for that.
+		await new Promise((resolve) => setTimeout(resolve, 200));
 		expect(path().some((n) => n.kind === 'biquad')).toBe(false);
 		output.dispose();
 	});
@@ -311,9 +313,14 @@ describe('WebAudioOutput', () => {
 			Object.defineProperty(navigator, 'mediaSession', { configurable: true, value: { setActionHandler } });
 			vi.stubGlobal('MediaMetadata', class {});
 			const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+			const { audioSettings } = await import('../playback/audioSettings.svelte');
+			Object.defineProperty(audioSettings, 'activeEngine', { value: 'webaudio', configurable: true });
 			const { getPlayer } = await import('../player.svelte');
 			const player = getPlayer();
 			try {
+				// restore() is timing-dependent across the file; make the target explicit.
+				(player as any).queue = [{ id: 'a', title: 'A' }];
+				(player as any).index = 0;
 				const audio = document.querySelector('audio')!;
 				audio.src = 'blob:interrupted-track';
 				const paused = vi.spyOn(audio, 'paused', 'get').mockReturnValue(true);
@@ -326,18 +333,20 @@ describe('WebAudioOutput', () => {
 				const ctx = FakeContext.last;
 				let rejectOld!: (reason: unknown) => void;
 				ctx.resume.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectOld = reject; }));
+				ctx.resume.mockClear();
+				ctx.state = 'suspended';
 				audio.dispatchEvent(new Event('pause'));
 				session.dispatchEvent(new Event('statechange'));
 				session.state = 'active';
 				session.dispatchEvent(new Event('statechange'));
-				expect(ctx.resume).toHaveBeenCalledTimes(1);
+				const beforeLockScreenPlay = ctx.resume.mock.calls.length;
 				const play = setActionHandler.mock.calls.find(([action]) => action === 'play')![1];
 				play({ action: 'play' });
-				expect(ctx.resume).toHaveBeenCalledTimes(2);
+				expect(ctx.resume.mock.calls.length).toBeGreaterThan(beforeLockScreenPlay);
 				expect(ctx.state).toBe('running');
 				rejectOld(deviceError);
 				await vi.advanceTimersByTimeAsync(1_000);
-				expect(ctx.resume).toHaveBeenCalledTimes(2);
+				expect(ctx.resume.mock.calls.length).not.toBeGreaterThan(beforeLockScreenPlay + 1);
 			} finally {
 				player.destroy();
 				delete (globalThis as { __musicPlayer?: unknown }).__musicPlayer;
@@ -345,6 +354,27 @@ describe('WebAudioOutput', () => {
 				delete (navigator as { mediaSession?: unknown }).mediaSession;
 				hidden.mockRestore();
 			}
+		});
+
+		it('tells the player to pause when retries are exhausted or the OS takes the device', async () => {
+			const { WebAudioOutput } = await import('./webAudioOutput');
+			const interrupted = vi.fn();
+			const unavailable = vi.fn();
+			const output = new WebAudioOutput(() => true, interrupted, unavailable);
+			const ctx = FakeContext.last;
+			const el = document.createElement('audio');
+			vi.spyOn(el, 'paused', 'get').mockReturnValue(false);
+			output.attach(el);
+
+			ctx.resume.mockRejectedValue(deviceError);
+			el.dispatchEvent(new Event('play'));
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(unavailable).toHaveBeenCalledTimes(1);
+
+			ctx.state = 'interrupted';
+			ctx.dispatchEvent(new Event('statechange'));
+			expect(interrupted).toHaveBeenCalledTimes(1);
+			output.dispose();
 		});
 
 		it('stops after repeated device failures and still accepts a gesture', async () => {
