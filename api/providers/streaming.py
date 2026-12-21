@@ -542,14 +542,25 @@ class StreamService:
                     video_id, range_header=range_header, fmt=format_name, recording=recording
                 )
                 break
-            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-                # TransportError covers the VPN proxy dropping or failing its TLS
-                # tunnel to googlevideo, which an unhandled error would turn into a 500.
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # yt-dlp's extraction can raise ValueError (timeout, no match) or its
+                # own errors after every player-client fallback; httpx can raise
+                # transport/status errors. None of them may reach InternalErrorGuard
+                # and become a JSON 500 the <audio> element tries to decode as media.
                 last_error = exc
-                logger.warning("yt stream attempt %s failed: %r", attempt + 1, exc)
+                evict = getattr(self._ytmusic, "evict_by_video_id", None)
+                if callable(evict):
+                    evict(video_id)
+                logger.warning(
+                    "yt stream attempt %s failed for %s: %r", attempt + 1, video_id, exc
+                )
                 await asyncio.sleep(0.4 * (attempt + 1))
         else:
-            raise SubsonicError(70, "YouTube Music is unavailable right now") from last_error
+            raise SubsonicError(
+                70, f"YouTube Music is unavailable right now ({last_error})"
+            ) from last_error
         out = {key: headers[key] for key in _STREAM_HEADERS if key in headers}
         out["Content-Encoding"] = "identity"
         return StreamingResponse(
@@ -558,6 +569,20 @@ class StreamService:
             headers=out,
             media_type=headers.get("Content-Type", "application/octet-stream"),
         )
+
+    async def _search(
+        self, artist: str, title: str, fmt: str, duration: object
+    ) -> Any:
+        """Resolve a track to a video id, turning provider failures into a
+        deliberate Subsonic error instead of an unhandled exception (500)."""
+        try:
+            return await self._ytmusic.search(
+                artist, title, fmt=fmt, expected_duration_s=duration  # type: ignore[arg-type]
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise SubsonicError(70, f"Không tìm được nguồn cho bài này: {exc}") from exc
 
     # --- public API --------------------------------------------------------
 
@@ -627,9 +652,7 @@ class StreamService:
         if quality == db.YT_ONLY_QUALITY:
             if is_yt:
                 return await self._proxy_yt(song_id[3:], range_header, **yt_kwargs)
-            info = await self._ytmusic.search(
-                artist, title, fmt=effective_fmt, expected_duration_s=duration
-            )
+            info = await self._search(artist, title, effective_fmt, duration)
             return await self._proxy_yt(info.video_id, range_header, **yt_kwargs)
 
         async def resolve_flac():
@@ -659,9 +682,7 @@ class StreamService:
             if not done:
                 if not is_yt:
                     yt_task = asyncio.create_task(
-                        self._ytmusic.search(
-                            artist, title, fmt=effective_fmt, expected_duration_s=duration
-                        )
+                        self._search(artist, title, effective_fmt, duration)
                     )
                 done, _ = await asyncio.wait(
                     {flac_task}, timeout=max(0.0, flac_wait_s - _FLAC_HEAD_START_S)
@@ -732,9 +753,7 @@ class StreamService:
         info = (
             await yt_task
             if yt_task is not None
-            else await self._ytmusic.search(
-                artist, title, fmt=effective_fmt, expected_duration_s=duration
-            )
+            else await self._search(artist, title, effective_fmt, duration)
         )
         return await self._proxy_yt(info.video_id, range_header, **yt_kwargs)
 
@@ -822,9 +841,7 @@ class StreamService:
         if is_yt:
             video_id = song_id[3:]
         else:
-            info = await self._ytmusic.search(
-                artist, title, fmt=effective_fmt, expected_duration_s=duration
-            )
+            info = await self._search(artist, title, effective_fmt, duration)
             video_id = info.video_id
 
         resp = await self._proxy_yt(video_id, range_header, **yt_kwargs)

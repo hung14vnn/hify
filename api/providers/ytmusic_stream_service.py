@@ -41,7 +41,7 @@ T = TypeVar("T")
 
 _CACHE_MAX_ENTRIES = 200
 _URL_TTL_SECONDS = 2 * 3600
-_EXTRACT_TIMEOUT_SECONDS = 30
+_EXTRACT_TIMEOUT_SECONDS = 45
 _PROXY_CHUNK_SIZE = 128 * 1024  # 128 KiB
 # googlevideo throttles one request for a whole file to about playback speed (31 KB/s
 # measured on the server) but serves bounded byte ranges at full speed (~4.8 MB/s), so
@@ -51,7 +51,7 @@ _UPSTREAM_RANGE_BYTES = 10 * 1024 * 1024
 _RANGE_REQUEST = re.compile(r"^bytes=(\d+)-(\d*)$")
 _CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
-_UPSTREAM_RETRY_STATUSES = frozenset({401, 403, 410})
+_UPSTREAM_RETRY_STATUSES = frozenset({401, 403, 410, 429, 500, 502, 503, 504})
 _STREAM_RESPONSE_HEADERS = (
     "Content-Type",
     "Content-Length",
@@ -211,6 +211,10 @@ class _StreamCache:
 
 
 _BOT_CHECK_FALLBACK_CLIENTS: tuple[list[str], ...] = (["android_vr"], ["tv"], ["ios"])
+# Audio streams also retry browsers' player clients, not just the bot-check ones.
+_FALLBACK_CLIENTS: tuple[list[str], ...] = (
+    *_BOT_CHECK_FALLBACK_CLIENTS, ["web_safari"], ["mweb"]
+)
 
 
 def _is_bot_check(exc: Exception) -> bool:
@@ -273,32 +277,33 @@ class _YtDlp:
             except Exception as exc:
                 if attempt == 0 and ("SSLError" in str(exc) or "UNEXPECTED_EOF" in str(exc)):
                     continue
-                if _is_bot_check(exc):
-                    last_exc = exc
-                    for client in _BOT_CHECK_FALLBACK_CLIENTS:
-                        fallback_opts = {
-                            **options,
-                            "extractor_args": {"youtube": {"player_client": client}},
-                        }
-                        if fmt == "m4a":
-                            fallback_opts["format"] = (
-                                "bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]"
-                            )
-                        try:
-                            with YoutubeDL(fallback_opts) as ydl:
-                                info = ydl.extract_info(url, download=False)
-                            logger.info(
-                                "yt-dlp bot-check fallback %s succeeded for %s",
-                                client,
-                                video_id,
-                            )
-                            break
-                        except Exception as fb_exc:  # noqa: BLE001
-                            last_exc = fb_exc
-                    else:
-                        raise last_exc from exc
-                    break
-                raise
+                last_exc = exc
+                # Bot checks are the common case, but timeouts and client-specific
+                # extractor errors recover the same way: another YouTube player client.
+                for client in _FALLBACK_CLIENTS:
+                    fallback_opts = {
+                        **options,
+                        "extractor_args": {"youtube": {"player_client": client}},
+                    }
+                    if fmt == "m4a":
+                        fallback_opts["format"] = (
+                            "bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]"
+                        )
+                    try:
+                        with YoutubeDL(fallback_opts) as ydl:
+                            info = ydl.extract_info(url, download=False)
+                        logger.info(
+                            "yt-dlp fallback %s succeeded for %s after %s",
+                            client,
+                            video_id,
+                            type(exc).__name__,
+                        )
+                        break
+                    except Exception as fb_exc:  # noqa: BLE001
+                        last_exc = fb_exc
+                else:
+                    raise last_exc from exc
+                break
         return (
             _YtDlp._to_stream_info(info, video_id, expected_format=fmt)
             if isinstance(info, dict)

@@ -1,6 +1,6 @@
 import { getAlbum, getKaraoke, getPlayQueue, getSession, releaseKaraoke, savePlayQueue, scrobble, streamUrl, warmTrack } from './api';
 import { build, buildLabel } from './build';
-import { isPlaybackLogEnabled, logPlayback } from './playback/debugLog';
+import { isPlaybackLogEnabled, logApiError, logPlayback } from './playback/debugLog';
 import { audioSettings } from './playback/audioSettings.svelte';
 import { AutoMixPair, type MixSource } from './playback/autoMix';
 import { InterruptionGuard } from './playback/interruptions';
@@ -435,6 +435,9 @@ class Player {
 	/** loadToken whose error was already handled (one failure can raise several signals). */
 	private errorHandledToken = -1;
 	private lastProbeAt = 0;
+	/** Result of the last diagnostic probe, used to tell a dead server from a bad track. */
+	private lastProbeStatus = 0;
+	private lastProbeJsonError = false;
 	private stopDiagnostics: () => void = () => { };
 	private stallTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Bumped whenever the watchdog is disarmed; a callback from an older generation is void. */
@@ -1204,6 +1207,8 @@ class Player {
 		this.lastProgressAt = performance.now();
 		this.lastProgressTime = -1;
 		this.lastPositionSlot = -1;
+		this.lastProbeStatus = 0;
+		this.lastProbeJsonError = false;
 		this.playing = false;
 		this.playRequested = autoplay;
 		this.buffering = autoplay;
@@ -2227,6 +2232,18 @@ class Player {
 		const token = this.loadToken;
 		this.errorTimer = setTimeout(() => {
 			if (this.destroyed || token !== this.loadToken || !this.playRequested) return;
+			if (this.lastProbeStatus >= 500 || this.lastProbeJsonError) {
+				// A JSON error page is not a bad track: retrying and skipping just spins
+				// through the queue while the screen is off. Stop and show a clear error.
+				const why = this.lastProbeJsonError
+					? `lỗi Subsonic (HTTP ${this.lastProbeStatus})`
+					: `HTTP ${this.lastProbeStatus}`;
+				logPlayback('server-error', `${why} — stop retry loop`);
+				this.error = `Máy chủ không lấy được bài này (${why})`;
+				this.giveUp();
+				this.resumeWhenVisible = false;
+				return;
+			}
 			fn();
 		}, ERROR_RETRY_DELAY_MS);
 	}
@@ -2244,8 +2261,17 @@ class Player {
 		try {
 			const res = await fetch(src, { headers: { Range: 'bytes=0-1' }, cache: 'no-store' });
 			let detail = '';
-			if (res.ok) void res.body?.cancel();
-			else detail = ` body=${(await res.text()).slice(0, 160).replace(/\s+/g, ' ')}`;
+			this.lastProbeStatus = res.status;
+			// Subsonic failures are returned as HTTP 200 + a JSON envelope, so a
+			// status check alone misses them. Only the two probed bytes are read.
+			const type = (res.headers.get('content-type') ?? '').toLowerCase();
+			if (!res.ok || type.includes('json')) {
+				const text = (await res.text()).slice(0, 160).replace(/\s+/g, ' ');
+				this.lastProbeJsonError = text.includes('subsonic-response');
+				detail = ` body=${text}`;
+				if (this.lastProbeJsonError) logApiError('stream', `Subsonic ${res.status}`, detail);
+				else if (!res.ok) logApiError('stream', `HTTP ${res.status}`, detail);
+			} else void res.body?.cancel();
 			logPlayback(
 				'probe',
 				`status=${res.status} type=${res.headers.get('content-type')} len=${res.headers.get('content-length')} range=${res.headers.get('content-range')}${detail}`
