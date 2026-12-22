@@ -48,6 +48,9 @@ class Settings:
     # Several add-ons are tried in order, like Stream-Bridge.
     eclipse_addons: tuple[str, ...] = _csv("ECLIPSE_ADDON_URLS")
     eclipse_bearer_token: str = _env("ECLIPSE_BEARER_TOKEN", "")
+    # Optional: lets the app re-login automatically when the session JWT expires.
+    eclipse_email: str = _env("ECLIPSE_EMAIL", "")
+    eclipse_password: str = _env("ECLIPSE_PASSWORD", "")
     eclipse_quality: str = _env("ECLIPSE_QUALITY", "LOSSLESS")
     eclipse_duration_tolerance_s: float = _env_float("ECLIPSE_DURATION_TOLERANCE_S", 15.0)
     eclipse_timeout_s: float = _env_float("ECLIPSE_TIMEOUT_S", 15.0)

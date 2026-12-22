@@ -13,9 +13,19 @@ from __future__ import annotations
 import os
 import sys
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+
+for root in ("/app", str(Path(__file__).resolve().parent.parent)):
+    if (Path(root) / "providers" / "eclipse_auth.py").exists():
+        sys.path.insert(0, root)
+        break
+try:
+    from providers.eclipse_auth import expiry_stamp, jwt_expiry
+except ImportError:  # script copied standalone into a container
+    jwt_expiry = expiry_stamp = None
 
 # Canonical tracks that exist on every service; if these cannot stream, the
 # add-on's upstream is down, not a per-track gap.
@@ -46,14 +56,37 @@ def main() -> int:
         print(f"addon: {manifest.get('name')} v{manifest.get('version')} ({addon_id}) @ {base}")
         print(f"manifest: ok ({(time.time()-t0)*1000:.0f} ms)")
 
+        email = os.environ.get("ECLIPSE_EMAIL", "")
+        password = os.environ.get("ECLIPSE_PASSWORD", "")
+        exp = jwt_expiry(bearer) if (bearer and jwt_expiry) else None
+        renewed = False
+        login_error = ""
+        if exp is not None and exp <= time.time() + 24 * 3600 and email and password:
+            lr = client.post("https://api.eclipsemusic.app/api/auth/mobile/login",
+                             json={"email": email, "password": password})
+            ld = lr.json() if lr.headers.get("content-type", "").startswith("application/json") else {}
+            if lr.status_code == 200 and ld.get("success") and ld.get("token"):
+                bearer = ld["token"]
+                renewed = True
+                exp = jwt_expiry(bearer) if jwt_expiry else None
+            else:
+                login_error = f"login failed (http {lr.status_code}) {ld.get('error') or lr.text.strip()[:160]}"
+
         token = None
-        if bearer and addon_id:
+        token_status = login_error or "not configured"
+        if bearer and addon_id and not login_error:
             r = client.post("https://api.eclipsemusic.app/api/addon-access/token",
                             params={"addon": addon_id},
                             headers={"Authorization": f"Bearer {bearer}"})
             token = r.json().get("token") if r.status_code == 200 else None
+            token_status = ("ok (renewed via login)" if renewed else "ok") if token else \
+                f"auth-failed (http {r.status_code}) {r.text.strip()[:160]}"
+        elif not bearer and not login_error:
+            token_status = "ECLIPSE_BEARER_TOKEN not set"
         headers = {"X-Eclipse-Access": token} if token else {}
-        print(f"token: {'ok' if token else 'MISSING/auth-failed'}")
+        print(f"token: {token_status}" + (
+            f" (valid until {expiry_stamp(exp)})" if exp and expiry_stamp else ""
+        ))
 
         # Instance-level health the add-on itself reports (public, no admin key).
         # NOTE: healthy here can be true while streams still 404 (playback account

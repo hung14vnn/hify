@@ -22,6 +22,7 @@ import httpx
 import db
 from config import settings
 from providers import start_lookup
+from providers.eclipse_auth import EclipseAuth
 
 logger = logging.getLogger("music")
 
@@ -39,6 +40,9 @@ _MISS_KEY_PREFIX = "miss:"
 # so a replay inside the hour skips the slow /stream/<id> round trip (~2 s here).
 _URL_TTL = 30 * 60.0
 _URL_EXPIRY_BUFFER_S = 5 * 60.0
+# A rejected bearer token stays rejected for a minute: no point hammering the
+# token endpoint (and filling the log) on every track while it needs renewal.
+_TOKEN_FAILURE_TTL = 60.0
 
 _TrackKey = tuple[str, str, float | None, str | None, str]
 
@@ -109,12 +113,14 @@ def _base(raw: str) -> str:
 class FlacBridge:
     def __init__(self, client: httpx.AsyncClient) -> None:
         self._http = client
+        self._auth = EclipseAuth(client, settings)
         self._addons = tuple(_base(item) for item in settings.eclipse_addons)
         self._manifests: dict[str, tuple[float, dict[str, Any] | None]] = {}
         self._resolved: dict[_TrackKey, tuple[float, str, str]] = {}
         self._missed: dict[_TrackKey, float] = {}
         self._urls: dict[str, tuple[float, FlacStream]] = {}
         self._access_tokens: dict[str, tuple[float, str]] = {}
+        self._token_failures: dict[str, float] = {}
         self._pending_manifests: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
         self._pending_tokens: dict[str, asyncio.Task[str | None]] = {}
         self._pending_tracks: dict[_TrackKey, asyncio.Task[FlacStream | None]] = {}
@@ -124,11 +130,16 @@ class FlacBridge:
         return bool(self._addons)
 
     async def _get_access_token(self, addon_id: str | None) -> str | None:
-        if not settings.eclipse_bearer_token or not addon_id:
+        if not addon_id:
             return None
         cached = self._access_tokens.get(addon_id)
         if cached and cached[0] > time.monotonic():
             return cached[1]
+        failed = self._token_failures.get(addon_id)
+        if failed and failed > time.monotonic():
+            return None
+        if not await self._auth.token():
+            return None
         task = self._pending_tokens.get(addon_id)
         if task is None:
             task = start_lookup(self._pending_tokens, addon_id, self._request_token(addon_id))
@@ -136,13 +147,19 @@ class FlacBridge:
 
     async def _request_token(self, addon_id: str) -> str | None:
         token_timeout = min(settings.eclipse_timeout_s, 5.0)
-        for attempt in range(2):
+        force_bearer = False
+        for attempt in range(3):
             now = time.monotonic()
+            bearer = await self._auth.token(force=force_bearer)
+            force_bearer = False
+            if not bearer:
+                self._token_failures[addon_id] = now + _TOKEN_FAILURE_TTL
+                return None
             try:
                 resp = await self._http.post(
                     "https://api.eclipsemusic.app/api/addon-access/token",
                     params={"addon": addon_id},
-                    headers={"Authorization": f"Bearer {settings.eclipse_bearer_token}"},
+                    headers={"Authorization": f"Bearer {bearer}"},
                     timeout=token_timeout,
                 )
                 if resp.status_code == 200:
@@ -151,8 +168,20 @@ class FlacBridge:
                     expires_in = float(data.get("expiresIn") or 300)
                     ttl = max(60.0, expires_in - 30.0)
                     self._access_tokens[addon_id] = (now + ttl, token)
+                    self._token_failures.pop(addon_id, None)
                     return token
-                logger.warning("Failed to fetch Eclipse access token: %s %s", resp.status_code, resp.text)
+                self._token_failures[addon_id] = now + _TOKEN_FAILURE_TTL
+                if resp.status_code == 401 and self._auth.can_renew and attempt == 0:
+                    # The session may have been revoked before its exp claim; re-login once.
+                    force_bearer = True
+                    continue
+                if resp.status_code == 401:
+                    logger.warning(
+                        "Eclipse access token rejected (401): renew ECLIPSE_BEARER_TOKEN in .env — %s",
+                        resp.text.strip(),
+                    )
+                else:
+                    logger.warning("Failed to fetch Eclipse access token: %s %s", resp.status_code, resp.text)
                 return None
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 if attempt == 0:
@@ -170,7 +199,7 @@ class FlacBridge:
         addon_id: str | None = None,
     ) -> dict[str, Any] | None:
         """JSON from the add-on (None: answered with no usable data); raises ``_AddonUnreachable`` when silent."""
-        needs_token = bool(addon_id and settings.eclipse_bearer_token)
+        needs_token = bool(addon_id and self._auth.current())
         for attempt in range(2 if needs_token else 1):
             headers = {}
             if needs_token and addon_id:
@@ -184,6 +213,8 @@ class FlacBridge:
                 )
                 if response.status_code in (401, 403) and needs_token and addon_id and attempt == 0:
                     self._access_tokens.pop(addon_id, None)
+                    self._token_failures.pop(addon_id, None)
+                    await self._auth.token(force=True)
                     continue
                 if response.status_code >= 500 or response.status_code in (401, 403, 408, 429):
                     raise _AddonUnreachable(f"{response.status_code} from {url}")
