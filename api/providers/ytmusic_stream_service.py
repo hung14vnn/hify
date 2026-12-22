@@ -278,8 +278,13 @@ class _YtDlp:
                 if attempt == 0 and ("SSLError" in str(exc) or "UNEXPECTED_EOF" in str(exc)):
                     continue
                 last_exc = exc
-                # Bot checks are the common case, but timeouts and client-specific
-                # extractor errors recover the same way: another YouTube player client.
+                # A bot check is an IP/session-level block: every player client fails
+                # the same way. Rotating them just multiplies the wait by five, so
+                # fail immediately and let the caller ask for YouTube cookies.
+                if _is_bot_check(exc):
+                    raise
+                # Timeouts and client-specific extractor errors can recover with
+                # another YouTube player client.
                 for client in _FALLBACK_CLIENTS:
                     fallback_opts = {
                         **options,

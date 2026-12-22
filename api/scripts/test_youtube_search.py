@@ -242,7 +242,34 @@ class YouTubeSearchTests(unittest.IsolatedAsyncioTestCase):
             f"yt-{VIDEO_ID}", "https://dash.test/manifest.mpd"
         )
 
-    def test_extract_video_retries_player_clients_on_bot_check(self):
+    def test_extract_video_fails_fast_on_bot_check(self):
+        """A bot check blocks the IP, so rotating clients only adds latency."""
+        seen_clients = []
+
+        class FakeYdl:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                seen_clients.append(
+                    self.opts.get("extractor_args", {})
+                    .get("youtube", {})
+                    .get("player_client")
+                )
+                raise RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot")
+
+        with patch("providers.ytmusic_stream_service.YoutubeDL", FakeYdl):
+            with self.assertRaises(RuntimeError):
+                _YtDlp.extract_video(VIDEO_ID, fmt="m4a")
+        self.assertEqual(seen_clients, [None])
+
+    def test_extract_video_retries_player_clients_on_other_errors(self):
         seen_clients = []
 
         class FakeYdl:
@@ -263,7 +290,7 @@ class YouTubeSearchTests(unittest.IsolatedAsyncioTestCase):
                 )
                 seen_clients.append(client)
                 if client is None:
-                    raise RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot")
+                    raise RuntimeError("connection reset by peer")
                 return {
                     "id": VIDEO_ID,
                     "title": "Song",

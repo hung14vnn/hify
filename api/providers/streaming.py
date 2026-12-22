@@ -25,7 +25,7 @@ from providers.flac_cache import FlacCache
 from providers.flac_warmer import FlacWarmer
 from providers.meta import get_library_song, remember
 from providers.spotapi_client import SpotApiClient
-from providers.ytmusic_stream_service import YTMusicStreamService
+from providers.ytmusic_stream_service import YTMusicStreamService, _is_bot_check
 
 logger = logging.getLogger(__name__)
 
@@ -545,6 +545,14 @@ class StreamService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                # A bot check is an IP-level block: no retry or player-client rotation
+                # helps, and each attempt costs tens of seconds. Fail fast with a
+                # message the player can show instead of spinning forever.
+                if _is_bot_check(exc):
+                    raise SubsonicError(
+                        70,
+                        "YouTube đang chặn bot từ máy chủ. Cần file yt_cookies.txt (cookies YouTube đã đăng nhập)."
+                    ) from exc
                 # yt-dlp's extraction can raise ValueError (timeout, no match) or its
                 # own errors after every player-client fallback; httpx can raise
                 # transport/status errors. None of them may reach InternalErrorGuard
