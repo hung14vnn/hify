@@ -155,7 +155,9 @@ export class WebAudioOutput {
 		/** The OS took the device: pause for real, but playback is still wanted. */
 		private readonly onInterrupted: () => void = () => { },
 		/** Retries are exhausted: no sound is possible, so stop claiming to play. */
-		private readonly onUnavailable: () => void = () => { }
+		private readonly onUnavailable: () => void = () => { },
+		/** The OS gave the device back after an interruption: try playing again. */
+		private readonly onInterruptionEnded: () => void = () => { }
 	) {
 		const Ctor: AudioContextCtor =
 			window.AudioContext ?? (window as unknown as { webkitAudioContext: AudioContextCtor }).webkitAudioContext;
@@ -430,7 +432,9 @@ export class WebAudioOutput {
 		// WebKit can restart the element itself when the interruption ends. That is
 		// the "device available again" signal even if statechange never arrives.
 		this.awaitingInterruptionEnd = false;
-		if (this.retryTimer !== undefined) return;
+		// A hidden page's timers can be frozen by iOS, so an element play event must
+		// not defer to a pending retry that may never fire.
+		if (this.retryTimer !== undefined && !document.hidden) return;
 		this.clearDeviceRetry();
 		void this.tryResume();
 	};
@@ -464,10 +468,23 @@ export class WebAudioOutput {
 		// WebKit can leave the element "playing" with no output, so tell the player
 		// to pause for real. It keeps the request and resumes when we come back.
 		if (this.ctx.state === 'interrupted') {
-			if (!this.notifiedInterrupted && this.wantsSound()) {
+			// Also notify when wantsSound() is false: iOS can emit `pause` before
+			// `interrupted`, so the player may need this event to restore intent.
+			if (!this.notifiedInterrupted) {
 				this.notifiedInterrupted = true;
 				this.onInterrupted();
 			}
+			return;
+		}
+		// Web Audio spec: 'interrupted' → 'suspended' is the OS returning the device.
+		// On iOS this can happen while the page is hidden and its timers are frozen,
+		// with no element event to follow. Ask the player to resume right here rather
+		// than waiting for the user to bring the app back to the foreground.
+		if (this.notifiedInterrupted || this.awaitingInterruptionEnd) {
+			this.notifiedInterrupted = false;
+			this.awaitingInterruptionEnd = false;
+			this.clearDeviceRetry();
+			if (this.wantsSound()) this.onInterruptionEnded();
 			return;
 		}
 		// With every element paused there is nothing to render; iOS answers

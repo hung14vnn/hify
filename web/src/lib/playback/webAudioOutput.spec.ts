@@ -356,6 +356,132 @@ describe('WebAudioOutput', () => {
 			}
 		});
 
+		it('resumes a hidden iOS interruption when pause precedes statechange and WebAudio returns to suspended', async () => {
+			localStorage.setItem('music.audio', JSON.stringify({ engine: 'webaudio' }));
+			localStorage.setItem('music.queue', JSON.stringify({ queue: [{ id: 'a', title: 'A' }], index: 0 }));
+			const session = Object.assign(new EventTarget(), { state: undefined as string | undefined });
+			const setActionHandler = vi.fn();
+			Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session });
+			Object.defineProperty(navigator, 'mediaSession', { configurable: true, value: { setActionHandler } });
+			vi.stubGlobal('MediaMetadata', class {});
+			const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+			const { audioSettings } = await import('../playback/audioSettings.svelte');
+			Object.defineProperty(audioSettings, 'activeEngine', { value: 'webaudio', configurable: true });
+			const { getPlayer } = await import('../player.svelte');
+			const player = getPlayer();
+			try {
+				(player as any).queue = [{ id: 'a', title: 'A' }];
+				(player as any).index = 0;
+				const audio = document.querySelector('audio')!;
+				const ctx = FakeContext.last;
+				ctx.resume.mockImplementation(async () => {
+					ctx.state = 'running';
+					ctx.dispatchEvent(new Event('statechange'));
+				});
+				let paused = true;
+				vi.spyOn(audio, 'paused', 'get').mockImplementation(() => paused);
+				vi.spyOn(audio, 'load').mockImplementation(() => {});
+				vi.spyOn(audio, 'pause').mockImplementation(() => {
+					if (paused) return;
+					paused = true;
+					audio.dispatchEvent(new Event('pause'));
+				});
+				const play = vi.spyOn(audio, 'play').mockImplementation(async () => {
+					paused = false;
+					audio.dispatchEvent(new Event('play'));
+					audio.dispatchEvent(new Event('playing'));
+				});
+
+				player.resume();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(player.playing).toBe(true);
+				expect(ctx.state).toBe('running');
+
+				// iOS 18.x: pause lands milliseconds before the opaque session change,
+				// 58 s into the song. At this moment the pause looks like a user pause.
+				const clock = vi.spyOn(performance, 'now').mockReturnValue(58_000);
+				audio.pause();
+				expect(player.playing).toBe(false);
+				// WebAudio reports the interruption and iOS reports its session change.
+				ctx.state = 'interrupted';
+				ctx.dispatchEvent(new Event('statechange'));
+				session.dispatchEvent(new Event('statechange'));
+				// iOS gives the device back while the page is still hidden; timers may
+				// never run again, so recovery must happen on this statechange.
+				play.mockClear();
+				ctx.state = 'suspended';
+				ctx.dispatchEvent(new Event('statechange'));
+				expect(play).toHaveBeenCalledOnce();
+				expect(ctx.state).toBe('running');
+				expect(paused).toBe(false);
+				expect(player.playing).toBe(true);
+				clock.mockRestore();
+			} finally {
+				player.destroy();
+				delete (globalThis as { __musicPlayer?: unknown }).__musicPlayer;
+				delete (navigator as { audioSession?: unknown }).audioSession;
+				delete (navigator as { mediaSession?: unknown }).mediaSession;
+				hidden.mockRestore();
+			}
+		});
+
+		it('does not resume a hidden interruption the user paused during', async () => {
+			localStorage.setItem('music.audio', JSON.stringify({ engine: 'webaudio' }));
+			localStorage.setItem('music.queue', JSON.stringify({ queue: [{ id: 'a', title: 'A' }], index: 0 }));
+			const session = Object.assign(new EventTarget(), { state: undefined as string | undefined });
+			const setActionHandler = vi.fn();
+			Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session });
+			Object.defineProperty(navigator, 'mediaSession', { configurable: true, value: { setActionHandler } });
+			vi.stubGlobal('MediaMetadata', class {});
+			const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+			const { audioSettings } = await import('../playback/audioSettings.svelte');
+			Object.defineProperty(audioSettings, 'activeEngine', { value: 'webaudio', configurable: true });
+			const { getPlayer } = await import('../player.svelte');
+			const player = getPlayer();
+			try {
+				(player as any).queue = [{ id: 'a', title: 'A' }];
+				(player as any).index = 0;
+				const audio = document.querySelector('audio')!;
+				const ctx = FakeContext.last;
+				ctx.resume.mockImplementation(async () => {
+					ctx.state = 'running';
+					ctx.dispatchEvent(new Event('statechange'));
+				});
+				let paused = true;
+				vi.spyOn(audio, 'paused', 'get').mockImplementation(() => paused);
+				vi.spyOn(audio, 'load').mockImplementation(() => {});
+				vi.spyOn(audio, 'pause').mockImplementation(() => {
+					if (paused) return;
+					paused = true;
+					audio.dispatchEvent(new Event('pause'));
+				});
+				const play = vi.spyOn(audio, 'play').mockImplementation(async () => {
+					paused = false;
+					audio.dispatchEvent(new Event('play'));
+					audio.dispatchEvent(new Event('playing'));
+				});
+
+				player.resume();
+				await vi.advanceTimersByTimeAsync(0);
+				const clock = vi.spyOn(performance, 'now').mockReturnValue(58_000);
+				audio.pause();
+				ctx.state = 'interrupted';
+				ctx.dispatchEvent(new Event('statechange'));
+				player.pause();
+				play.mockClear();
+				ctx.state = 'suspended';
+				ctx.dispatchEvent(new Event('statechange'));
+				expect(play).not.toHaveBeenCalled();
+				clock.mockRestore();
+			} finally {
+				player.destroy();
+				delete (globalThis as { __musicPlayer?: unknown }).__musicPlayer;
+				delete (navigator as { audioSession?: unknown }).audioSession;
+				delete (navigator as { mediaSession?: unknown }).mediaSession;
+				hidden.mockRestore();
+			}
+		});
+
 		it('tells the player to pause when retries are exhausted or the OS takes the device', async () => {
 			const { WebAudioOutput } = await import('./webAudioOutput');
 			const interrupted = vi.fn();
@@ -392,6 +518,24 @@ describe('WebAudioOutput', () => {
 			document.dispatchEvent(new Event('pointerdown'));
 			expect(ctx.state).toBe('running');
 			output.dispose();
+		});
+
+		it('retries on a hidden element play event instead of waiting for a frozen timer', async () => {
+			const { output, ctx, el } = await playingOutput();
+			const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+			try {
+				ctx.resume.mockRejectedValueOnce(deviceError);
+				el.dispatchEvent(new Event('play'));
+				await vi.advanceTimersByTimeAsync(0);
+				expect(vi.getTimerCount()).toBe(1);
+				el.dispatchEvent(new Event('play'));
+				expect(ctx.resume).toHaveBeenCalledTimes(2);
+				expect(ctx.state).toBe('running');
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				hidden.mockRestore();
+				output.dispose();
+			}
 		});
 
 		it.each(['pause', 'intent', 'dispose', 'policy'])('skips the retry after %s', async (reason) => {

@@ -310,6 +310,9 @@
       case "interruption-visible":
         name = "Returned to App, Resuming Interrupted Audio";
         break;
+      case "audio-interruption-ended":
+        name = "Audio Device Returned, Resuming";
+        break;
       case "webaudio-resume-failed":
         name = "Audio Device Busy, Waiting to Resume";
         break;

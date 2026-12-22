@@ -32,7 +32,8 @@ export class InterruptionGuard {
 
 	constructor(
 		audio: HTMLAudioElement,
-		private resume: () => void
+		private resume: () => void,
+		private onInterrupted: () => void = () => { }
 	) {
 		this.audio = audio;
 		this.session = (navigator as Navigator & { audioSession?: AudioSessionLike }).audioSession ?? null;
@@ -75,6 +76,12 @@ export class InterruptionGuard {
 		this.sessionChangedAt = -Infinity;
 	}
 
+	private markInterrupted() {
+		if (this.interruption === 'interrupted') return;
+		this.interruption = 'interrupted';
+		this.onInterrupted();
+	}
+
 	/** A native restart may precede the session restoration notification. */
 	acceptPlay(requested: boolean): boolean {
 		if (!requested && this.interruption === 'cancelled') {
@@ -107,7 +114,7 @@ export class InterruptionGuard {
 		// element; that change is this pause's interruption, not an unrelated one.
 		if (this.session?.state === 'interrupted' ||
 			(!this.session?.state && this.systemPausedAt - this.sessionChangedAt < SYSTEM_PAUSE_WINDOW_MS)) {
-			this.interruption = 'interrupted';
+			this.markInterrupted();
 		}
 	};
 
@@ -135,7 +142,7 @@ export class InterruptionGuard {
 		// is still paused is the end (AirPods back in, before iOS resumes it itself).
 		if ((state === 'interrupted' && (!this.audio.paused || recentPause)) || (!state && this.audio.paused && recentPause)) {
 			// Some versions fire 'pause' themselves just before reporting the interruption.
-			this.interruption = 'interrupted';
+			this.markInterrupted();
 			if (!this.audio.paused) this.audio.pause();
 		}
 	};

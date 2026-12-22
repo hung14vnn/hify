@@ -127,11 +127,12 @@ interface BlobFailure {
 function createOutput(
 	wantsSound: () => boolean,
 	onInterrupted: () => void,
-	onUnavailable: () => void
+	onUnavailable: () => void,
+	onInterruptionEnded: () => void
 ): WebAudioOutput | null {
 	if (audioSettings.activeEngine !== 'webaudio') return null;
 	try {
-		return new WebAudioOutput(wantsSound, onInterrupted, onUnavailable);
+		return new WebAudioOutput(wantsSound, onInterrupted, onUnavailable, onInterruptionEnded);
 	} catch (e) {
 		logPlayback('webaudio-unavailable', String(e));
 		return null;
@@ -359,7 +360,8 @@ class Player {
 	private readonly output: WebAudioOutput | null = createOutput(
 		() => this.playRequested,
 		() => this.onAudioInterrupted(),
-		() => this.onAudioUnavailable()
+		() => this.onAudioUnavailable(),
+		() => this.onAudioInterruptionEnded()
 	);
 	/** Non-iOS: second element with the next track (`nextReady`) loaded and paused. */
 	private standby: HTMLAudioElement | null = null;
@@ -423,6 +425,12 @@ class Player {
 	private playAttempt = 0;
 	/** Playback failed while the page was hidden: retry once it is visible again. */
 	private resumeWhenVisible = false;
+	/**
+	 * A hidden pause we didn't request, whose cause isn't known yet. iOS can emit
+	 * `pause` milliseconds before `audioSession.statechange` / WebAudio's
+	 * `interrupted`, so the intent is kept briefly for those signals to confirm.
+	 */
+	private hiddenPauseWanted = false;
 	/** loadToken for which we already attempted a background pause+play frozen kick. */
 	private hiddenFrozenKickedToken = -1;
 	/** Track already reloaded once after a media error. */
@@ -475,7 +483,11 @@ class Player {
 		this.audio = this.newElement();
 		this.audio.preload = 'auto';
 		this.singleTab = new SingleTab(() => this.pause());
-		this.interruptions = new InterruptionGuard(this.audio, () => this.resumeAfterInterruption());
+		this.interruptions = new InterruptionGuard(
+			this.audio,
+			() => this.resumeAfterInterruption(),
+			() => this.onSystemInterruption()
+		);
 
 		this.bindElement(this.audio);
 		this.bindActiveAudio(this.audio);
@@ -577,6 +589,10 @@ class Player {
 				logPlayback('system-pause', `${Math.round(performance.now() - this.playingSince)}ms after start`);
 				this.resumeWhenVisible = true;
 			}
+			// On iOS the `pause` event can land milliseconds before `audioSession.statechange`
+			// or WebAudio's `interrupted`. Keep the intent until one of those confirms it,
+			// so the race doesn't silently drop playback for the rest of the call.
+			this.hiddenPauseWanted = document.hidden && this.playRequested && !systemPause;
 			// Only a real pause (or a natural end) drops the request, so a later
 			// `canplay` won't start playback by itself.
 			if (!systemPause && !this.buffering) this.playRequested = false;
@@ -828,6 +844,7 @@ class Player {
 		this.playAttempt++;
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
+		this.hiddenPauseWanted = false;
 		this.buffering = false;
 		this.interruptions.userPause();
 		this.cancelPreroll();
@@ -1769,6 +1786,7 @@ class Player {
 	private play(fromTransport = false) {
 		const attempt = ++this.playAttempt;
 		this.playRequested = true;
+		this.hiddenPauseWanted = false;
 		this.output?.resume(fromTransport);
 		this.armStallCheck();
 		const token = this.loadToken;
@@ -1820,14 +1838,35 @@ class Player {
 		this.play();
 	}
 
+	/**
+	 * iOS confirmed a recent hidden pause was a system interruption, not a user
+	 * pause. Restore the intent the early `pause` event had to drop.
+	 */
+	private onSystemInterruption() {
+		if (!this.hiddenPauseWanted) return;
+		this.hiddenPauseWanted = false;
+		this.playRequested = true;
+		this.resumeWhenVisible = true;
+	}
+
 	/** iOS took the audio device: stop the clock, but keep the intent to resume. */
 	private onAudioInterrupted() {
-		if (!this.playRequested) return;
+		const wanted = this.playRequested || this.hiddenPauseWanted;
+		this.hiddenPauseWanted = false;
+		if (!wanted) return;
+		this.playRequested = true;
 		logPlayback('audio-interrupted', `t=${this.time.toFixed(1)}`);
 		this.playing = false;
 		this.buffering = false;
 		this.resumeWhenVisible = true;
 		this.audio.pause();
+	}
+
+	/** iOS returned the device after an interruption: resume even while still hidden. */
+	private onAudioInterruptionEnded() {
+		if (!this.playRequested && !this.resumeWhenVisible) return;
+		logPlayback('audio-interruption-ended', `hidden=${document.hidden}`);
+		this.resumeAfterInterruption();
 	}
 
 	/** No amount of retrying will produce sound: pause instead of showing fake playback. */
@@ -1850,6 +1889,9 @@ class Player {
 			if (this.playRequested && this.androidStartTime !== null) this.armStallCheck();
 			return;
 		}
+		// No interruption was reported for that hidden pause: it wasn't the OS
+		// taking audio, so don't keep the intent for a later session event.
+		this.hiddenPauseWanted = false;
 		// Coming back from another app's audio: clear any stuck resume promise and
 		// ask for the device again, but only when playback was actually wanted.
 		if (this.playRequested || this.resumeWhenVisible) {
@@ -2324,6 +2366,7 @@ class Player {
 		this.androidStartTime = null;
 		this.playRequested = false;
 		this.resumeWhenVisible = false;
+		this.hiddenPauseWanted = false;
 		this.buffering = false;
 		this.interruptions.userPause();
 		this.audio.pause();
