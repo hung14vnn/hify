@@ -593,6 +593,10 @@ class Player {
 			// or WebAudio's `interrupted`. Keep the intent until one of those confirms it,
 			// so the race doesn't silently drop playback for the rest of the call.
 			this.hiddenPauseWanted = document.hidden && this.playRequested && !systemPause;
+			// A hidden pause from the OS means no bytes can arrive until the page returns.
+			// Leaving `buffering` on from an earlier `waiting`/`stalled` makes the controls
+			// claim playback over minutes of silence; show Paused instead.
+			if (document.hidden || interrupted) this.buffering = false;
 			// Only a real pause (or a natural end) drops the request, so a later
 			// `canplay` won't start playback by itself.
 			if (!systemPause && !this.buffering) this.playRequested = false;
@@ -1847,6 +1851,7 @@ class Player {
 		this.hiddenPauseWanted = false;
 		this.playRequested = true;
 		this.resumeWhenVisible = true;
+		this.buffering = false;
 	}
 
 	/** iOS took the audio device: stop the clock, but keep the intent to resume. */

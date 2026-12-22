@@ -1936,6 +1936,45 @@ describe('Player background track changes', () => {
 		}
 	});
 
+	it('shows Paused instead of buffering while a hidden iOS stream is suspended, then reloads on visible', async () => {
+		const session = new FakeOpaqueSession();
+		Object.defineProperty(navigator, 'audioSession', { value: session, configurable: true });
+		const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+		const now = vi.spyOn(performance, 'now');
+		try {
+			now.mockReturnValue(1_000);
+			const { player, audio } = await freshPlayer();
+			player.playList([song('a')]);
+			await flush();
+			audio.startPlaying();
+			expect(player.active).toBe(true);
+
+			// A cold reload never delivers data: waiting/stalled leave `buffering` on,
+			// then iOS pauses the element when the page is hidden.
+			now.mockReturnValue(61_000);
+			audio.readyState = 0;
+			audio.fire('waiting');
+			expect(player.buffering).toBe(true);
+			audio.pause();
+			session.change(); // iOS 18.x opaque session confirming the interruption
+			expect(player.playing).toBe(false);
+			expect(player.buffering).toBe(false);
+			expect(player.active).toBe(false);
+
+			audio.load.mockClear();
+			hidden.mockReturnValue(false);
+			document.dispatchEvent(new Event('visibilitychange'));
+			await flush();
+			expect(audio.load).toHaveBeenCalled();
+			audio.startPlaying();
+			expect(player.playing).toBe(true);
+		} finally {
+			now.mockRestore();
+			hidden.mockRestore();
+			delete (navigator as { audioSession?: unknown }).audioSession;
+		}
+	});
+
 	it('stays paused after a later system pause, like headphones unplugged', async () => {
 		const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
 		const now = vi.spyOn(performance, 'now');
