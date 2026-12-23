@@ -84,6 +84,50 @@ user's own play history and likes; no external taste service is used.
 
 Custom: `/api/v1/auth/{login,me,logout}`.
 
+## OpenSubsonic gateway (third-party clients)
+
+`/rest` is optimized for the web player (bearer token, direct CDN artwork). For
+standard OpenSubsonic clients (Symfonium, DSub, Feishin, Substreamer, ...), use
+the gateway mount at **`/subsonic`** (alias `/gateway`):
+
+- Server URL: `https://music.hungtp.ninja/hify-api/subsonic`
+  (clients append `/rest/<endpoint>.view` themselves; `/subsonic/<endpoint>` also works).
+- Get the client API key: `POST /api/v1/auth/login` returns `subsonicApiKey`, or
+  `GET /api/v1/auth/subsonic-key` with your bearer token (`POST` rotates it).
+- Authentication: `apiKey=<key>` (recommended), `u=<username or email>&p=<key>`
+  (plain or `enc:<hex>`), or `u=<username or email>&s=<salt>&t=md5(key + salt)`.
+  Web-app bearer tokens are also accepted as `apiKey` for backwards compatibility.
+- To let clients sign in with the **real account password** even over MD5 token
+  auth (`u/t/s`, e.g. Musly), set `SUBSONIC_PASSWORD_AUTH=1` and a random
+  `SUBSONIC_SECRET=...` in `.env`. The password is then cached encrypted at web
+  login (HMAC-SHA256 keystream + tag, key derived from `SUBSONIC_SECRET`) so the
+  gateway can verify `md5(password + salt)`. Rotate the secret to invalidate all
+  cached passwords. Default is off.
+
+The gateway translates the web app's catalog into OpenSubsonic endpoints:
+
+| Web app experience | Gateway endpoints |
+| --- | --- |
+| Spotify + YouTube Music search | `search3` (merged, paged, `query=""` returns the library), `search2`/`search` |
+| Home charts / New Music Friday | `getPlaylists` + `getPlaylist` (`vh-top50-vn`, `vh-top50-global`, `vh-new-vn`, `vh-new-global`) |
+| Discover Weekly, Daily Mixes, Radio, editorial playlists | `getPlaylists`, `getPlaylist`, `getMusicDirectory` |
+| Library (liked songs/artists/albums, history) | `getStarred2`, `getIndexes`, `getAlbumList2`, `getRecentlyPlayedSongs` |
+| Genres | `getGenres`, `getSongsByGenre` (Spotify-backed) |
+| Internet radio (charts, mixes, artist radios) | `getInternetRadioStations` → `/subsonic/rest/radio/<playlist_id>` (continuous stream) |
+| Synced/plain lyrics (LRCLIB) | `getLyrics`, `getLyricsBySongId` |
+| FLAC / YouTube playback, quality & seeking | `stream` (`maxBitRate`, `timeOffset`, `format`, HTTP Range), `download` |
+| Remote cover art (with `size` resizing) | `getCoverArt` (opaque `ca-…` IDs) |
+
+Responses support `f=json`, `f=xml` (default per spec) and `f=jsonp`, with
+`openSubsonic: true`, and `.view` suffixes are accepted. `maxBitRate <= 160`
+selects the lighter YouTube source; higher/unset uses the user's saved FLAC
+quality from the web app. `getOpenSubsonicExtensions` is public and advertises
+`apiKeyAuth`, `transcodeOffset` and `topSongsByArtistId`; `stream` transcodes to
+`mp3`/`aac`/`opus` via ffmpeg when `format` is requested (honouring `maxBitRate`),
+and songs carry `replayGain` (neutral gain), `channelCount` plus real
+`size`/`bitRate`/`samplingRate`/`bitDepth` for FLAC-cached tracks.
+Tests: `python -m pytest scripts/test_gateway.py`.
+
 ## Diagnostics
 
 ```bash

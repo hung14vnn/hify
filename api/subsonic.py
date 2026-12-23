@@ -180,6 +180,10 @@ async def stream(request: Request, user=Depends(current_user)):
         recording = PlaybackRecording()
     if song_id.startswith("kr-"):
         return await services["karaoke"].stream_karaoke(song_id, range_header)
+    # Standard OpenSubsonic clients advertise a bandwidth cap via maxBitRate.
+    # A low cap selects the lighter YouTube source instead of the lossless one.
+    max_bit_rate = _int(request.query_params.get("maxBitRate"), 0)
+    quality_override = db.YT_ONLY_QUALITY if 0 < max_bit_rate <= 160 else None
     response = await services["stream"].stream(
         song_id,
         range_header,
@@ -188,7 +192,9 @@ async def stream(request: Request, user=Depends(current_user)):
         user_agent=user_agent,
         format=format_param,
         recording=recording,
+        quality_override=quality_override,
         fast_start=request.query_params.get("fast") == "1",
+        max_bit_rate=max_bit_rate or None,
     )
     if recording is not None:
         services["auto_mix"].observe(user["user_id"], song_id, token, recording, response, range_header)
@@ -870,7 +876,9 @@ async def scrobble(request: Request, user=Depends(current_user)) -> JSONResponse
     song_id = request.query_params.get("id") or ""
     song = await _services(request)["stream"].song_meta(song_id, user["user_id"])
     if song:
-        await db.history_add(user["user_id"], song)
+        # Offline clients (e.g. Arpeggi) cache plays and submit the original
+        # `time` (Unix seconds) once back online; honour it when provided.
+        await db.history_add(user["user_id"], song, played_at=_int(request.query_params.get("time"), 0))
     return _ok()
 
 

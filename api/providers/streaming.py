@@ -515,6 +515,107 @@ class StreamService:
             media_type=out_type,
         )
 
+    async def _transcode_response(
+        self,
+        response: StreamingResponse,
+        fmt: str,
+        max_bit_rate: int | None = None,
+    ) -> StreamingResponse:
+        """Re-encode an already resolved stream to the format a client asked for.
+
+        Used by OpenSubsonic clients such as Arpeggi that pass `format=mp3|aac`
+        plus `maxBitRate` (AVQueuePlayer / CarPlay gapless support).
+        """
+        codecs = {
+            "mp3": ("libmp3lame", "mp3", "audio/mpeg"),
+            "aac": ("aac", "adts", "audio/aac"),
+            "opus": ("libopus", "ogg", "audio/ogg"),
+        }
+        codec, muxer, out_type = codecs[fmt]
+        bitrate = max(32, min(max_bit_rate or (192 if fmt == "mp3" else 128), 320))
+        src_ct = (response.media_type or "").lower()
+        in_fmt = None
+        if "flac" in src_ct:
+            in_fmt = "flac"
+        elif "ogg" in src_ct or "opus" in src_ct:
+            in_fmt = "ogg"
+        elif "mpeg" in src_ct or "mp3" in src_ct:
+            in_fmt = "mp3"
+        elif "aac" in src_ct or "mp4" in src_ct:
+            in_fmt = "aac"
+        cmd = ["ffmpeg", "-loglevel", "error"]
+        if in_fmt:
+            cmd.extend(["-f", in_fmt])
+        cmd.extend([
+            "-i", "pipe:0", "-vn", "-c:a", codec, "-b:a", f"{bitrate}k",
+            "-f", muxer, "pipe:1",
+        ])
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def feed() -> None:
+            try:
+                async for chunk in response.body_iterator:
+                    proc.stdin.write(chunk)
+                    await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                    await proc.stdin.wait_closed()
+                except (OSError, AttributeError):
+                    pass
+                close = getattr(response.body_iterator, "aclose", None)
+                if close is not None:
+                    await close()
+
+        feeder = asyncio.create_task(feed())
+        try:
+            first = await asyncio.wait_for(
+                proc.stdout.read(64 * 1024), timeout=_PIPE_START_TIMEOUT_S
+            )
+        except asyncio.TimeoutError:
+            first = b""
+        except BaseException:
+            await _terminate_proc(proc)
+            feeder.cancel()
+            await response.close()
+            raise
+        if not first:
+            await _terminate_proc(proc)
+            feeder.cancel()
+            await response.close()
+            raise ValueError("transcode produced no audio")
+
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                yield first
+                while True:
+                    chunk = await proc.stdout.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            except (asyncio.CancelledError, GeneratorExit):
+                pass
+            finally:
+                await _terminate_proc(proc)
+                feeder.cancel()
+                close = getattr(response.body_iterator, "aclose", None)
+                if close is not None:
+                    await close()
+
+        return StreamingResponse(
+            body(),
+            status_code=200,
+            media_type=out_type,
+            headers={"Content-Type": out_type, "Content-Encoding": "identity", "Accept-Ranges": "none"},
+        )
+
     async def _proxy_yt(
         self,
         video_id: str,
@@ -595,6 +696,32 @@ class StreamService:
     # --- public API --------------------------------------------------------
 
     async def stream(
+        self,
+        song_id: str,
+        range_header: str | None,
+        user_id: str | None = None,
+        time_offset: float | None = None,
+        user_agent: str | None = None,
+        format: str | None = None,
+        recording: PlaybackRecording | None = None,
+        quality_override: str | None = None,
+        fast_start: bool = False,
+        max_bit_rate: int | None = None,
+    ) -> StreamingResponse:
+        target = (format or "").lower().strip()
+        response = await self._stream_internal(
+            song_id, range_header, user_id, time_offset, user_agent, format,
+            recording, quality_override, fast_start,
+        )
+        if target in {"mp3", "aac", "opus"}:
+            try:
+                return await self._transcode_response(response, target, max_bit_rate)
+            except Exception as exc:  # noqa: BLE001 - never break playback on a bad transcode
+                logger.warning("transcode to %s failed: %s", target, exc)
+                return response
+        return response
+
+    async def _stream_internal(
         self,
         song_id: str,
         range_header: str | None,

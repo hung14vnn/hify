@@ -75,5 +75,13 @@ class Settings:
     # Music videos: yt-dlp -> bounded-Range media proxy.
     music_video_enabled: bool = _env_bool("MUSIC_VIDEO", True)
 
+    # Optional: cache an encrypted copy of the password at web login so clients
+    # that only speak MD5 token auth (u/t/s) can sign in with the real account
+    # password. Requires SUBSONIC_SECRET; off by default.
+    subsonic_password_auth: bool = _env_bool("SUBSONIC_PASSWORD_AUTH", False)
+    subsonic_secret: str = _env("SUBSONIC_SECRET", "")
+    # Public URL prefix for absolute links returned to Subsonic clients (radio streams).
+    public_base_url: str = _env("PUBLIC_BASE_URL", "").rstrip("/")
+
 
 settings = Settings()

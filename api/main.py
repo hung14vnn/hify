@@ -5,13 +5,14 @@ import logging
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 import auth
 import db
+import gateway
 from auto_mix import AutoMix
 from config import BASE_DIR, settings
 from errors import SubsonicError
@@ -87,6 +88,20 @@ async def lifespan(app: FastAPI):
         await http.aclose()
 
 
+class ViewSuffixMiddleware:
+    """Accept the `.view` suffix that legacy Subsonic clients append to endpoints."""
+
+    def __init__(self, application) -> None:
+        self.application = application
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if path.startswith("/rest/") and path.endswith(".view"):
+                scope = dict(scope, path=path[:-5])
+        await self.application(scope, receive, send)
+
+
 class InternalErrorGuard:
     """Answer unhandled errors with a JSON 500 *inside* the CORS layer.
 
@@ -131,6 +146,7 @@ class InternalErrorGuard:
 
 
 app = FastAPI(title="hify", version="1.0.0", lifespan=lifespan)
+app.add_middleware(ViewSuffixMiddleware)
 app.add_middleware(InternalErrorGuard)
 app.add_middleware(
     CORSMiddleware,
@@ -143,7 +159,9 @@ app.add_middleware(
 
 
 @app.exception_handler(SubsonicError)
-async def subsonic_error(request: Request, exc: SubsonicError) -> JSONResponse:
+async def subsonic_error(request: Request, exc: SubsonicError) -> Response:
+    if request.url.path.startswith(("/subsonic/", "/gateway/")):
+        return gateway._error(exc, request)
     payload = {
         "subsonic-response": {
             "status": "failed",
@@ -155,6 +173,9 @@ async def subsonic_error(request: Request, exc: SubsonicError) -> JSONResponse:
 
 
 app.include_router(subsonic_router, prefix="/rest")
+# OpenSubsonic gateway: /subsonic/rest/<endpoint> (or /subsonic/<endpoint>).
+app.include_router(gateway.router, prefix="/subsonic")
+app.include_router(gateway.router, prefix="/gateway")
 
 
 @app.get("/health")
@@ -177,7 +198,19 @@ async def login(request: Request) -> JSONResponse:
         token, user = await auth.login(identifier, password)
     except SubsonicError as exc:
         raise HTTPException(status_code=401, detail=exc.message) from exc
-    return JSONResponse({"token": token, "user": user})
+    key = await db.subsonic_key(user["id"])
+    return JSONResponse({"token": token, "subsonicApiKey": key, "user": user})
+
+
+@app.get("/api/v1/auth/subsonic-key")
+async def get_subsonic_key(user=Depends(auth.current_user_http)) -> JSONResponse:
+    """API key for OpenSubsonic clients (use as apiKey, u/p, or u/t/s)."""
+    return JSONResponse({"apiKey": await db.subsonic_key(user["user_id"])})
+
+
+@app.post("/api/v1/auth/subsonic-key")
+async def rotate_subsonic_key(user=Depends(auth.current_user_http)) -> JSONResponse:
+    return JSONResponse({"apiKey": await db.subsonic_key(user["user_id"], rotate=True)})
 
 
 @app.get("/api/v1/auth/me")

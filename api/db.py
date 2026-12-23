@@ -23,6 +23,16 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
+-- Stable per-user key for Subsonic clients that authenticate with u/p or u/t/s
+-- (MD5(password + salt)). Subsonic token auth requires a reversible secret on
+-- the server, so this key is separate from bearer session tokens (which are hashed).
+CREATE TABLE IF NOT EXISTS subsonic_keys (
+    user_id      TEXT PRIMARY KEY,
+    api_key      TEXT NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL,
+    enc_password TEXT
+);
+
 CREATE TABLE IF NOT EXISTS liked_tracks (
     user_id    TEXT NOT NULL,
     track_id   TEXT NOT NULL,
@@ -170,6 +180,9 @@ def init_db() -> None:
             conn.execute("ALTER TABLE flac_file_cache ADD COLUMN sample_rate INTEGER")
         if "bit_depth" not in cols:
             conn.execute("ALTER TABLE flac_file_cache ADD COLUMN bit_depth INTEGER")
+        sub_cols = {row[1] for row in conn.execute("PRAGMA table_info(subsonic_keys)")}
+        if "enc_password" not in sub_cols:
+            conn.execute("ALTER TABLE subsonic_keys ADD COLUMN enc_password TEXT")
         # One-time migration: the old default was HI_RES_LOSSLESS. Anyone still on
         # that value never actively chose it, so move them to the new LOSSLESS
         # default; explicit choices (HIGH/LOW/LOSSLESS) are left alone.
@@ -324,6 +337,20 @@ async def flac_cache_rows() -> list[tuple[str, str, int, int]]:
     return await _run(_flac_cache_rows)
 
 
+def _flac_meta_rows() -> list[tuple[str, int, int | None, int | None]]:
+    with _open_conn() as conn:
+        return [
+            (str(r[0]), int(r[1] or 0), r[2], r[3])
+            for r in conn.execute(
+                "SELECT track_key, size, sample_rate, bit_depth FROM flac_file_cache"
+            )
+        ]
+
+
+async def flac_meta_rows() -> list[tuple[str, int, int | None, int | None]]:
+    return await _run(_flac_meta_rows)
+
+
 # --- sessions ---------------------------------------------------------------
 
 
@@ -368,6 +395,79 @@ def _delete_session(token_hash: str) -> None:
 
 async def delete_session(token_hash: str) -> None:
     await _run(lambda: _delete_session(token_hash))
+
+
+# --- OpenSubsonic client keys ------------------------------------------------
+
+
+def _subsonic_key(user_id: str, *, rotate: bool = False, create: bool = True) -> str | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT api_key FROM subsonic_keys WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if row is not None and not rotate:
+            return str(row["api_key"])
+        if not create:
+            return None
+        key = secrets.token_urlsafe(24)
+        conn.execute(
+            "INSERT INTO subsonic_keys (user_id, api_key, created_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(user_id) DO UPDATE SET api_key = excluded.api_key,"
+            " created_at = excluded.created_at",
+            (user_id, key, int(time.time())),
+        )
+        conn.commit()
+        return key
+
+
+async def subsonic_key(
+    user_id: str, *, rotate: bool = False, create: bool = True
+) -> str | None:
+    return await _run(lambda: _subsonic_key(user_id, rotate=rotate, create=create))
+
+
+def _user_by_subsonic_key(key: str) -> str | None:
+    if not key:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM subsonic_keys WHERE api_key = ?", (key,)
+        ).fetchone()
+        return str(row["user_id"]) if row else None
+
+
+async def user_by_subsonic_key(key: str) -> str | None:
+    return await _run(lambda: _user_by_subsonic_key(key))
+
+
+def _subsonic_key_record(user_id: str) -> dict[str, Any] | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT api_key, enc_password FROM subsonic_keys WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+async def subsonic_key_record(user_id: str) -> dict[str, Any] | None:
+    return await _run(lambda: _subsonic_key_record(user_id))
+
+
+def _save_subsonic_enc_password(user_id: str, enc_password: str) -> None:
+    now = int(time.time())
+    with _connect() as conn:
+        # Ensure the row exists (api_key is NOT NULL UNIQUE) before setting the
+        # encrypted password, so a fresh login always has both.
+        conn.execute(
+            "INSERT INTO subsonic_keys (user_id, api_key, created_at, enc_password)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(user_id) DO UPDATE SET enc_password = excluded.enc_password",
+            (user_id, secrets.token_urlsafe(24), now, enc_password),
+        )
+        conn.commit()
+
+
+async def save_subsonic_enc_password(user_id: str, enc_password: str) -> None:
+    await _run(lambda: _save_subsonic_enc_password(user_id, enc_password))
 
 
 # --- saved items ------------------------------------------------------------
@@ -657,17 +757,20 @@ async def delete_playlist(playlist_id: str, user_id: str) -> None:
 # --- history / queue --------------------------------------------------------
 
 
-def _history_add(user_id: str, payload: dict[str, Any]) -> None:
+def _history_add(user_id: str, payload: dict[str, Any], played_at: int | None = None) -> None:
     with _connect() as conn:
         conn.execute(
             "INSERT INTO play_history (user_id, track_id, payload, played_at) VALUES (?, ?, ?, ?)",
-            (user_id, payload.get("id", ""), json.dumps(payload, ensure_ascii=False), int(time.time())),
+            (user_id, payload.get("id", ""), json.dumps(payload, ensure_ascii=False),
+             int(played_at if played_at and played_at > 0 else time.time())),
         )
         conn.commit()
 
 
-async def history_add(user_id: str, payload: dict[str, Any]) -> None:
-    await _run(lambda: _history_add(user_id, payload))
+async def history_add(
+    user_id: str, payload: dict[str, Any], played_at: int | None = None
+) -> None:
+    await _run(lambda: _history_add(user_id, payload, played_at))
 
 
 def _history_list(user_id: str, limit: int, offset: int) -> list[dict[str, Any]]:
@@ -783,6 +886,18 @@ def _get_queue(user_id: str) -> dict[str, Any] | None:
 
 async def get_queue(user_id: str) -> dict[str, Any] | None:
     return await _run(lambda: _get_queue(user_id))
+
+
+def _queue_updated_at(user_id: str) -> int:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT updated_at FROM play_queue WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+
+async def queue_updated_at(user_id: str) -> int:
+    return await _run(lambda: _queue_updated_at(user_id))
 
 
 # --- playback quality -------------------------------------------------------
