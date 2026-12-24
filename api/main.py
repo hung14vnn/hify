@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 import auth
+import bitchord
 import db
 import gateway
 from auto_mix import AutoMix
@@ -176,6 +177,12 @@ app.include_router(subsonic_router, prefix="/rest")
 # OpenSubsonic gateway: /subsonic/rest/<endpoint> (or /subsonic/<endpoint>).
 app.include_router(gateway.router, prefix="/subsonic")
 app.include_router(gateway.router, prefix="/gateway")
+# Also serve the gateway at /rest so clients configured without the /subsonic
+# prefix reach every OpenSubsonic endpoint. The native router above is registered
+# first, so the web app's existing /rest endpoints keep their own handlers.
+app.include_router(gateway.router, prefix="/rest")
+# BitChord addon bridge: /bitchord[/secret]/manifest.json|search|stream/{id}|media/{id}.
+app.include_router(bitchord.router, prefix="/bitchord")
 
 
 @app.get("/health")

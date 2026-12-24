@@ -83,5 +83,10 @@ class Settings:
     # Public URL prefix for absolute links returned to Subsonic clients (radio streams).
     public_base_url: str = _env("PUBLIC_BASE_URL", "").rstrip("/")
 
+    # Secret path segment for the BitChord addon mount (/bitchord/<secret>/...).
+    # Protects search/stream from anyone who guesses the URL; media URLs are
+    # additionally signed with an HMAC derived from this secret.
+    bitchord_secret: str = _env("BITCHORD_ADDON_SECRET", "")
+
 
 settings = Settings()

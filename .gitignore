@@ -17,3 +17,7 @@ __pycache__/
 .idea/
 *.iml
 *.tar
+
+# Cloned reference/restyle repos (own git history, kept out of this repo)
+BitChord/
+Tempus/

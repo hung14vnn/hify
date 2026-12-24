@@ -82,6 +82,36 @@ async def get_user(request: Request, user=Depends(current_user)) -> JSONResponse
     )
 
 
+async def _library_songs(user: dict[str, Any]) -> list[dict[str, Any]]:
+    """Songs this user has saved, playlisted or played, for Subsonic clients."""
+    uid = user.get("user_id")
+    if not uid:
+        return []
+    songs: dict[str, dict[str, Any]] = {}
+    for song in await db.list_stars("song", uid):
+        if song.get("id"):
+            songs[song["id"]] = song
+    for playlist in await db.playlists_for(uid):
+        for item in playlist.get("entry", []):
+            if item.get("id"):
+                songs.setdefault(item["id"], item)
+    for song in await db.history_list(uid, 2000, 0):
+        if song.get("id"):
+            songs.setdefault(song["id"], song)
+    return list(songs.values())
+
+
+@router.get("/getSong")
+async def get_song(request: Request, user=Depends(current_user)) -> JSONResponse:
+    song_id = (request.query_params.get("id") or "").strip()
+    if not song_id:
+        raise SubsonicError(70, "Song not found")
+    for song in await _library_songs(user):
+        if song.get("id") == song_id:
+            return _ok(song=song)
+    raise SubsonicError(70, "Song not found")
+
+
 @router.get("/search3")
 async def search3(request: Request, user=Depends(current_user)) -> JSONResponse:
     services = _services(request)
@@ -93,7 +123,8 @@ async def search3(request: Request, user=Depends(current_user)) -> JSONResponse:
     playlist_count = _int(request.query_params.get("playlistCount"), 0)
     song_offset = _int(request.query_params.get("songOffset"), 0)
     if not query:
-        return _ok(searchResult3={})
+        songs = await _library_songs(user)
+        return _ok(searchResult3={"song": songs[song_offset:song_offset + max(song_count, 0)]})
     if source == "youtube":
         count = max(0, min(song_count, 50))
         offset = max(0, min(song_offset, 200))
