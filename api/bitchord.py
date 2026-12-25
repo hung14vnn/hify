@@ -191,9 +191,15 @@ async def _codec_info(services: dict[str, Any], track_id: str, quality: str | No
     cached = _CODEC_CACHE.get(track_id)
     if cached and time.monotonic() - cached[0] < _CODEC_TTL_S:
         return cached[1]
-    info = await asyncio.wait_for(
-        _probe_codec(services, track_id, quality), timeout=_PROBE_TIMEOUT_S
-    )
+    try:
+        info = await asyncio.wait_for(
+            _probe_codec(services, track_id, quality), timeout=_PROBE_TIMEOUT_S
+        )
+    except Exception as exc:  # noqa: BLE001 - a slow/dead probe must not 500 the addon contract
+        # Not cached: the next /stream tries the probe again. The fallback codec
+        # keeps playback alive; BitChord's decoder adapts or BitChord retries.
+        logger.debug("codec probe failed/timed out for %s: %s", track_id, exc)
+        return _fallback_codec(track_id)
     _CODEC_CACHE[track_id] = (time.monotonic(), info)
     return info
 
