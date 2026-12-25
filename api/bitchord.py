@@ -297,8 +297,9 @@ async def dispatch(path: str, request: Request) -> Response:
         if not _media_allowed(track_id, params.get("exp"), params.get("sig")):
             return Response(status_code=403)
         logger.info(
-            "bitchord-media id=%s range=%r quality=%s",
+            "bitchord-media id=%s range=%r quality=%s ua=%r",
             track_id, request.headers.get("range"), params.get("quality"),
+            request.headers.get("user-agent"),
         )
         override, fmt = _quality_map(params.get("quality"))
         try:

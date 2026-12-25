@@ -23,6 +23,50 @@ logger = logging.getLogger("music")
 
 _CHUNK = 256 * 1024
 
+_META_CACHE: dict[str, tuple[int, float, bytes]] = {}
+
+
+def flac_metadata_prefix(path: Path) -> bytes:
+    """The file's fLaC magic plus every metadata block, up to and including LAST.
+
+    Mid-file byte ranges of a FLAC file carry no fLaC magic or STREAMINFO, so
+    decoders that must initialise from the stream start (Chromium's FLAC
+    demuxer in BitChord's desktop player, raw ffmpeg) fail on them and the
+    seek silently reverts. Serving the metadata in front of an offset range
+    lets those clients parse the header, discard the partial first frame and
+    resync on the next frame boundary. Parsed once per file, cached by
+    (size, mtime).
+    """
+    key = str(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        return b""
+    hit = _META_CACHE.get(key)
+    if hit is not None and hit[0] == stat.st_size and hit[1] == stat.st_mtime:
+        return hit[2]
+    prefix = b""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(4) != b"fLaC":
+                return b""
+            prefix = b"fLaC"
+            while True:
+                hdr = fh.read(4)
+                if len(hdr) < 4:
+                    return b""
+                length = int.from_bytes(hdr[1:], "big")
+                block = fh.read(length)
+                if len(block) < length:  # truncated file
+                    return b""
+                prefix += hdr + block
+                if hdr[0] & 0x80:  # LAST block
+                    break
+    except OSError:
+        return b""
+    _META_CACHE[key] = (stat.st_size, stat.st_mtime, prefix)
+    return prefix
+
 
 @dataclass(slots=True)
 class CachedFile:
@@ -108,9 +152,23 @@ class FlacCache:
             status = 206
             headers["Content-Range"] = f"bytes {start}-{end}/{total}"
         length = end - start + 1
-        headers["Content-Length"] = str(length)
+        # A mid-file FLAC range is undecodable on its own: no fLaC magic or
+        # STREAMINFO precedes the frames, so Chromium-based players (BitChord
+        # desktop) and raw ffmpeg fail to initialise and the seek silently
+        # reverts. Prepend the file's metadata blocks; the client discards the
+        # partial first frame and resyncs on the next frame boundary.
+        # Content-Range still describes the requested range; Content-Length
+        # covers prefix + slice.
+        prefix = b""
+        if start > 0:
+            prefix = flac_metadata_prefix(path)
+            if start < len(prefix):
+                prefix = b""  # range starts inside the metadata; do not duplicate
+        headers["Content-Length"] = str(len(prefix) + length)
 
         def body():
+            if prefix:
+                yield prefix
             with open(path, "rb") as handle:
                 handle.seek(start)
                 remaining = length
