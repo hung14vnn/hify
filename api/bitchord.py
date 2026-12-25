@@ -16,6 +16,7 @@ signed media URLs keep the endpoint private.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -36,7 +37,7 @@ router = APIRouter()
 ADDON_ID = "ninja.hungtp.hify"
 ADDON_NAME = "hify"
 ADDON_VERSION = "1.0.0"
-_MEDIA_TTL_S = 1800  # signed media URLs live 30 minutes (BitChord caches 5 min)
+_MEDIA_TTL_S = 7200  # signed media URLs live 2h; private addon, avoids 403 on resume/seek
 
 _MANIFEST = {
     "id": ADDON_ID,
@@ -100,28 +101,101 @@ def _media_allowed(track_id: str, exp: str | None, sig: str | None) -> bool:
 
 
 def _quality_map(quality: str | None) -> tuple[str | None, str | None]:
-    """BitChord quality tier -> (stream quality_override, YouTube format)."""
+    """BitChord quality tier -> (stream quality_override, YouTube format).
+
+    The lossless tier pins LOSSLESS (not the server default). A DASH lossless
+    manifest cannot be Range-seeked, so the media route asks the streamer for a
+    seekable source (``require_seekable``): it serves the local FLAC cache once
+    the background DASH download lands, and falls back to YouTube when it is not
+    ready, rather than an unseekable remux.
+    """
     tier = (quality or "").strip().lower()
     if tier == "high":
         return "LOW", "opus"  # force the YouTube source, best lossy rendition
     if tier == "low":
         return "LOW", "opus"
-    return None, None  # lossless: honour the server's FLAC quality
+    return "LOSSLESS", None
 
 
-def _codec_info(track_id: str, suffix: str, quality: str | None) -> dict[str, Any]:
+_FLAC_INFO = {"format": "flac", "codec": "flac", "container": "flac", "quality": "Lossless"}
+_WEBM_OPUS = {"format": "opus", "codec": "opus", "container": "webm", "quality": "High"}
+_CODEC_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CODEC_TTL_S = 3600
+_PROBE_TIMEOUT_S = 9.0
+
+
+def _fallback_codec(track_id: str) -> dict[str, Any]:
+    return dict(_FLAC_INFO) if track_id.startswith("st-") else dict(_WEBM_OPUS)
+
+
+def _detect_codec(first: bytes) -> dict[str, Any] | None:
+    """Identify the real codec from the first bytes of the stream."""
+    if first[:4] == b"fLaC":
+        return dict(_FLAC_INFO)
+    if first[:4] == bytes.fromhex("1a45dfa3"):  # EBML -> WebM (YouTube opus)
+        return dict(_WEBM_OPUS)
+    if first[4:8] == b"ftyp":  # MP4/M4A
+        return {"format": "m4a", "codec": "aac", "container": "mp4", "quality": "High"}
+    if first[:3] == b"ID3" or first[:1] == b"\xff":  # MP3
+        return {"format": "mp3", "codec": "mp3", "container": "mp3", "quality": "High"}
+    return None
+
+
+async def _probe_codec(services: dict[str, Any], track_id: str, quality: str | None) -> dict[str, Any]:
+    """Resolve the stream and read its first bytes so the declared codec is real.
+
+    BitChord sets up its decoder from the declared codec, so claiming FLAC on a
+    YouTube WebM fallback breaks playback. The probe also warms the resolver
+    cache that the subsequent media request reuses.
+    """
     override, fmt = _quality_map(quality)
-    if override:
-        codec = "opus" if fmt == "opus" else "aac"
-        return {
-            "format": fmt or "opus",
-            "codec": codec,
-            "container": "ogg" if codec == "opus" else "mp4",
-            "quality": "High" if (quality or "").lower() == "high" else "Low",
-        }
-    if suffix == "flac":
-        return {"format": "flac", "codec": "flac", "container": "flac", "quality": "Lossless"}
-    return {"format": suffix or "opus", "codec": "opus", "container": "ogg", "quality": "High"}
+    try:
+        response = await services["stream"].stream(
+            track_id, "bytes=0-8191", None, quality_override=override, format=fmt
+        )
+        first = b""
+        try:
+            async for chunk in response.body_iterator:
+                first = chunk
+                break
+        finally:
+            closer = getattr(response.body_iterator, "aclose", None)
+            if closer is not None:
+                await closer()
+        info = _detect_codec(first) or _fallback_codec(track_id)
+        # The streamer reports real quality via X-Audio-* headers (cached FLAC,
+        # direct or remuxed DASH). Declaring them here feeds BitChord's pipeline
+        # diagnostics instead of leaving sample rate / bit depth blank.
+        for header, key in (
+            ("x-audio-sample-rate", "sampleRate"),
+            ("x-audio-bit-depth", "bitDepth"),
+        ):
+            try:
+                value = int(response.headers.get(header) or 0)
+            except ValueError:
+                value = 0
+            if value > 0:
+                info[key] = value
+        return info
+    except Exception as exc:  # noqa: BLE001 - never block playback on a probe
+        logger.debug("bitchord codec probe failed for %s: %s", track_id, exc)
+        return _fallback_codec(track_id)
+
+
+async def _codec_info(services: dict[str, Any], track_id: str, quality: str | None) -> dict[str, Any]:
+    tier = (quality or "").strip().lower()
+    if tier in {"high", "low"}:  # these tiers always stream the YouTube source
+        info = dict(_WEBM_OPUS)
+        info["quality"] = "High" if tier == "high" else "Low"
+        return info
+    cached = _CODEC_CACHE.get(track_id)
+    if cached and time.monotonic() - cached[0] < _CODEC_TTL_S:
+        return cached[1]
+    info = await asyncio.wait_for(
+        _probe_codec(services, track_id, quality), timeout=_PROBE_TIMEOUT_S
+    )
+    _CODEC_CACHE[track_id] = (time.monotonic(), info)
+    return info
 
 
 # --- search ------------------------------------------------------------------
@@ -209,19 +283,23 @@ async def dispatch(path: str, request: Request) -> Response:
 
     if action == "stream":
         track_id = arg
-        meta = await services["stream"].song_meta(track_id, None)
-        suffix = str((meta or {}).get("suffix") or ("flac" if track_id.startswith("st-") else "opus"))
+        quality = params.get("quality") or "lossless"
         exp = int(time.time()) + _MEDIA_TTL_S
         url = (
             f"{_public_base(request)}{_secret_prefix()}/media/{quote(track_id)}"
-            f"?exp={exp}&sig={_sign(track_id, exp)}&quality={quote(params.get('quality') or 'lossless')}"
+            f"?exp={exp}&sig={_sign(track_id, exp)}&quality={quote(quality)}"
         )
-        return JSONResponse({"url": url, "manifest": "none", "encrypted": False, **_codec_info(track_id, suffix, params.get("quality"))})
+        codec = await _codec_info(services, track_id, quality)
+        return JSONResponse({"url": url, "manifest": "none", "encrypted": False, **codec})
 
     if action == "media":
         track_id = arg
         if not _media_allowed(track_id, params.get("exp"), params.get("sig")):
             return Response(status_code=403)
+        logger.info(
+            "bitchord-media id=%s range=%r quality=%s",
+            track_id, request.headers.get("range"), params.get("quality"),
+        )
         override, fmt = _quality_map(params.get("quality"))
         try:
             return await services["stream"].stream(
@@ -230,7 +308,12 @@ async def dispatch(path: str, request: Request) -> Response:
                 None,
                 quality_override=override,
                 format=fmt,
-                fast_start=True,
+                # BitChord seeks with HTTP Range, so never hand it an unseekable
+                # DASH remux: wait for the seekable FLAC cache, else YouTube.
+                require_seekable=True,
+                # YouTube already serves opus for the high/low tiers; re-encoding
+                # it would drop Accept-Ranges and break seeking.
+                transcode=False,
             )
         except SubsonicError:
             return Response(status_code=404)

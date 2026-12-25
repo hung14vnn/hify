@@ -21,7 +21,7 @@ from models import song_from_spotify, song_from_yt
 import db
 from providers import PlaybackRecording, start_lookup
 from providers.flac_bridge import FlacBridge
-from providers.flac_cache import FlacCache
+from providers.flac_cache import CachedFile, FlacCache
 from providers.flac_warmer import FlacWarmer
 from providers.meta import get_library_song, remember
 from providers.spotapi_client import SpotApiClient
@@ -76,6 +76,9 @@ _FLAC_MAX_WAIT_S = 8.0
 # much of the lossless window: a never-resolved track otherwise stays silent for the
 # full 8 s whenever the add-on is slow. Prefetched next tracks keep the long window.
 _FLAC_QUICK_WAIT_S = 2.5
+# A Range-seeking client (BitChord/ExoPlayer) waits this long for the background
+# DASH->FLAC cache before falling back to YouTube, which honours Range requests.
+_DASH_CACHE_WAIT_S = 10.0
 
 
 def _content_disposition(artist: str, title: str, content_type: str) -> str:
@@ -230,6 +233,18 @@ class StreamService:
         task = asyncio.create_task(self._cache_dash_flac(song_id, url))
         self._pending_dash_cache[song_id] = task
         task.add_done_callback(lambda _t: self._pending_dash_cache.pop(song_id, None))
+
+    async def _await_dash_cache(self, song_id: str, timeout: float) -> CachedFile | None:
+        """Bound-wait for the background DASH->FLAC download, then return the cached
+        file so a Range client can seek it. The download is never cancelled: a timeout
+        just tells the caller to fall back to another seekable source while the cache
+        keeps filling for the next play."""
+        if self._cache is None:
+            return None
+        task = self._pending_dash_cache.get(song_id)
+        if task is not None:
+            await asyncio.wait({task}, timeout=timeout)
+        return await self._cache.lookup(song_id)
 
     async def _cache_dash_flac(self, song_id: str, url: str) -> None:
         if self._cache is None:
@@ -707,13 +722,18 @@ class StreamService:
         quality_override: str | None = None,
         fast_start: bool = False,
         max_bit_rate: int | None = None,
+        require_seekable: bool = False,
+        transcode: bool = True,
     ) -> StreamingResponse:
         target = (format or "").lower().strip()
         response = await self._stream_internal(
             song_id, range_header, user_id, time_offset, user_agent, format,
-            recording, quality_override, fast_start,
+            recording, quality_override, fast_start, require_seekable,
         )
-        if target in {"mp3", "aac", "opus"}:
+        # transcode=False: the client already accepts the source codec (BitChord's
+        # high/low tiers want YouTube opus as-is); re-encoding would burn CPU and
+        # emit Accept-Ranges: none, which breaks player seeking.
+        if transcode and target in {"mp3", "aac", "opus"}:
             try:
                 return await self._transcode_response(response, target, max_bit_rate)
             except Exception as exc:  # noqa: BLE001 - never break playback on a bad transcode
@@ -732,6 +752,7 @@ class StreamService:
         recording: PlaybackRecording | None = None,
         quality_override: str | None = None,
         fast_start: bool = False,
+        require_seekable: bool = False,
     ) -> StreamingResponse:
         effective_fmt = _effective_fmt(format, user_agent)
         yt_kwargs: dict[str, Any] = {}
@@ -841,6 +862,22 @@ class StreamService:
 
         if flac and flac.is_dash and flac.content_type == "audio/flac" and self._cache is not None:
             self._schedule_dash_cache(song_id, flac.url)
+
+        if require_seekable and flac and flac.is_dash:
+            # BitChord/ExoPlayer seek with HTTP Range and disable seeking outright on
+            # an ffmpeg-remuxed DASH stream (Accept-Ranges: none). Wait (bounded) for
+            # the background DASH->FLAC cache and serve it seekable; if it is not ready
+            # in time, drop the FLAC source so the YouTube fallback (which honours
+            # Range) plays instead of an unseekable remux.
+            cached = await self._await_dash_cache(song_id, _DASH_CACHE_WAIT_S)
+            if cached is not None:
+                if yt_task is not None:
+                    if not yt_task.done():
+                        yt_task.cancel()
+                    else:
+                        yt_task.exception()
+                return self._cache.serve(cached, range_header)
+            flac = None
 
         if flac and flac.is_dash and effective_fmt == "m4a":
             if quality.upper() != "HIGH":

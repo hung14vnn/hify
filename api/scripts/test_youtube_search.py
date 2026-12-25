@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
@@ -241,6 +242,159 @@ class YouTubeSearchTests(unittest.IsolatedAsyncioTestCase):
         service._schedule_dash_cache.assert_called_once_with(
             f"yt-{VIDEO_ID}", "https://dash.test/manifest.mpd"
         )
+
+    async def test_require_seekable_serves_dash_flac_from_cache_when_ready(self):
+        # BitChord seeks with HTTP Range, so a DASH lossless source must come from
+        # the local FLAC cache (seekable) once the background download has landed.
+        cache = MagicMock()
+        cache.lookup = AsyncMock(return_value=None)  # cold at the top-of-function check
+        cached_entry = MagicMock()
+        cache.serve = MagicMock(return_value="cached-flac")
+        flac = MagicMock()
+        flac.resolve = AsyncMock(
+            return_value=MagicMock(
+                url="https://dash.test/manifest.mpd",
+                content_type="audio/flac",
+                is_dash=True,
+                bit_depth=16,
+                sample_rate=44100,
+                recording_key="tidal:1",
+            )
+        )
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, flac, cache=cache)
+        service._schedule_dash_cache = MagicMock()
+        service._await_dash_cache = AsyncMock(return_value=cached_entry)
+        service._proxy_ffmpeg = AsyncMock(return_value="ffmpeg-audio")
+        service.song_meta = AsyncMock(
+            return_value={"title": "Song", "artist": "Artist", "duration": 200}
+        )
+        result = await service.stream(
+            "st-1234567890123456789000", "bytes=0-", "user",
+            quality_override="LOSSLESS", require_seekable=True,
+        )
+        self.assertEqual(result, "cached-flac")
+        cache.serve.assert_called_once_with(cached_entry, "bytes=0-")
+        service._proxy_ffmpeg.assert_not_awaited()
+
+    async def test_require_seekable_falls_back_to_youtube_when_dash_cache_not_ready(self):
+        # When the cache is not ready in time, an unseekable DASH remux must not be
+        # served to a Range client; it falls back to YouTube, which honours Range.
+        cache = MagicMock()
+        cache.lookup = AsyncMock(return_value=None)
+        flac = MagicMock()
+        flac.resolve = AsyncMock(
+            return_value=MagicMock(
+                url="https://dash.test/manifest.mpd",
+                content_type="audio/flac",
+                is_dash=True,
+                bit_depth=16,
+                sample_rate=44100,
+                recording_key="tidal:1",
+            )
+        )
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, flac, cache=cache)
+        service._schedule_dash_cache = MagicMock()
+        service._await_dash_cache = AsyncMock(return_value=None)
+        service._proxy_ffmpeg = AsyncMock(return_value="ffmpeg-audio")
+        service._proxy_yt = AsyncMock(return_value="yt-audio")
+        service._search = AsyncMock(return_value=MagicMock(video_id=VIDEO_ID))
+        service.song_meta = AsyncMock(
+            return_value={"title": "Song", "artist": "Artist", "duration": 200}
+        )
+        result = await service.stream(
+            "st-1234567890123456789000", "bytes=0-", "user",
+            quality_override="LOSSLESS", require_seekable=True,
+        )
+        self.assertEqual(result, "yt-audio")
+        service._proxy_ffmpeg.assert_not_awaited()
+        service._proxy_yt.assert_awaited_once()
+
+    async def test_dash_flac_uses_ffmpeg_when_seekability_not_required(self):
+        # The web player seeks with timeOffset, so DASH FLAC keeps using the ffmpeg
+        # remux (no cache wait) when the client does not require Range seekability.
+        cache = MagicMock()
+        cache.lookup = AsyncMock(return_value=None)
+        flac = MagicMock()
+        flac.resolve = AsyncMock(
+            return_value=MagicMock(
+                url="https://dash.test/manifest.mpd",
+                content_type="audio/flac",
+                is_dash=True,
+                bit_depth=16,
+                sample_rate=44100,
+                recording_key="tidal:1",
+            )
+        )
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, flac, cache=cache)
+        service._schedule_dash_cache = MagicMock()
+        service._proxy_ffmpeg = AsyncMock(return_value="ffmpeg-audio")
+        service.song_meta = AsyncMock(
+            return_value={"title": "Song", "artist": "Artist", "duration": 200}
+        )
+        result = await service.stream(
+            "st-1234567890123456789000", "bytes=0-", "user", quality_override="LOSSLESS"
+        )
+        self.assertEqual(result, "ffmpeg-audio")
+        service._proxy_ffmpeg.assert_awaited_once()
+
+    async def test_await_dash_cache_returns_cached_file_when_download_completes(self):
+        # The real helper: blocks on the background DASH download task, then returns
+        # the cached file so a Range client can seek it.
+        cache = MagicMock()
+        cached_file = MagicMock()
+        cache.lookup = AsyncMock(return_value=cached_file)
+        service = StreamService(MagicMock(), MagicMock(), MagicMock(), MagicMock(), cache=cache)
+        released = asyncio.Event()
+
+        async def download():
+            await released.wait()
+
+        service._pending_dash_cache["st-x"] = asyncio.create_task(download())
+        waiter = asyncio.create_task(service._await_dash_cache("st-x", timeout=5.0))
+        await asyncio.sleep(0.05)
+        self.assertFalse(waiter.done(), "should still be waiting for the download")
+        released.set()
+        self.assertIs(await waiter, cached_file)
+        cache.lookup.assert_awaited_once_with("st-x")
+
+    async def test_await_dash_cache_times_out_without_cancelling_the_download(self):
+        # A slow download must not be cancelled: it keeps filling the cache for the
+        # next play while this request falls back (lookup reports nothing cached).
+        cache = MagicMock()
+        cache.lookup = AsyncMock(return_value=None)
+        service = StreamService(MagicMock(), MagicMock(), MagicMock(), MagicMock(), cache=cache)
+        released = asyncio.Event()
+
+        async def download():
+            await released.wait()
+
+        task = asyncio.create_task(download())
+        service._pending_dash_cache["st-x"] = task
+        self.assertIsNone(await service._await_dash_cache("st-x", timeout=0.05))
+        self.assertFalse(task.cancelled())
+        released.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_transcode_false_returns_the_source_untouched(self):
+        # BitChord's high/low tiers stream YouTube opus directly; re-encoding it
+        # would burn CPU and emit Accept-Ranges: none, breaking player seeks.
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, MagicMock())
+        service._stream_internal = AsyncMock(return_value="yt-opus")
+        service._transcode_response = AsyncMock(return_value="opus-reencode")
+        result = await service.stream(
+            f"yt-{VIDEO_ID}", "bytes=0-", format="opus", transcode=False
+        )
+        self.assertEqual(result, "yt-opus")
+        service._transcode_response.assert_not_awaited()
+
+    async def test_transcode_defaults_to_reencoding(self):
+        # OpenSubsonic clients (format=mp3/aac + maxBitRate) still get the transcode.
+        service = StreamService(MagicMock(), self.spotify, self.ytmusic, MagicMock())
+        service._stream_internal = AsyncMock(return_value="source")
+        service._transcode_response = AsyncMock(return_value="mp3")
+        result = await service.stream(f"yt-{VIDEO_ID}", "bytes=0-", format="mp3")
+        self.assertEqual(result, "mp3")
+        service._transcode_response.assert_awaited_once()
 
     def test_extract_video_fails_fast_on_bot_check(self):
         """A bot check blocks the IP, so rotating clients only adds latency."""
